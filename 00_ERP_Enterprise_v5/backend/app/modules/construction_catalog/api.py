@@ -879,8 +879,8 @@ async def list_cost_indices(
                        base_period, published_on, imported_at
                 FROM construction_cost_index_observations
                 WHERE tenant_id=:tenant AND country_code=:country
-                  AND (:series IS NULL OR series_code=:series)
-                  AND region_code IS NOT DISTINCT FROM :region
+                  AND (CAST(:series AS varchar) IS NULL OR series_code=CAST(:series AS varchar))
+                  AND region_code IS NOT DISTINCT FROM CAST(:region AS varchar)
                 ORDER BY reference_period DESC, series_code
                 LIMIT :limit
             """),

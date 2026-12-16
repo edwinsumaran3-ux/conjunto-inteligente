@@ -130,7 +130,7 @@ async def model(
             ORDER BY global_id
         """),
         {"tenant": _tenant(auth), "model_key": model_key, "model_version": model_version},
-    ).mappings()).all()
+    )).mappings().all()
     return [
         {
             "guid": row["global_id"],
@@ -159,7 +159,7 @@ async def clashes(
             WHERE tenant_id=:tenant AND model_key=:model_key AND model_version=:model_version
         """),
         {"tenant": _tenant(auth), "model_key": model_key, "model_version": model_version},
-    ).mappings()).all()
+    )).mappings().all()
     elements = [
         {
             "global_id": row["global_id"],
@@ -253,7 +253,7 @@ async def _ingest_reading(
             WHERE tenant_id=:tenant AND sensor_key=:sensor
         """),
         {"tenant": tenant, "sensor": sensor_key},
-    ).mappings()).first()
+    )).mappings().first()
     if not sensor:
         raise HTTPException(404, "sensor no registrado")
     observed_at = time.time()
@@ -272,7 +272,7 @@ async def _ingest_reading(
             ORDER BY opened_at DESC LIMIT 1
         """),
         {"tenant": tenant, "sensor": sensor_key},
-    ).scalars()).first()
+    )).scalars().first()
     low = sensor["low_value"]
     high = sensor["high_value"]
     band = (high - low) * 0.02
@@ -337,7 +337,7 @@ async def state(
             ORDER BY s.sensor_key
         """),
         {"tenant": tenant},
-    ).mappings()).all()
+    )).mappings().all()
     alarms = (await session.execute(
         text("""
             SELECT a.id,a.sensor_key,a.opened_at,a.closed_at,a.value,a.acknowledged_by,s.global_id
@@ -348,7 +348,7 @@ async def state(
             ORDER BY a.opened_at DESC
         """),
         {"tenant": tenant},
-    ).mappings()).all()
+    )).mappings().all()
     return {
         "sensors": [
             {

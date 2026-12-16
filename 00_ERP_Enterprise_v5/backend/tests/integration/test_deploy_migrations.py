@@ -32,7 +32,10 @@ def test_migraciones_rol_de_aplicacion_y_guarda_rls(monkeypatch):
         # guarda de arranque
         from sqlalchemy.ext.asyncio import create_async_engine
         from backend.app.db.rls_guard import assert_rls_effective
-        owner = create_async_engine(URL); app_url = make_url(URL).set(username="erp_app", password="una-clave-larga-1234567890").render_as_string(hide_password=False); app = create_async_engine(app_url)
+        async_url = make_url(URL).set(drivername="postgresql+asyncpg")
+        owner = create_async_engine(async_url)
+        app_url = async_url.set(username="erp_app", password="una-clave-larga-1234567890").render_as_string(hide_password=False)
+        app = create_async_engine(app_url)
         try:
             assert await assert_rls_effective(owner, production=False) is False
             with pytest.raises(RuntimeError, match="ARRANQUE RECHAZADO"): await assert_rls_effective(owner, production=True)

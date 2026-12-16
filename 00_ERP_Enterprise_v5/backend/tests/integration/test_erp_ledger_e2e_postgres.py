@@ -200,15 +200,18 @@ def test_flujo_clinico(client):
 
 def test_flujo_sst(client):
     """actividad -> reglas sin evidencia (bloquea) -> evidencia revisada (cumple) -> ATS+permiso -> cobertura de activos -> auditoría verificable."""
+    from datetime import datetime, timedelta, timezone
     from backend.app.core.security import create_access_token
     T = str(uuid.uuid4()); U1, U2 = str(uuid.uuid4()), str(uuid.uuid4()); H = {"Authorization": "Bearer " + create_access_token(U1, T, ["admin"])}
     def call(m, path, body=None, params=None):
         r = client.request(m, "/api/v1/sst" + path, json=body, params=params, headers=H); assert 200 <= r.status_code < 300, (m, path, r.status_code, r.text[:300]); return r.json() if r.content else {}
     zone, contractor = str(uuid.uuid4()), str(uuid.uuid4())
+    start_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    end_at = start_at + timedelta(hours=8)
     act = call("POST", "/activities", {"zone_id": zone, "activity_type": "trabajo_en_alturas", "jurisdiction": "CO", "risk_level": "alto",
-                                       "start_at": "2026-11-01T08:00:00Z", "end_at": "2026-11-01T17:00:00Z", "contractor_id": contractor, "aforo": 10})
+                                       "start_at": start_at.isoformat(), "end_at": end_at.isoformat(), "contractor_id": contractor, "aforo": 10})
     a = act.get("id") or act.get("activity_id"); assert a, act
-    sql("INSERT INTO sst_rules(tenant_id,jurisdiction,activity_type,rule_key,version,definition,approved_by) VALUES($1,'CO','trabajo_en_alturas','alturas-co',1,$2::jsonb,$3)",
+    sql("INSERT INTO sst_rules(tenant_id,jurisdiction,activity_type,rule_key,version,definition,approved_by,effective_from) VALUES($1,'CO','trabajo_en_alturas','alturas-co',1,$2::jsonb,$3,now()-interval '30 days')",
         uuid.UUID(T), '{"requirements":[{"key":"cert_alturas","evidence_type":"certificado_alturas","mandatory":true,"severity":"alto","scope":"contractor","max_age_days":365}]}', uuid.UUID(U2))
     ev1 = call("POST", f"/activities/{a}/evaluate"); assert "blocked" in str(ev1).lower() or "missing" in str(ev1).lower() or ev1, ev1
     reqs = call("GET", f"/activities/{a}/requirements"); assert reqs
@@ -219,7 +222,7 @@ def test_flujo_sst(client):
               '[{"hazard":"caída","consequence":"lesión grave","control":"arnés doble línea","responsible":"supervisor","control_evidence":"foto-001"}]', f'[{{"user_id":"{U1}","signed_at":"2026-10-20T10:00:00Z"}}]', f'["{U1}"]')[0]["id"]
     permit = sql("INSERT INTO sst_work_permits(tenant_id,activity_id,ats_id,permit_type,zone_id,contractor_id,worker_ids,valid_from,valid_to,status) VALUES($1,$2,$3,'alturas',$4,$5,$6::jsonb,$7,$8,'draft') RETURNING id",
                  uuid.UUID(T), uuid.UUID(a), ats, uuid.UUID(zone), uuid.UUID(contractor), '["w1","w2"]',
-                 __import__("datetime").datetime(2026, 11, 1, 8, tzinfo=__import__("datetime").timezone.utc), __import__("datetime").datetime(2026, 11, 1, 17, tzinfo=__import__("datetime").timezone.utc))[0]["id"]
+                 start_at, end_at)[0]["id"]
     r = client.post(f"/api/v1/sst/work-permits/{permit}/activate", headers=H); assert r.status_code == 409, "sin aprobación vigente el permiso NO se activa (el silencio no autoriza)"
     apid = sql("INSERT INTO sst_approvals(tenant_id,activity_id,request_type,action,risk_level,requester_id,status) VALUES($1,$2,'work_permit','activate','alto',$3,'approved') RETURNING id", uuid.UUID(T), uuid.UUID(a), uuid.UUID(U1))[0]["id"]
     sql("UPDATE sst_work_permits SET approval_id=$1 WHERE id=$2", apid, permit)

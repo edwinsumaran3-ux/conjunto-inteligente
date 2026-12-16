@@ -32,8 +32,15 @@ def test_no_service_contradicts_constraints():
 def test_dockerfiles_install_from_requirements_not_inline():
     for d in (ROOT / "services").glob("*/Dockerfile"):
         text = d.read_text(encoding="utf-8")
-        assert "-r requirements.txt" in text, f"{d.parent.name}: Dockerfile sin requirements.txt"
-        assert (d.parent / "requirements.txt").exists(), d.parent.name
+        install = next((line for line in text.splitlines() if line.startswith("RUN pip install")), "")
+        requirements = next(
+            (d.parent / name for name in ("requirements.lock", "requirements.txt") if f"-r {name}" in install),
+            None,
+        )
+        assert requirements is not None, f"{d.parent.name}: Dockerfile sin archivo de requisitos"
+        assert requirements.exists(), d.parent.name
+        if requirements.suffix == ".lock":
+            assert "--require-hashes" in install, f"{d.parent.name}: lock instalado sin verificar hashes"
 
 
 def test_services_import_only_declared_third_party_packages():
