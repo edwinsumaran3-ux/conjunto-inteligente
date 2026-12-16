@@ -127,7 +127,7 @@ def test_full_twin_flow(client):
     assert det["ifc"]["entity_type"] == "IFCPUMP" and det["ifc"]["properties"]["Pset_ManufacturerTypeInformation.Manufacturer"] == "ACME"
     healthy_sample = post("/telemetry/samples", {
         "point_id": pt, "value": 55, "unit": "degC",
-        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "observed_at": (now + timedelta(seconds=2)).isoformat(),
         "source": "dashboard-health-check", "source_message_id": "dashboard-valid-sample",
         "source_quality": "GOOD",
     })
@@ -185,11 +185,13 @@ def test_contrato_visor_bim_vs_api():
     src = (ROOT / "frontend" / "bim" / "src" / "api.ts").read_text()
     used = set()
     for m in re.finditer(r"[`\"](/[A-Za-z0-9_\-/{}$.]*)(?:\?[^`\"]*)?[`\"]", src):
-        p = re.sub(r"\$\{[^}]*\}", "{x}", m.group(1))
+        p = re.sub(r"\$\{suffix\}$", "", m.group(1))
+        p = re.sub(r"\$\{[^}]*\}", "{x}", p)
         if p.startswith("/") and len(p) > 1 and not p.startswith("/api/") and p != "/": used.add(p)
     assert used, "no se extrajo ninguna ruta"
     norm = lambda s: re.sub(r"\{[^}]*\}", "{x}", s)
     api_paths = {norm(p) for p in paths}
-    missing = sorted(p for p in used if f"/api/v1/digital-twin{p}" not in api_paths and norm(f"/api/v1{p}") not in api_paths)
+    namespaces = ("/api/v1/digital-twin", "/api/v1/construction", "/api/v1/reports", "/api/v1/structural-design-v2")
+    missing = sorted(p for p in used if not any(norm(f"{namespace}{p}") in api_paths for namespace in namespaces))
     assert not missing, f"rutas del visor que NO existen en el API: {missing}"
     assert "/api/v1/auth/login" in api_paths
