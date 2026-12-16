@@ -185,7 +185,11 @@ def test_contrato_visor_bim_vs_api():
     src = (ROOT / "frontend" / "bim" / "src" / "api.ts").read_text()
     used = set()
     for m in re.finditer(r"[`\"](/[A-Za-z0-9_\-/{}$.]*)(?:\?[^`\"]*)?[`\"]", src):
-        p = re.sub(r"\$\{suffix\}$", "", m.group(1))
+        p = m.group(1)
+        if "${filename}" in p:
+            used.update(p.replace("${filename}", filename) for filename in ("download-details.html", "download.xlsx"))
+            continue
+        p = re.sub(r"\$\{suffix\}$", "", p)
         p = re.sub(r"\$\{[^}]*\}", "{x}", p)
         if p.startswith("/") and len(p) > 1 and not p.startswith("/api/") and p != "/": used.add(p)
     assert used, "no se extrajo ninguna ruta"
