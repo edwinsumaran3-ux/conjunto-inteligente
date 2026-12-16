@@ -1,9 +1,9 @@
-# Bloque 7 — PowerBuilder Bridge (.NET 8)
+# Bloque 7 — PowerBuilder Bridge (.NET 10)
 
 Entrega de los archivos del Bloque 7 con la estructura solicitada.
 
 ## Rutas principales
-- `legacy/powerbuilder-admin/bridge/` — bridge .NET 8.
+- `legacy/powerbuilder-admin/bridge/` — bridge .NET 10.
 - `legacy/powerbuilder-admin/sample-pb/scripts/` — objetos PowerBuilder de referencia.
 - `legacy/powerbuilder-admin/pbl/` — contrato y guía.
 - `legacy/powerbuilder-admin/tests/` — tests de mapper y contrato.
@@ -25,7 +25,7 @@ Swagger en Development: `http://localhost:5100/swagger`.
 ## Integración local
 
 1. Aplica en el ERP la migración `0013_maintenance_operations` (`alembic upgrade head`) y arranca FastAPI en el puerto `8000`.
-2. Arranca la API central .NET 8 en `5000`, con `CoreApi__BaseUrl=http://127.0.0.1:8000`.
+2. Arranca la API central .NET 10 en `5000`, con `CoreApi__BaseUrl=http://127.0.0.1:8000`.
 3. Arranca el bridge en `5100`, con `Core__BaseUrl=http://127.0.0.1:5000` y un `PB__ServiceToken` secreto configurado fuera de `appsettings.json`.
 4. PowerBuilder envía `X-PB-Service-Token` a todos los endpoints del bridge. Inicia sesión con `POST /pb/v1/auth/login`, entrega el JWT resultante como `Authorization: Bearer ...` en las solicitudes siguientes y no envía `X-Tenant-Id`.
 

@@ -22,12 +22,13 @@ async def analyze(
     from app.core.config import get_settings
 
     expected = get_settings().internal_service_token
-    if expected and not authorization:
+    if not expected:
+        raise HTTPException(
+            status_code=503, detail="internal service authorization is not configured"
+        )
+    if not authorization:
         raise HTTPException(status_code=401, detail="missing service authorization")
-    if expected and (
-        not authorization
-        or not secrets.compare_digest(authorization, f"Bearer {expected}")
-    ):
+    if not secrets.compare_digest(authorization, f"Bearer {expected}"):
         raise HTTPException(status_code=403, detail="invalid service authorization")
     try:
         request = SpecializedRequest(

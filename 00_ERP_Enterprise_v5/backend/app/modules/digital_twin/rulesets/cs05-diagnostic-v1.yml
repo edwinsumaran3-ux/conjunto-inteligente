@@ -1,0 +1,143 @@
+version: cs05-diagnostic-v1
+status: proposed
+jurisdiction: CO
+currency: COP
+tax:
+  material_prices: included
+  iva_rate: 0.19
+aiu:
+  administration_rate: 0.08
+  contingency_rate: 0.03
+  profit_rate: 0.05
+  iva_on_profit_only: true
+catalog_codes:
+  - CO-001
+  - CO-002
+  - CO-004
+  - CO-005
+  - CO-009
+  - CO-010
+  - CO-011
+  - CO-012
+  - CO-014
+  - CO-015
+  - CO-017
+  - CO-018
+  - CO-019
+  - CO-020
+  - CO-037
+  - CO-134
+  - CO-140
+  - CO-143
+  - CO-144
+  - CO-148
+  - CO-149
+  - CO-150
+  - CO-152
+  - CO-153
+  - CO-155
+  - CO-156
+  - CO-161
+  - CO-164
+  - CO-165
+  - CO-167
+  - CO-169
+  - CO-170
+  - CO-171
+  - CO-172
+  - CO-173
+  - CO-174
+  - CO-176
+  - CO-188
+  - CO-194
+  - CO-195
+  - CO-196
+  - CO-197
+  - CO-201
+  - CO-206
+  - CO-215
+  - CO-228
+  - CO-295
+  - CO-296
+  - CO-297
+  - CO-298
+assumptions:
+  concrete_codes:
+    slabs: CO-295
+    columns: CO-296
+  reinforcement_code: CO-297
+  tie_wire_code: CO-037
+  mesh_code: CO-298
+  reinforcement_kg_per_m3:
+    slabs: 110
+    columns: 160
+    lintels: 100
+    foundations: 110
+    stairs: 120
+  tie_wire_fraction_of_reinforcement: 0.015
+  mesh_panel_area_m2: 14.1
+  mesh_overlap_fraction: 0.10
+  foundation:
+    beam_width_m: 0.30
+    beam_height_m: 0.40
+    excavation_depth_m: 0.60
+    footing_dimensions_m: [0.80, 0.80, 0.40]
+  masonry:
+    brick_code: CO-004
+    brick_dimensions_m: [0.245, 0.12, 0.06]
+    block_code: CO-005
+    block_dimensions_m: [0.39, 0.19, 0.19]
+    joint_width_m: 0.01
+    plaster_thickness_m: 0.015
+    mortar_cement_bags_per_m3: 8.0
+    mortar_sand_m3_per_m3: 1.05
+  finishes:
+    circulation_factor: 0.12
+    bathroom_wall_tile_height_m: 2.10
+    floor_screed_thickness_m: 0.03
+    roof_slope_mortar_m3_per_m2: 0.03
+    coverage_m2_per_bag:
+      tile_adhesive: 5.5
+      grout: 14.0
+      spacers: 18.0
+      stucco: 15.6
+      interior_paint: 87.5
+      exterior_paint: 60.0
+      acrylic_waterproofing: 19.0
+      cementitious_waterproofing: 8.3
+  plumbing:
+    m_4_inch_per_wc: 6.0
+    extra_m_4_inch: 18.0
+    m_2_inch_per_point: 5.0
+    m_pex_per_water_point: 8.0
+    m_1_inch_supply: 20.0
+    extra_water_points: 2
+  electrical:
+    m2_per_luminaire: 8.0
+    extra_luminaires: 6
+    perimeter_m_per_outlet: 5.0
+    extra_outlets: 5
+    gfci_outlets: 6
+    cable_m_per_light: 36
+    cable_m_per_outlet: 30
+    conduit_m_per_outlet: 8.0
+    service_cable_m: 75
+    dedicated_circuits: 3
+    30a_breakers: 2
+  stairs:
+    riser_height_m: 0.18
+    tread_depth_m: 0.28
+    width_m: 0.95
+    guardrail_length_m: 6.0
+  waste_fraction:
+    concrete: 0.05
+    reinforcement: 0.08
+    brick: 0.05
+    block: 0.05
+    mortar: 0.10
+    tile: 0.08
+    adhesive: 0.05
+    paint: 0.10
+    cable: 0.10
+    pipe: 0.10
+    mesh: 0.05

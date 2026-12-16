@@ -1,10 +1,10 @@
 # Runtime del AI Orchestrator (fijado). Equivale a [project.dependencies] de pyproject.toml.
-fastapi[standard]==0.115.6
+fastapi[standard]==0.162.0
 pydantic==2.10.4
 pydantic-settings==2.7.0
 httpx==0.28.1
 tenacity==9.0.0
-python-dotenv==1.0.1
+python-dotenv==1.2.4
 numpy==2.2.1
 opencv-python-headless==4.10.0.84
 shapely==2.0.6

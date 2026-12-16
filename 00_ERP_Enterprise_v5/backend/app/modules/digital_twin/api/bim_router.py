@@ -1,7 +1,13 @@
 """Endpoints de lectura para el Centro de Mando BIM (visor 3D + gemelo). Aditivo: no altera router.py."""
 from __future__ import annotations
-from uuid import UUID
+import asyncio
+import math
+from datetime import date
+from io import StringIO
+from uuid import UUID, uuid4
+import ezdxf
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.api.deps import AuthContext, get_auth_context, get_tenant_session
@@ -9,6 +15,305 @@ from backend.app.api.deps import AuthContext, get_auth_context, get_tenant_sessi
 router = APIRouter(prefix='/digital-twin', tags=['digital-twin-bim'])
 
 def _t(auth: AuthContext) -> UUID: return UUID(auth.tenant_id)
+
+class DesignDraftRequest(BaseModel):
+    project_type: str = Field(pattern=r"^(casa|edificio|conjunto_residencial|conjunto_casas|conjunto_edificios|empresa|fabrica|almacen|nave|hotel|centro_comercial|local_comercial)$")
+    mode: str = Field(pattern=r"^(modular|reticular|hybrid)$")
+    floors: int = Field(ge=1, le=20)
+    floor_elevations_m: list[float] = Field(min_length=1, max_length=20)
+    width_m: float = Field(ge=4, le=200)
+    depth_m: float = Field(ge=4, le=200)
+    bedrooms: int = Field(ge=0, le=100)
+    bathrooms: int = Field(ge=0, le=100)
+    quantity: int = Field(default=1, ge=1, le=1000)
+    patio: bool = True
+    stairs: bool = True
+
+
+class ProfessionalValidationRecord(BaseModel):
+    project_id: str = Field(min_length=1, max_length=200)
+    deliverable_id: str = Field(min_length=1, max_length=200)
+    deliverable_version: str = Field(min_length=1, max_length=200)
+    content_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    professional_name: str = Field(min_length=1, max_length=200)
+    professional_id: str = Field(min_length=1, max_length=200)
+    discipline: str = Field(min_length=1, max_length=200)
+    jurisdiction: str = Field(min_length=1, max_length=200)
+    scope: str = Field(min_length=1, max_length=4000)
+    criteria: str = Field(min_length=1, max_length=4000)
+    conditions: str | None = Field(default=None, max_length=4000)
+    status: str = Field(pattern=r"^(VALIDATED|VALIDATED_WITH_CONDITIONS|REJECTED)$")
+    review_date: str = Field(min_length=10, max_length=32)
+    valid_until: str | None = Field(default=None, max_length=32)
+    signature_reference: str = Field(min_length=1, max_length=500)
+
+
+@router.post('/bim/design/generate')
+async def generate_design_draft(
+    body: DesignDraftRequest,
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """Genera un DXF 2D conceptual desde datos generales, sin pretender ingeniería aprobada."""
+    if len(body.floor_elevations_m) != body.floors:
+        raise HTTPException(
+            status_code=422,
+            detail="Debe declararse una elevación para cada piso.",
+        )
+    if any(not math.isfinite(elevation) for elevation in body.floor_elevations_m):
+        raise HTTPException(
+            status_code=422,
+            detail="Las elevaciones deben ser valores numéricos finitos.",
+        )
+    if any(
+        current <= previous
+        for previous, current in zip(body.floor_elevations_m, body.floor_elevations_m[1:])
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Las elevaciones deben aumentar estrictamente desde el nivel 1.",
+        )
+
+    w = int(round(body.width_m * 1000))
+    d = int(round(body.depth_m * 1000))
+
+    doc = ezdxf.new("R2010")
+    doc.units = ezdxf.units.MM
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    for name, color in (("COTAS", 5), ("EJES", 8), ("TEXTOS", 3)):
+        doc.layers.add(name, color=color)
+    for floor_number in range(1, body.floors + 1):
+        prefix = f"NIVEL-{floor_number:02d}-"
+        for suffix, color in (("ARQ-ESPACIOS", 7), ("ARQ-MUROS", 7), ("EST-COLUMNAS", 1)):
+            doc.layers.add(prefix + suffix, color=color)
+
+    gap = max(w // 10, 2000)
+    total_width = w * body.quantity + gap * (body.quantity - 1)
+    for floor_number in range(1, body.floors + 1):
+        prefix = f"NIVEL-{floor_number:02d}-"
+        wall_layer = prefix + "ARQ-MUROS"
+        space_layer = prefix + "ARQ-ESPACIOS"
+        column_layer = prefix + "EST-COLUMNAS"
+        for unit_index in range(body.quantity):
+            offset = (w + gap) * unit_index
+            msp.add_lwpolyline(
+                [(offset, 0), (offset + w, 0), (offset + w, d), (offset, d)],
+                close=True,
+                dxfattribs={"layer": space_layer},
+            )
+            for start, end in (
+                ((offset, 0), (offset + w, 0)),
+                ((offset + w, 0), (offset + w, d)),
+                ((offset + w, d), (offset, d)),
+                ((offset, d), (offset, 0)),
+            ):
+                msp.add_line(start, end, dxfattribs={"layer": wall_layer})
+
+            if body.mode in {"modular", "hybrid"}:
+                room_count = max(body.bedrooms, 1) if body.project_type == "casa" else body.bedrooms
+                room_width = w // max(room_count + 1, 2)
+                for room_index in range(1, room_count + 1):
+                    x = offset + room_index * room_width
+                    if offset < x < offset + w:
+                        msp.add_line((x, 0), (x, d), dxfattribs={"layer": wall_layer})
+                msp.add_line(
+                    (offset, d // 2),
+                    (offset + w, d // 2),
+                    dxfattribs={"layer": wall_layer},
+                )
+
+            if body.mode in {"reticular", "hybrid"}:
+                spacing_x = max(w // 4, 3000)
+                spacing_y = max(d // 3, 3000)
+                x = spacing_x
+                while x < w:
+                    if floor_number == 1:
+                        msp.add_line(
+                            (offset + x, -500),
+                            (offset + x, d + 500),
+                            dxfattribs={"layer": "EJES"},
+                        )
+                        msp.add_text(
+                            f"A{int(x / spacing_x)}",
+                            dxfattribs={"layer": "TEXTOS", "height": 250},
+                        ).set_placement((offset + x, d + 700))
+                    x += spacing_x
+                y = spacing_y
+                grid_row = 1
+                while y < d:
+                    if floor_number == 1:
+                        msp.add_line(
+                            (offset - 500, y),
+                            (offset + w + 500, y),
+                            dxfattribs={"layer": "EJES"},
+                        )
+                        msp.add_text(
+                            str(grid_row),
+                            dxfattribs={"layer": "TEXTOS", "height": 250},
+                        ).set_placement((offset - 700, y))
+                    y += spacing_y
+                    grid_row += 1
+                x = spacing_x
+                while x < w:
+                    y = spacing_y
+                    while y < d:
+                        msp.add_circle(
+                            (offset + x, y),
+                            150,
+                            dxfattribs={"layer": column_layer},
+                        )
+                        y += spacing_y
+                    x += spacing_x
+            if unit_index and floor_number == 1:
+                msp.add_text(
+                    f"Unidad/Bloque {unit_index + 1}",
+                    dxfattribs={"layer": "TEXTOS", "height": 250},
+                ).set_placement((offset, d + 100))
+
+    for floor_number, elevation in enumerate(body.floor_elevations_m, start=1):
+        marker = (
+            f"BIM_LEVEL_ELEVATION:{floor_number:02d}={elevation:.4f}"
+            f" | NIVEL {floor_number:02d} ELEVACION IFC: {elevation:.2f} m"
+        )
+        msp.add_text(
+            marker,
+            dxfattribs={"layer": "TEXTOS", "height": 180},
+        ).set_placement((total_width + 1500, d + 600 - (floor_number - 1) * 250))
+
+    title = f"Plano {body.project_type.upper()} - modelo {body.mode.upper()} - BORRADOR"
+    msp.add_text(title, dxfattribs={"layer": "TEXTOS", "height": 400}).set_placement((0, d + 1400))
+    legend = (
+        f"{body.floors} piso(s) | {body.bedrooms} habitacion(es) | "
+        f"{body.bathrooms} baño(s) | patio={'si' if body.patio else 'no'} | "
+        f"escalera={'si' if body.stairs and body.floors > 1 else 'no'} | "
+        f"{body.quantity} bloque(s)/unidad(es)"
+    )
+    msp.add_text(legend, dxfattribs={"layer": "TEXTOS", "height": 250}).set_placement((0, d + 900))
+    total_width_m = body.width_m * body.quantity + (gap * (body.quantity - 1) / 1000)
+    msp.add_text(f"{total_width_m:.2f} m total", dxfattribs={"layer": "COTAS", "height": 300}).set_placement((total_width / 2, -700))
+    msp.add_text(f"{body.depth_m:.2f} m", dxfattribs={"layer": "COTAS", "height": 300, "rotation": 90}).set_placement((total_width + 700, d / 2))
+    footer_y = -2300
+    footer_box = [
+        (-500, footer_y),
+        (total_width + 500, footer_y),
+        (total_width + 500, footer_y + 1100),
+        (-500, footer_y + 1100),
+    ]
+    msp.add_lwpolyline(footer_box, close=True, dxfattribs={"layer": "COTAS"})
+    msp.add_text(
+        "APROBACION PROFESIONAL OBLIGATORIA",
+        dxfattribs={"layer": "TEXTOS", "height": 300},
+    ).set_placement((0, footer_y + 750))
+    msp.add_text(
+        "Antes de construir, tramitar permisos o ejecutar: revision y aprobacion del profesional competente.",
+        dxfattribs={"layer": "TEXTOS", "height": 200},
+    ).set_placement((0, footer_y + 400))
+    msp.add_text(
+        "Borrador generado automaticamente; imprimir/exportar no constituye firma ni autorizacion.",
+        dxfattribs={"layer": "TEXTOS", "height": 200},
+    ).set_placement((0, footer_y + 120))
+
+    stream = StringIO()
+    doc.write(stream)
+    filename = f"borrador_{body.project_type}_{body.mode}_{body.floors}pisos.dxf"
+    return Response(
+        content=stream.getvalue().encode("utf-8"),
+        media_type="application/dxf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Professional-Validation-Required": "true",
+            "X-Professional-Validation-State": "PENDING_PROFESSIONAL_VALIDATION",
+            "X-Delivery-State": "DRAFT",
+        },
+    )
+
+
+@router.post('/bim/design/professional-validation')
+async def record_professional_validation(
+    body: ProfessionalValidationRecord,
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession | None = Depends(get_tenant_session),
+):
+    """Persiste el manifiesto de validacion sin autenticar ni inferir la firma."""
+    for field_name, value in (
+        ("review_date", body.review_date),
+        ("valid_until", body.valid_until),
+    ):
+        if value:
+            try:
+                date.fromisoformat(value[:10])
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{field_name} must be an ISO date (YYYY-MM-DD).",
+                ) from exc
+    if body.valid_until and date.fromisoformat(body.valid_until[:10]) < date.fromisoformat(body.review_date[:10]):
+        raise HTTPException(
+            status_code=422,
+            detail="valid_until must be on or after review_date.",
+        )
+    if body.status == "VALIDATED_WITH_CONDITIONS" and not body.conditions:
+        raise HTTPException(
+            status_code=422,
+            detail="VALIDATED_WITH_CONDITIONS requires documented conditions.",
+        )
+
+    record_id = None
+    if hasattr(session, "execute"):
+        record_id = uuid4()
+        await session.execute(
+            text(
+                """
+                INSERT INTO professional_validation_records (
+                    id, tenant_id, project_id, deliverable_id, deliverable_version,
+                    content_sha256, professional_name, professional_id, discipline,
+                    jurisdiction, scope, criteria, conditions, status, review_date,
+                    valid_until, signature_reference, recorded_by
+                )
+                VALUES (
+                    :id, :tenant_id, :project_id, :deliverable_id, :deliverable_version,
+                    :content_sha256, :professional_name, :professional_id, :discipline,
+                    :jurisdiction, :scope, :criteria, :conditions, :status,
+                    CAST(:review_date AS date), CAST(NULLIF(:valid_until, '') AS date),
+                    :signature_reference, :recorded_by
+                )
+                """
+            ),
+            {
+                "id": record_id,
+                "tenant_id": auth.tenant_id,
+                "project_id": body.project_id,
+                "deliverable_id": body.deliverable_id,
+                "deliverable_version": body.deliverable_version,
+                "content_sha256": body.content_sha256,
+                "professional_name": body.professional_name,
+                "professional_id": body.professional_id,
+                "discipline": body.discipline,
+                "jurisdiction": body.jurisdiction,
+                "scope": body.scope,
+                "criteria": body.criteria,
+                "conditions": body.conditions,
+                "status": body.status,
+                "review_date": body.review_date,
+                "valid_until": body.valid_until or "",
+                "signature_reference": body.signature_reference,
+                "recorded_by": auth.subject_id,
+            },
+        )
+        await session.commit()
+
+    return {
+        "validation_status_submitted": body.status,
+        "validation_record_id": str(record_id) if record_id else None,
+        "persistence_status": "PERSISTED" if record_id else "NOT_PERSISTED",
+        "deliverable_status": "PENDING_PROFESSIONAL_VALIDATION",
+        "tenant_id": auth.tenant_id,
+        "professional_validation": body.model_dump(),
+        "warning": (
+            "The record is persisted only when a tenant database session is available. "
+            "A persisted record does not authenticate the signature or promote the deliverable automatically."
+        ),
+    }
 
 @router.get('/overview')
 async def overview(auth: AuthContext = Depends(get_auth_context), session: AsyncSession = Depends(get_tenant_session)):
@@ -70,6 +375,33 @@ async def model_versions(auth: AuthContext = Depends(get_auth_context), session:
         FROM twin_model_versions v LEFT JOIN twin_model_files f ON f.tenant_id=v.tenant_id AND f.model_version_id=v.id
         WHERE v.tenant_id=:t ORDER BY v.created_at DESC"""), {'t': _t(auth)})).mappings().all()
     return [dict(r) for r in rows]
+
+@router.get('/model-versions/{model_version_id}/structural-readiness')
+async def structural_readiness(
+    model_version_id: UUID,
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession = Depends(get_tenant_session),
+):
+    row = (await session.execute(text("""
+        SELECT v.source_format, f.filename, f.content, f.size_bytes
+          FROM twin_model_versions v
+          JOIN twin_model_files f
+            ON f.tenant_id = v.tenant_id AND f.model_version_id = v.id
+         WHERE v.tenant_id = :tenant AND v.id = :model_version_id
+    """), {'tenant': _t(auth), 'model_version_id': model_version_id})).mappings().first()
+    if not row:
+        raise HTTPException(404, 'MODEL_FILE_NOT_FOUND')
+    if not str(row['source_format'] or '').upper().startswith('IFC') and not str(row['filename']).lower().endswith('.ifc'):
+        raise HTTPException(415, 'STRUCTURAL_REVIEW_REQUIRES_IFC')
+    if row['size_bytes'] is None or int(row['size_bytes']) > 20_000_000:
+        raise HTTPException(413, 'STRUCTURAL_REVIEW_FILE_SIZE_LIMIT_EXCEEDED')
+    from backend.app.modules.digital_twin.domain.structural_readiness import analyze_structural_readiness
+    try:
+        return await asyncio.to_thread(
+            analyze_structural_readiness, bytes(row['content']), str(row['filename']),
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 @router.get('/model-versions/{model_version_id}/file')
 async def model_file(model_version_id: UUID, auth: AuthContext = Depends(get_auth_context), session: AsyncSession = Depends(get_tenant_session)):

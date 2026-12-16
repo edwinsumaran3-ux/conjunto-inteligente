@@ -10,7 +10,9 @@ describe.skipIf(!URL)("visor <-> API real", () => {
     const api = new Api(URL!, ""); const TANK = "13bz5Kktn94Ay9K8f9y71Q";
     await api.login(process.env.BIM_TENANT!, process.env.BIM_EMAIL!, process.env.BIM_PWD!); expect(api.token.length).toBeGreaterThan(20);
     const ifc = readFileSync(process.env.BIM_IFC ?? "bim/public/torre_demo.ifc", "utf8");
-    const imp = await api.importIfc(ifc, "torre_demo.ifc"); expect(imp.model_version_id ?? imp.id ?? imp.model_id).toBeTruthy();
+    const imp = await api.importIfc(ifc, "torre_demo.ifc");
+    expect(imp.model_version_id).toBeTruthy();
+    expect(imp.cde_document_id).toBeTruthy();
 
     const before = await api.lookup(TANK); expect(String(before.node_type)).toMatch(/^ifc/);                    // sin enlace: nodo técnico
     const created = await api.postJson("/nodes", { node_type: "equipment", code: "T1", name: "Tanque 1" });       // equipo operativo

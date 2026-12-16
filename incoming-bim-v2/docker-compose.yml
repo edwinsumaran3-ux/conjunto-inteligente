@@ -1,0 +1,12 @@
+services:
+  bim:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      BIM_DB_URL: sqlite+aiosqlite:////data/bim.db
+      BIM_OUTPUT_DIR: /data/dxf
+    volumes:
+      - bim-data:/data
+      - ./secrets:/secrets:ro
+volumes:
+  bim-data:

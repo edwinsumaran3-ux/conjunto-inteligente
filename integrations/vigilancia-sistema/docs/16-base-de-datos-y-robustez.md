@@ -45,6 +45,6 @@ En Docker Compose el servicio `db-migrate` corre antes que cualquier servicio qu
 - Los adaptadores de fabricante siguen siendo fail-closed (`vendor transport not configured`).
 
 ## 5. Hoja de ruta
-**Corto plazo:** ejecutar CI con Postgres real; provisionar claves HMAC por equipo en un gestor de secretos; activar `REQUIRE_AUTH_FOR_READS` y `INGEST_API_KEY`; que el dashboard envíe `X-Operator-Token`.
+**Corto plazo:** ejecutar CI con Postgres real; provisionar claves HMAC por equipo en un gestor de secretos; generar `OPERATOR_TOKEN` e `INGEST_API_KEY` distintos y garantizar que el dashboard solicite el token en tiempo de ejecución.
 **Mediano:** sustituir el token único por identidad individual (`operators` ya existe) con firma de aprobación verificada; mover `incident_timeline`/`notifications` a los servicios; particionar `events` por mes cuando supere ~50 M filas; RLS por `tenant_id`; `statement_timeout` por rol.
 **Largo:** PITR/réplicas de lectura, `pg_partman`, cifrado a nivel de columna para `payload`, adaptadores reales de fabricante con procedimiento de aceptación, pruebas de caos (partición de red, caída de broker/BD).

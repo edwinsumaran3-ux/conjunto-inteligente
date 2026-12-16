@@ -1,6 +1,6 @@
 services:
  postgres:
-  image: postgres:16.6-alpine
+  image: postgres@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
   environment:
    POSTGRES_USER: vigia
    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
@@ -15,43 +15,49 @@ services:
   depends_on: {postgres: {condition: service_healthy}}
   restart: "no"
  redis:
-  image: redis:7.4-alpine
+  image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
   command: ["redis-server","--appendonly","yes","--requirepass","${REDIS_PASSWORD:?set in .env}"]
   volumes: ["redisdata:/data"]
   healthcheck: {test: ["CMD","redis-cli","-a","${REDIS_PASSWORD}","ping"],interval: 5s,timeout: 3s,retries: 20}
  rabbitmq:
-  image: rabbitmq:4.0-management
+  image: rabbitmq@sha256:e6fefd02f62facdafd539a564595ef3e325ea0be8bd0bee632021320663c4cbb
   environment:
    RABBITMQ_DEFAULT_USER: vigia
    RABBITMQ_DEFAULT_PASS: "${RABBITMQ_PASSWORD:?set in .env}"
   volumes: ["rabbitdata:/var/lib/rabbitmq"]
   healthcheck: {test: ["CMD","rabbitmq-diagnostics","-q","ping"],interval: 10s,timeout: 5s,retries: 20}
  mosquitto:
-  image: eclipse-mosquitto:2.0.21
-  volumes: ["./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro","mqttdata:/mosquitto/data"]
-  healthcheck: {test: ["CMD-SHELL","mosquitto_ctrl dynsec getAnonymousGroup || true"],interval: 15s,timeout: 5s,retries: 5}
+  image: eclipse-mosquitto@sha256:94f5a3d7deafa59fa3440d227ddad558f59d293c612138de841eec61bfa4d353
+  volumes: ["./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro","${MQTT_PASSWORD_FILE:?set in .env}:/mosquitto/config/passwords:ro","${MQTT_ACL_FILE:?set in .env}:/mosquitto/config/acl:ro","${MQTT_TLS_DIR:?set in .env}:/mosquitto/config/tls:ro","mqttdata:/mosquitto/data"]
  ingestion:
   build: ../services/ingestion
   environment:
    REDIS_HOST: redis
-   INGEST_API_KEY: "${INGEST_API_KEY:-}"
+   INGEST_API_KEY: "${INGEST_API_KEY:?set in .env}"
+   OPERATOR_TOKEN: "${OPERATOR_TOKEN:?set in .env}"
    REDIS_PASSWORD: "${REDIS_PASSWORD}"
+   CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173}"
    RABBIT_URL: "amqp://vigia:${RABBITMQ_PASSWORD}@rabbitmq/"
    DB_DSN: "postgresql://vigia:${POSTGRES_PASSWORD}@postgres:5432/vigilancia"
   depends_on: {redis: {condition: service_healthy},rabbitmq: {condition: service_healthy},postgres: {condition: service_healthy},db-migrate: {condition: service_completed_successfully}}
-  ports: ["8000:8000"]
+  ports: ["127.0.0.1:8000:8000"]
  edge-gateway:
   build: ../edge-gateway
   environment:
    GATEWAY_ID: edge-01
-   INGEST_API_KEY: "${INGEST_API_KEY:-}"
+   INGEST_API_KEY: "${INGEST_API_KEY:?set in .env}"
    BUFFER_MAX_EVENTS: "${BUFFER_MAX_EVENTS:-50000}"
    MQTT_HOST: mosquitto
+   MQTT_PORT: "8883"
+   MQTT_USERNAME: "${MQTT_USERNAME:?set in .env}"
+   MQTT_PASSWORD: "${MQTT_PASSWORD:?set in .env}"
+   MQTT_CA_CERT: /etc/mqtt/tls/ca.crt
+   CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173}"
    PEERS: http://ingestion:8000
    RABBIT_URL: "amqp://vigia:${RABBITMQ_PASSWORD}@rabbitmq/"
   depends_on: {mosquitto: {condition: service_started},ingestion: {condition: service_started},rabbitmq: {condition: service_healthy}}
-  ports: ["8001:8000"]
-  volumes: ["edgebuffer:/var/lib/edge"]
+  ports: ["127.0.0.1:8001:8000"]
+  volumes: ["edgebuffer:/var/lib/edge","${MQTT_TLS_DIR:?set in .env}:/etc/mqtt/tls:ro"]
  worker-pool:
   build: ../services/worker-pool
   environment:
@@ -80,12 +86,12 @@ services:
    RABBIT_URL: "amqp://vigia:${RABBITMQ_PASSWORD}@rabbitmq/"
    DB_DSN: "postgresql://vigia:${POSTGRES_PASSWORD}@postgres:5432/vigilancia"
    CONJUNTO_AI_URL: "${CONJUNTO_AI_URL:-http://host.docker.internal:8000}"
+   CONJUNTO_AI_SERVICE_TOKEN: "${CONJUNTO_AI_SERVICE_TOKEN:?set in .env}"
    OPERATOR_TOKEN: "${OPERATOR_TOKEN:?set in .env}"
-   REQUIRE_AUTH_FOR_READS: "${REQUIRE_AUTH_FOR_READS:-false}"
    EQUIPMENT_HMAC_KEYS_JSON: "${EQUIPMENT_HMAC_KEYS_JSON:-}"
    CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:5173}"
   depends_on: {rabbitmq: {condition: service_healthy},postgres: {condition: service_healthy},db-migrate: {condition: service_completed_successfully}}
-  ports: ["8002:8000"]
+  ports: ["127.0.0.1:8002:8000"]
  notification-service:
   build: ../services/notification-service
   environment:
@@ -99,17 +105,17 @@ services:
    AI_MODELS: "${AI_MODELS:-}"
   ports: ["9102:9102"]
  dashboard:
-  image: node:22-alpine
+  image: node@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498
   working_dir: /app
   volumes: ["../dashboard:/app"]
-  command: ["sh","-c","npm install --no-audit --no-fund && npm run dev -- --host 0.0.0.0"]
+  command: ["sh","-c","npm ci --no-audit --no-fund && npm run dev -- --host 0.0.0.0"]
   environment: {VITE_API_URL: http://localhost:8000,VITE_EDGE_URL: http://localhost:8001,VITE_AGENT_URL: http://localhost:8002}
-  ports: ["5173:5173"]
+  ports: ["127.0.0.1:5173:5173"]
   depends_on: [ingestion,edge-gateway,agent-orchestrator]
  prometheus:
-  image: prom/prometheus:v3.1.0
+  image: prom/prometheus@sha256:6559acbd5d770b15bb3c954629ce190ac3cbbdb2b7f1c30f0385c4e05104e218
   volumes: ["./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
-  ports: ["9090:9090"]
+  ports: ["127.0.0.1:9090:9090"]
 volumes:
  pgdata: {}
  ollamadata: {}

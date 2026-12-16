@@ -1,0 +1,136 @@
+import unittest
+
+import ezdxf
+
+from dxf_preflight import analyze_dxf_document, validate_unit_selection
+from sanitation_assessment import build_sanitation_assessment
+
+
+class DxfPreflightTests(unittest.TestCase):
+    def test_flags_a_dimension_conflicting_with_declared_millimetres(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_line((0, 0), (2.6, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_linear_dim(
+            base=(0, 1),
+            p1=(0, 0),
+            p2=(2.6, 0),
+            dxfattribs={"layer": "A-COTAS"},
+        ).render()
+        modelspace.add_linear_dim(
+            base=(0, 2),
+            p1=(0, 0),
+            p2=(2.6, 0),
+            dxfattribs={"layer": "A-COTAS"},
+        ).render()
+        modelspace.add_linear_dim(
+            base=(0, 3),
+            p1=(0, 0),
+            p2=(2.6, 0),
+            dxfattribs={"layer": "A-COTAS"},
+        ).render()
+
+        report = analyze_dxf_document(document, "plan.dxf", b"fixture")
+
+        self.assertEqual(report["unit_analysis"]["status"], "NEEDS_REVIEW")
+        self.assertEqual(report["unit_analysis"]["alternative_hypothesis"]["interpretation"], "m")
+        self.assertEqual(report["unit_analysis"]["recommended_unit"], "m")
+        self.assertIn("UNIT_INTERPRETATION_NEEDS_CONFIRMATION", report["blocking_issues"])
+        self.assertEqual(report["status"], "NEEDS_REVIEW")
+
+    def test_does_not_recommend_a_unit_from_too_few_dimensions(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        document.modelspace().add_linear_dim(
+            base=(0, 1),
+            p1=(0, 0),
+            p2=(2.6, 0),
+            dxfattribs={"layer": "A-COTAS"},
+        ).render()
+
+        report = analyze_dxf_document(document, "plan.dxf", b"fixture")
+
+        self.assertEqual(report["unit_analysis"]["dimension_count"], 1)
+        self.assertIsNone(report["unit_analysis"]["recommended_unit"])
+        self.assertIsNone(report["unit_analysis"]["recommendation_reason"])
+
+    def test_keeps_mixed_door_window_layer_ambiguous_but_exempts_named_blocks(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        door_block = document.blocks.new("puerta 0.90")
+        door_block.add_line((0, 0), (0.9, 0))
+        window_block = document.blocks.new("bloque sin clasificar")
+        window_block.add_line((0, 0), (1.2, 0))
+        modelspace = document.modelspace()
+        modelspace.add_blockref("puerta 0.90", (0, 0), dxfattribs={"layer": "A-PUERTASVENTANAS"})
+        modelspace.add_blockref("bloque sin clasificar", (2, 0), dxfattribs={"layer": "A-PUERTASVENTANAS"})
+
+        report = analyze_dxf_document(document, "plan.dxf", b"fixture")
+
+        self.assertEqual(report["layer_analysis"]["ambiguous_layer_names"], ["A-PUERTASVENTANAS"])
+        self.assertEqual(report["layer_analysis"]["ambiguous_entity_count"], 1)
+        self.assertEqual(report["layer_analysis"]["ambiguous_entities"][0]["block_name"], "bloque sin clasificar")
+        self.assertIn("MIXED_SEMANTIC_LAYERS_NEED_REVIEW", report["blocking_issues"])
+
+    def test_auto_selection_rejects_units_not_supported_by_preflight(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        for offset in (1, 2, 3):
+            modelspace.add_linear_dim(
+                base=(0, offset),
+                p1=(0, 0),
+                p2=(2.6, 0),
+                dxfattribs={"layer": "A-COTAS"},
+            ).render()
+        report = analyze_dxf_document(document, "plan.dxf", b"fixture")
+
+        with self.assertRaisesRegex(ValueError, "no coincide"):
+            validate_unit_selection(report, "mm", "automatic")
+        with self.assertRaisesRegex(ValueError, "no coincide"):
+            validate_unit_selection(report, "header", "automatic")
+        validate_unit_selection(report, "m", "automatic")
+
+    def test_sanitation_assessment_never_marks_a_draft_as_contract_budget_ready(self):
+        preflight = {
+            "source": {"filename": "plan.dxf", "sha256": "a" * 64, "entity_count_modelspace": 10},
+            "discipline_coverage": {
+                "structure": {"status": "NOT_DETECTED"},
+                "mep": {"status": "NOT_DETECTED"},
+            },
+            "layer_analysis": {"ambiguous_entity_count": 2},
+        }
+        exclusions = {
+            "excluded_entity_count": 3,
+            "excluded_entity_reason_counts": {"MIXED_LAYER_CLASSIFICATION": 2},
+            "excluded_entities": [],
+            "excluded_entities_truncated": False,
+        }
+        unit = {
+            "status": "AUTO_SELECTED_FROM_DIMENSION_EVIDENCE",
+            "selected_interpretation": "m",
+            "factor_to_meters": 1.0,
+            "selection_mode": "automatic",
+        }
+        assessment = build_sanitation_assessment(
+            preflight, [], exclusions, unit, "none",
+            {"element_count": 0, "material_specified_count": 0},
+        )
+
+        self.assertEqual(assessment["contract_budget_eligibility"], "NOT_READY")
+        self.assertEqual(assessment["unresolved"]["gap_count"], 7)
+        gap_ids = {gap["id"] for gap in assessment["unresolved"]["gaps"]}
+        self.assertIn("STRUCTURAL_DISCIPLINE_NOT_EVIDENCED", gap_ids)
+        self.assertIn("MEP_DISCIPLINE_NOT_EVIDENCED", gap_ids)
+        self.assertIn("MARKET_PRICES_AND_COST_BUILDUP", gap_ids)
+        cost_gap = next(
+            gap for gap in assessment["unresolved"]["gaps"]
+            if gap["id"] == "MARKET_PRICES_AND_COST_BUILDUP"
+        )
+        self.assertEqual(cost_gap["status"], "NOT_RUN_FOR_THIS_CONVERSION")
+        self.assertIn("catálogo de materiales y precios", cost_gap["finding"])
+
+
+if __name__ == "__main__":
+    unittest.main()

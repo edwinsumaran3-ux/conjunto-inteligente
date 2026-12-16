@@ -1,0 +1,6 @@
+user edge-gateway
+topic read events/ingest
+topic write events/ack
+topic write local/alarm
+topic write actions/execute/+
+topic write cameras/+/focus

@@ -54,7 +54,7 @@ Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
 
 ## Herramientas
 
-- .NET SDK 8 + `dotnet-ef` + `dotnet-format`
+- .NET SDK 10 + `dotnet-ef` + `dotnet-format`
 - Python 3.12 + Poetry
 - Node 20 + pnpm 9 mediante Corepack
 - CMake, Ninja y toolchain C++

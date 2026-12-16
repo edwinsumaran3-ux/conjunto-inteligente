@@ -6,7 +6,7 @@ Plataforma de gestión de conjuntos residenciales (Colombia): seguridad, adminis
 - `00_ERP_Enterprise_v5/backend/` — ERP API Python/FastAPI, PostgreSQL, RLS y módulos funcionales.
 - `00_ERP_Enterprise_v5/frontend/` — frontend React/Vite del ERP.
 - `frontend/` — referencia visual estática del centro de mando; no asumir que es la aplicación operativa conectada.
-- `services/core-api-dotnet/` — API central .NET 8. `services/powerbuilder-bridge/` — puente legado.
+- `services/core-api-dotnet/` — API central .NET 10. `services/powerbuilder-bridge/` — puente legado en .NET 10.
 - `services/ai-agent/conjunto-ai-block2/` — agente/orquestador Python.
 - `integrations/vigilancia-sistema/` — cámaras, zonas, incidentes e integración de vigilancia.
 - `edge/gateway/conjunto/edge/` — gateway C++20; `edge/esp32-firmware/edge/esp32/firmware/` — firmware ESP-IDF.

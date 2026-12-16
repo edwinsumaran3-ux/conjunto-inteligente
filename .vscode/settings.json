@@ -1,0 +1,28 @@
+{
+  "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/node_modules/**": true,
+    "**/dist/**": true,
+    "**/build/**": true,
+    "**/.pio/**": true,
+    "**/.venv/**": true,
+    "**/__pycache__/**": true,
+    "**/*.ifc": true,
+    "**/*.glb": true,
+    "**/*.wasm": true
+  },
+  "search.exclude": {
+    "**/node_modules/**": true,
+    "**/dist/**": true,
+    "**/build/**": true,
+    "**/.pio/**": true,
+    "**/.venv/**": true,
+    "**/__pycache__/**": true,
+    "**/*.ifc": true,
+    "**/*.glb": true,
+    "**/*.wasm": true
+  },
+  "editor.minimap.enabled": false,
+  "editor.largeFileOptimizations": true,
+  "typescript.disableAutomaticTypeAcquisition": true
+}

@@ -1,0 +1,728 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import zipfile
+from datetime import datetime, timezone
+from pathlib import PurePosixPath
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as URLRequest, urlopen
+
+from backend.app.api.deps import AuthContext, get_auth_context, get_tenant_session
+
+router = APIRouter(prefix="/digital-twin/bim", tags=["digital-twin-bim-conversion"])
+logger = logging.getLogger(__name__)
+
+MAX_DXF_BYTES = 100 * 1024 * 1024
+MAX_IFC_BYTES = 150 * 1024 * 1024
+MAX_BIM_PRO_BYTES = 200 * 1024 * 1024
+MAX_CONVERSION_REPORT_BYTES = 16 * 1024 * 1024
+CONVERTER_TIMEOUT_SECONDS = 300
+BIM_PRO_VERSION = "2.6.7"
+ROOF_CONFIGURATIONS = {
+    "pitched",
+    "residential-slabs-015",
+    "residential-slabs-015-pitched",
+    "none",
+}
+
+
+def _safe_stem(filename: str) -> str:
+    stem = PurePosixPath(filename.replace("\\", "/")).stem
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._-")
+    return safe[:80] or "plan"
+
+
+def _model_version(
+    source_sha256: str,
+    pro: bool,
+    unit_override: str = "header",
+    roof_configuration: str = "none",
+    unit_selection_mode: str = "manual",
+) -> str:
+    if not pro:
+        return f"dxf-{source_sha256[:12]}-standard"
+
+    roof_codes = {
+        "none": "none",
+        "pitched": "pitched",
+        "residential-slabs-015": "rs015",
+        "residential-slabs-015-pitched": "rs015p",
+    }
+    unit_codes = {"header": "h", "m": "m", "mm": "mm"}
+    selection_codes = {"automatic": "a", "manual": "m", "declared": "d"}
+    conversion_version = (
+        f"bimpro-{BIM_PRO_VERSION}-r{roof_codes[roof_configuration]}"
+        f"-u{unit_codes[unit_override]}-s{selection_codes[unit_selection_mode]}"
+    )
+    return f"dxf-{source_sha256[:12]}-{conversion_version}"
+
+
+async def _read_limited_body(request: Request) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_DXF_BYTES:
+                raise HTTPException(status_code=413, detail="El DXF supera el límite de 100 MiB.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Content-Length no válido.") from exc
+
+    content = bytearray()
+    async for chunk in request.stream():
+        content.extend(chunk)
+        if len(content) > MAX_DXF_BYTES:
+            raise HTTPException(status_code=413, detail="El DXF supera el límite de 100 MiB.")
+    if not content:
+        raise HTTPException(status_code=400, detail="El archivo DXF está vacío.")
+    return bytes(content)
+
+
+def _post_to_converter(
+    url: str, token: str, content: bytes, filename: str = "source.dxf",
+) -> tuple[bytes, dict]:
+    request = URLRequest(
+        url,
+        data=content,
+        headers={
+            "Content-Type": "application/dxf",
+            "X-Worker-Token": token,
+            "X-Filename": filename,
+        },
+        method="POST",
+    )
+    with urlopen(request, timeout=CONVERTER_TIMEOUT_SECONDS) as response:
+        if response.status != 200:
+            raise HTTPError(url, response.status, "El conversor rechazó el archivo.", response.headers, None)
+        output = response.read(MAX_IFC_BYTES + 1)
+        if len(output) > MAX_IFC_BYTES:
+            raise ValueError("El IFC convertido supera el límite de 150 MiB.")
+        encoded_report = response.headers.get("X-Conversion-Report")
+        if not encoded_report:
+            raise ValueError("El conversor no devolvió el informe de calidad.")
+        report = json.loads(base64.b64decode(encoded_report, validate=True).decode("utf-8"))
+        if not isinstance(report, dict):
+            raise ValueError("El informe de conversión no es válido.")
+        return output, report
+
+
+def _post_to_converter_pro(
+    url: str,
+    token: str,
+    content: bytes,
+    unit_override: str = "header",
+    roof_configuration: str = "none",
+    unit_selection_mode: str = "manual",
+    filename: str = "source.dxf",
+) -> tuple[bytes, bytes, dict]:
+    request = URLRequest(
+        url,
+        data=content,
+        headers={
+            "Content-Type": "application/dxf",
+            "X-Worker-Token": token,
+            "X-Unit-Override": unit_override,
+            "X-Roof-Configuration": roof_configuration,
+            "X-Unit-Selection-Mode": unit_selection_mode,
+            "X-Filename": filename,
+        },
+        method="POST",
+    )
+    with urlopen(request, timeout=CONVERTER_TIMEOUT_SECONDS) as response:
+        if response.status != 200:
+            raise HTTPError(url, response.status, "El conversor rechazó el archivo.", response.headers, None)
+        payload = response.read(MAX_BIM_PRO_BYTES + 1)
+        if len(payload) > MAX_BIM_PRO_BYTES:
+            raise ValueError("El paquete BIM Pro supera el límite de 200 MiB.")
+        try:
+            with zipfile.ZipFile(io.BytesIO(payload)) as bundle:
+                output = bundle.read("model.ifc")
+                viewer_html = bundle.read("viewer.html")
+                report_info = bundle.getinfo("report.json")
+                if report_info.file_size > MAX_CONVERSION_REPORT_BYTES:
+                    raise ValueError("El informe de conversión supera el límite de 16 MiB.")
+                report = json.loads(bundle.read("report.json").decode("utf-8"))
+        except (KeyError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
+            raise ValueError("El paquete BIM Pro no contiene un informe válido.") from exc
+        if not isinstance(report, dict):
+            raise ValueError("El informe de conversión no es válido.")
+        if len(output) > MAX_IFC_BYTES:
+            raise ValueError("El IFC convertido supera el límite de 150 MiB.")
+        if not viewer_html:
+            raise ValueError("El visor BIM Pro está vacío.")
+        return output, viewer_html, report
+
+
+def _post_to_converter_preflight(
+    url: str, token: str, content: bytes, filename: str,
+) -> dict:
+    request = URLRequest(
+        url,
+        data=content,
+        headers={
+            "Content-Type": "application/dxf",
+            "X-Worker-Token": token,
+            "X-Filename": filename,
+        },
+        method="POST",
+    )
+    with urlopen(request, timeout=CONVERTER_TIMEOUT_SECONDS) as response:
+        if response.status != 200:
+            raise HTTPError(url, response.status, "El conversor rechazó el preanálisis.", response.headers, None)
+        payload = response.read(1_048_577)
+        if len(payload) > 1_048_576:
+            raise ValueError("El informe de preanálisis supera el límite de 1 MiB.")
+        report = json.loads(payload.decode("utf-8"))
+        if not isinstance(report, dict) or report.get("report_version") != "dxf-preflight-v1":
+            raise ValueError("El informe de preanálisis no cumple el contrato esperado.")
+        return report
+
+
+@router.post("/dxf/preflight")
+async def preflight_dxf(
+    request: Request,
+    x_filename: str = Header(..., alias="X-Filename", max_length=255),
+    auth: AuthContext = Depends(get_auth_context),
+) -> dict:
+    if not x_filename.lower().endswith(".dxf"):
+        raise HTTPException(status_code=415, detail="El preanálisis solo admite archivos DXF.")
+    converter_url = os.getenv("DWG_CONVERTER_URL", "").rstrip("/")
+    converter_token = os.getenv("DWG_CONVERTER_TOKEN", "")
+    if not converter_url or not converter_token:
+        raise HTTPException(status_code=503, detail="El servicio conversor IFC no está configurado.")
+    content = await _read_limited_body(request)
+    try:
+        return await asyncio.to_thread(
+            _post_to_converter_preflight,
+            f"{converter_url}/preflight",
+            converter_token,
+            content,
+            _safe_stem(x_filename) + ".dxf",
+        )
+    except HTTPError as exc:
+        logger.warning("DXF preflight service returned HTTP %s", exc.code)
+        raise HTTPException(
+            status_code=exc.code if exc.code in {413, 415, 422} else 502,
+            detail="El servicio de preanálisis no pudo procesar el DXF.",
+        ) from exc
+    except (TimeoutError, URLError) as exc:
+        logger.warning("DXF preflight service unavailable: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="No fue posible completar el preanálisis DXF.") from exc
+    except (ValueError, json.JSONDecodeError) as exc:
+        logger.warning("DXF preflight service returned an invalid response: %s", exc)
+        raise HTTPException(status_code=502, detail="El servicio de preanálisis devolvió un informe no válido.") from exc
+
+
+@router.post("/dxf/to-ifc", status_code=201)
+async def convert_dxf_to_ifc(
+    request: Request,
+    x_filename: str = Header(..., alias="X-Filename", max_length=255),
+    pro: bool = Query(False),
+    unit_override: str = Query("header"),
+    roof_configuration: str = Query("none"),
+    unit_selection_mode: str = Query("manual"),
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession = Depends(get_tenant_session),
+):
+    if not x_filename.lower().endswith(".dxf"):
+        raise HTTPException(status_code=415, detail="Este flujo solo admite archivos DXF.")
+    if unit_override not in {"header", "m", "mm"}:
+        raise HTTPException(status_code=422, detail="La unidad debe ser header, m o mm.")
+    if unit_selection_mode not in {"automatic", "manual", "declared"}:
+        raise HTTPException(status_code=422, detail="El modo de selección de unidades no es válido.")
+    if not pro and unit_override != "header":
+        raise HTTPException(status_code=400, detail="La selección de unidades solo aplica a BIM Pro.")
+    if roof_configuration not in ROOF_CONFIGURATIONS:
+        raise HTTPException(status_code=422, detail="La configuración de cubierta seleccionada no es válida.")
+    if not pro and roof_configuration != "none":
+        raise HTTPException(status_code=400, detail="La configuración de cubierta solo aplica a BIM Pro.")
+
+    converter_url = os.getenv("DWG_CONVERTER_URL", "").rstrip("/")
+    converter_token = os.getenv("DWG_CONVERTER_TOKEN", "")
+    if not converter_url or not converter_token:
+        raise HTTPException(status_code=503, detail="El servicio conversor IFC no está configurado.")
+
+    content = await _read_limited_body(request)
+    source_sha256 = hashlib.sha256(content).hexdigest()
+    tenant = UUID(auth.tenant_id)
+    converter_engine = (
+        f"ezdxf-1.4.5+IfcOpenShell-0.9.0+BIMPro-{BIM_PRO_VERSION}"
+        if pro else "ezdxf-1.4.5+IfcOpenShell-0.9.0"
+    )
+    if pro and unit_override != "header":
+        converter_engine += f"+units-{unit_override}"
+    if pro:
+        converter_engine += f"+unit-selection-{unit_selection_mode}"
+    if pro:
+        converter_engine += f"+roof-{roof_configuration}"
+    existing = (
+        await session.execute(
+            text(
+                """
+                SELECT c.id, c.model_version_id, c.output_filename, c.output_sha256,
+                       c.output_size_bytes, c.report,
+                       c.viewer_html IS NOT NULL AS has_viewer,
+                       c.converted_entity_count, d.id AS cde_document_id
+                FROM twin_bim_conversions c
+                LEFT JOIN twin_cde_documents d
+                  ON d.tenant_id=c.tenant_id AND d.model_version_id=c.model_version_id
+                WHERE c.tenant_id=:tenant AND c.source_sha256=:sha
+                  AND c.converter_engine=:engine
+                """
+            ),
+            {"tenant": tenant, "sha": source_sha256, "engine": converter_engine},
+        )
+    ).mappings().first()
+    if existing:
+        return {
+            "conversion_id": str(existing["id"]),
+            "model_version_id": str(existing["model_version_id"]),
+            "cde_document_id": str(existing["cde_document_id"]) if existing["cde_document_id"] else None,
+            "filename": existing["output_filename"],
+            "sha256": existing["output_sha256"],
+            "size_bytes": existing["output_size_bytes"],
+            "entity_count": existing["converted_entity_count"],
+            "report": dict(existing["report"]),
+            "viewer_url": f"/api/v1/digital-twin/bim/conversions/{existing['id']}/viewer" if existing["has_viewer"] else None,
+            "idempotent": True,
+        }
+
+    try:
+        converter_call = _post_to_converter_pro if pro else _post_to_converter
+        converter_url = f"{converter_url}/convert-ifc-pro" if pro else f"{converter_url}/convert-ifc"
+        converter_args = (
+            converter_url, converter_token, content, unit_override, roof_configuration,
+            unit_selection_mode, x_filename,
+        ) if pro else (
+            converter_url, converter_token, content, x_filename
+        )
+        conversion_result = await asyncio.to_thread(converter_call, *converter_args)
+        if pro:
+            output, viewer_html, report = conversion_result
+        else:
+            output, report = conversion_result
+            viewer_html = None
+    except HTTPError as exc:
+        if exc.code == 409:
+            raise HTTPException(
+                status_code=409,
+                detail="La escala del DXF requiere confirmación explícita desde el preanálisis.",
+            ) from exc
+        if exc.code == 422:
+            raise HTTPException(status_code=422, detail="El DXF no pudo convertirse a IFC.") from exc
+        logger.warning("DXF-to-IFC converter returned HTTP %s", exc.code)
+        raise HTTPException(status_code=502, detail="El servicio de conversión DXF→IFC devolvió un error.") from exc
+    except (TimeoutError, URLError) as exc:
+        logger.warning("DXF-to-IFC converter unavailable: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="No fue posible completar la conversión DXF→IFC.") from exc
+    except (ValueError, json.JSONDecodeError) as exc:
+        logger.warning("DXF-to-IFC converter returned an invalid response: %s", exc)
+        raise HTTPException(status_code=502, detail="El conversor devolvió un IFC no válido.") from exc
+
+    try:
+        output_text = output.decode("utf-8")
+        from backend.app.modules.digital_twin.domain.ifc_ingestion import parse_ifc_step
+
+        parsed = parse_ifc_step(output_text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="El IFC generado no pasó la validación.") from exc
+
+    required = {"IFCPROJECT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY"}
+    missing = sorted(required - set(parsed["entity_types"]))
+    if missing:
+        raise HTTPException(status_code=502, detail=f"El IFC generado no contiene: {', '.join(missing)}.")
+
+    output_sha256 = hashlib.sha256(output).hexdigest()
+    stem = _safe_stem(x_filename)
+    output_filename = f"{stem}.ifc"
+    version = _model_version(
+        source_sha256, pro, unit_override, roof_configuration, unit_selection_mode,
+    )
+    model_key = f"{stem}-dxf-ifc"
+    now = datetime.now(timezone.utc)
+    model_version_id = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO twin_model_versions(
+                    tenant_id, model_key, version, source_system, source_format,
+                    lifecycle_status, schema_uri, source_revision, document_ref,
+                    content_sha256, metadata
+                )
+                VALUES(
+                    :tenant, :key, :version, 'DXF_TO_IFC', 'IFC4',
+                    'DRAFT', 'https://standards.buildingsmart.org/IFC/RELEASE/IFC4/ADD2_TC1/',
+                    :revision, :document_ref, :sha, CAST(:metadata AS jsonb)
+                )
+                RETURNING id
+                """
+            ),
+            {
+                "tenant": tenant,
+                "key": model_key,
+                "version": version,
+                "revision": source_sha256[:16],
+                "document_ref": x_filename,
+                "sha": output_sha256,
+                "metadata": json.dumps(
+                    {
+                        "conversion": "DXF_TO_IFC",
+                        "source_filename": x_filename,
+                        "source_sha256": source_sha256,
+                        "report": report,
+                    }
+                ),
+            },
+        )
+    ).scalar_one()
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO twin_model_files(
+                tenant_id, model_version_id, filename, media_type,
+                size_bytes, content_sha256, content
+            )
+            VALUES(:tenant, :model_version, :filename, 'application/x-step',
+                   :size, :sha, :content)
+            """
+        ),
+        {
+            "tenant": tenant,
+            "model_version": model_version_id,
+            "filename": output_filename,
+            "size": len(output),
+            "sha": output_sha256,
+            "content": output,
+        },
+    )
+    document_id = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO twin_cde_documents(
+                    tenant_id, model_version_id, document_key, filename,
+                    media_type, content_sha256, file_size_bytes,
+                    lifecycle_state, revision, discipline, originator, metadata
+                )
+                VALUES(
+                    :tenant, :model_version, :key, :filename,
+                    'application/x-step', :sha, :size,
+                    'WIP', 'DRAFT-1', 'BIM', 'DXF_TO_IFC', CAST(:metadata AS jsonb)
+                )
+                RETURNING id
+                """
+            ),
+            {
+                "tenant": tenant,
+                "model_version": model_version_id,
+                "key": f"{model_key}:{version}",
+                "filename": output_filename,
+                "sha": output_sha256,
+                "size": len(output),
+                "metadata": json.dumps({"source_sha256": source_sha256, "report": report}),
+            },
+        )
+    ).scalar_one()
+
+    entities = parsed["entities_dict"]
+    entity_by_express = {entity["express_id"]: entity for entity in entities}
+    relation_types = {
+        "IFCRELAGGREGATES",
+        "IFCRELCONTAINEDINSPATIALSTRUCTURE",
+        "IFCRELDEFINESBYPROPERTIES",
+        "IFCRELASSOCIATESCLASSIFICATION",
+    }
+    node_rows = []
+    entity_rows = []
+    entity_node_ids = {}
+    for entity in entities:
+        node_id = None
+        if entity["global_id"] and entity["entity_type"] not in relation_types:
+            node_id = uuid4()
+            entity_node_ids[entity["express_id"]] = node_id
+            node_rows.append(
+                {
+                    "id": str(node_id),
+                    "node_type": entity["entity_type"].lower(),
+                    "code": f"IFC:{entity['global_id']}",
+                    "name": entity["name"] or entity["global_id"],
+                    "metadata": {
+                        "ifc_global_id": entity["global_id"],
+                        "model_version_id": str(model_version_id),
+                        "conversion": "BIM_PRO" if pro else "DXF_TO_IFC",
+                    },
+                }
+            )
+        entity_rows.append(
+            {
+                "express_id": entity["express_id"],
+                "entity_type": entity["entity_type"],
+                "global_id": entity["global_id"],
+                "name": entity["name"],
+                "object_type": entity["object_type"],
+                "attributes": list(parsed["by_id"][entity["express_id"]].args),
+                "properties": entity["properties"],
+                "node_id": str(node_id) if node_id else None,
+            }
+        )
+
+    if node_rows:
+        await session.execute(
+            text(
+                """
+                INSERT INTO twin_nodes(
+                    id, tenant_id, node_type, code, name, status, metadata
+                )
+                SELECT x.id::uuid, :tenant, x.node_type, x.code, x.name,
+                       'unknown', x.metadata::jsonb
+                FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(
+                    id text, node_type text, code text, name text, metadata jsonb
+                )
+                ON CONFLICT (tenant_id, code) DO NOTHING
+                """
+            ),
+            {"tenant": tenant, "rows": json.dumps(node_rows)},
+        )
+        node_codes = [row["code"] for row in node_rows]
+        node_mapping_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, code FROM twin_nodes
+                    WHERE tenant_id=:tenant
+                      AND code IN (
+                          SELECT value FROM jsonb_array_elements_text(CAST(:codes AS jsonb))
+                      )
+                    """
+                ),
+                {"tenant": tenant, "codes": json.dumps(node_codes)},
+            )
+        ).mappings().all()
+        id_to_node = {
+            express_id: UUID(str(node["id"]))
+            for express_id, node_id in entity_node_ids.items()
+            for node in node_mapping_rows
+            if node["code"] == f"IFC:{entity_by_express[express_id]['global_id']}"
+        }
+        binding_rows = [
+            {
+                "node_id": str(id_to_node[express_id]),
+                "identifier": entity_by_express[express_id]["global_id"],
+                "entity_type": entity_by_express[express_id]["entity_type"],
+            }
+            for express_id in id_to_node
+        ]
+        await session.execute(
+            text(
+                """
+                INSERT INTO twin_bindings(
+                    tenant_id, node_id, model_version_id, identifier_system,
+                    identifier_type, identifier, confidence, metadata
+                )
+                SELECT :tenant, x.node_id::uuid, :model_version, 'IFC', 'GUID',
+                       x.identifier, 1.0, jsonb_build_object('ifc_entity', x.entity_type)
+                FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(
+                    node_id text, identifier text, entity_type text
+                )
+                ON CONFLICT DO NOTHING
+                """
+            ),
+            {
+                "tenant": tenant,
+                "model_version": model_version_id,
+                "rows": json.dumps(binding_rows),
+            },
+        )
+    else:
+        id_to_node = {}
+
+    for row in entity_rows:
+        if row["node_id"] and row["express_id"] in id_to_node:
+            row["node_id"] = str(id_to_node[row["express_id"]])
+
+    await session.execute(
+        text(
+            """
+            INSERT INTO twin_ifc_entities(
+                tenant_id, model_version_id, express_id, entity_type,
+                global_id, name, object_type, attributes, properties, node_id
+            )
+            SELECT :tenant, :model_version, x.express_id, x.entity_type,
+                   x.global_id, x.name, x.object_type, x.attributes::jsonb,
+                   x.properties::jsonb, x.node_id::uuid
+            FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(
+                express_id int, entity_type text, global_id text, name text,
+                object_type text, attributes jsonb, properties jsonb, node_id text
+            )
+            """
+        ),
+        {
+            "tenant": tenant,
+            "model_version": model_version_id,
+            "rows": json.dumps(entity_rows),
+        },
+    )
+
+    relation_rows = [
+        {
+            "relation_id": relation[0],
+            "relation_type": relation[1],
+            "from_id": relation[2],
+            "to_id": relation[3],
+        }
+        for relation in parsed["relations"]
+    ]
+    if relation_rows:
+        await session.execute(
+            text(
+                """
+                INSERT INTO twin_ifc_relations(
+                    tenant_id, model_version_id, express_id, relation_type,
+                    from_express_id, to_express_id, metadata
+                )
+                SELECT :tenant, :model_version, x.relation_id, x.relation_type,
+                       x.from_id, x.to_id, '{}'::jsonb
+                FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(
+                    relation_id int, relation_type text, from_id int, to_id int
+                )
+                ON CONFLICT DO NOTHING
+                """
+            ),
+            {
+                "tenant": tenant,
+                "model_version": model_version_id,
+                "rows": json.dumps(relation_rows),
+            },
+        )
+        edge_rows = [
+            {
+                "from_node": str(id_to_node[relation[2]]),
+                "to_node": str(id_to_node[relation[3]]),
+                "relation": f"IFC_{relation[1]}",
+            }
+            for relation in parsed["relations"]
+            if relation[1] in {"aggregates", "contains"}
+            and relation[2] in id_to_node
+            and relation[3] in id_to_node
+        ]
+        if edge_rows:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO twin_edges(
+                        tenant_id, from_node, to_node, relation, metadata
+                    )
+                    SELECT :tenant, x.from_node::uuid, x.to_node::uuid,
+                           x.relation, jsonb_build_object(
+                               'model_version_id', CAST(:model_version AS text)
+                           )
+                    FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(
+                        from_node text, to_node text, relation text
+                    )
+                    ON CONFLICT DO NOTHING
+                    """
+                ),
+                {
+                    "tenant": tenant,
+                    "model_version": str(model_version_id),
+                    "rows": json.dumps(edge_rows),
+                },
+            )
+
+    conversion_id = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO twin_bim_conversions(
+                    tenant_id, model_version_id, source_filename, source_media_type,
+                    source_sha256, source_size_bytes, output_filename, output_sha256,
+                    output_size_bytes, converter_engine, status, quality_status,
+                    confidence, source_entity_count, converted_entity_count, report,
+                    viewer_html
+                )
+                VALUES(
+                    :tenant, :model_version, :source_filename, 'application/dxf',
+                    :source_sha256, :source_size, :output_filename, :output_sha256,
+                    :output_size,                     :engine,
+                    :status, :quality, :confidence, :source_count, :converted_count,
+                    CAST(:report AS jsonb), :viewer_html
+                )
+                RETURNING id
+                """
+            ),
+            {
+                "tenant": tenant,
+                "model_version": model_version_id,
+                "source_filename": x_filename,
+                "source_sha256": source_sha256,
+                "source_size": len(content),
+                "output_filename": output_filename,
+                "output_sha256": output_sha256,
+                "output_size": len(output),
+                "engine": converter_engine,
+                "status": report.get("status", "DRAFT"),
+                "quality": report.get("quality", "REVIEW_REQUIRED"),
+                "confidence": 0.55,
+                "source_count": int(report.get("source_entity_count", 0)),
+                "converted_count": int(report.get("converted_entity_count", 0)),
+                "report": json.dumps(report),
+                "viewer_html": viewer_html,
+            },
+        )
+    ).scalar_one()
+    await session.commit()
+    return {
+        "conversion_id": str(conversion_id),
+        "model_version_id": str(model_version_id),
+        "cde_document_id": str(document_id),
+        "filename": output_filename,
+        "sha256": output_sha256,
+        "size_bytes": len(output),
+        "entity_count": parsed["entity_count"],
+        "report": report,
+        "viewer_url": f"/api/v1/digital-twin/bim/conversions/{conversion_id}/viewer" if viewer_html else None,
+        "idempotent": False,
+        "created_at": now.isoformat(),
+    }
+
+
+@router.get("/conversions/{conversion_id}/viewer")
+async def get_bim_pro_viewer(
+    conversion_id: UUID,
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession = Depends(get_tenant_session),
+):
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT viewer_html, output_filename
+                FROM twin_bim_conversions
+                WHERE tenant_id=:tenant AND id=:conversion_id
+                  AND viewer_html IS NOT NULL
+                """
+            ),
+            {"tenant": UUID(auth.tenant_id), "conversion_id": conversion_id},
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Visor BIM Pro no encontrado.")
+    return Response(
+        content=bytes(row["viewer_html"]),
+        media_type="text/html",
+        headers={
+            "Content-Disposition": f'inline; filename="{_safe_stem(row["output_filename"])}-viewer.html"',
+            "Cache-Control": "private, max-age=300",
+        },
+    )

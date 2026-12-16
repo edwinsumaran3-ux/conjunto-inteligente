@@ -8,6 +8,7 @@ from app.api.specialized import router as specialized_router
 from app.core.config import get_settings
 from app.floorplan3d.router import router as floorplan3d_router
 from app.api.neural import router as neural_router
+from app.api.cad_bim import router as cad_bim_router
 
 
 @asynccontextmanager
@@ -28,3 +29,4 @@ app.include_router(procurement_router, prefix="/procurement")
 app.include_router(specialized_router, prefix="/analyze")
 app.include_router(floorplan3d_router)
 app.include_router(neural_router)
+app.include_router(cad_bim_router)

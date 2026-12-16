@@ -2,7 +2,7 @@ name: conjunto-inteligente
 
 services:
   redis:
-    image: redis:7-alpine
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: conjunto-inteligente-redis
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
     volumes:
@@ -38,8 +38,17 @@ services:
       DATABASE_URL: postgresql+asyncpg://${APP_DB_ROLE}:${APP_DB_PASSWORD}@${PG_HOST}:${PG_PORT}/${PG_DATABASE}
       REDIS_URL: redis://redis:6379/0
       APP_ENV: development
+      DWG_CONVERTER_URL: http://cad-converter:8080
+      DWG_CONVERTER_TOKEN: ${DWG_CONVERTER_TOKEN:-}
+      DWG_CONVERSION_ENABLED: ${DWG_CONVERSION_ENABLED:-false}
+      DWG_CONVERSION_GPL_REVIEWED: ${DWG_CONVERSION_GPL_REVIEWED:-false}
+      CAD_AGENT_URL: ${CAD_AGENT_URL:-http://cad-agent:8000}
+      CAD_AGENT_TOKEN: ${CAD_AGENT_TOKEN:?set in .env}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      - default
+      - cad_private
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -49,5 +58,170 @@ services:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     restart: unless-stopped
 
+  takeoff-worker:
+    profiles: ["takeoff"]
+    image: conjunto-inteligente-api:dev
+    container_name: conjunto-inteligente-takeoff-worker
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${APP_DB_ROLE}:${APP_DB_PASSWORD}@${PG_HOST}:${PG_PORT}/${PG_DATABASE}
+      TAKEOFF_WORKER_TENANT_IDS: ${TAKEOFF_WORKER_TENANT_IDS:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["python", "-m", "backend.app.modules.digital_twin.takeoff_worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 64
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+    restart: unless-stopped
+
+  cad-converter:
+    profiles: ["cad"]
+    build:
+      context: ../services/cad-converter
+      dockerfile: Dockerfile
+    image: conjunto-cad-converter:dev
+    container_name: conjunto-inteligente-cad-converter
+    environment:
+      DWG_CONVERTER_TOKEN: ${DWG_CONVERTER_TOKEN:-}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 64
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "8080"
+    networks:
+      - cad_private
+    restart: unless-stopped
+
+  cad-agent:
+    profiles: ["cad-agents"]
+    build:
+      context: ../services/ai-agent/conjunto-ai-block2
+      dockerfile: Dockerfile
+    image: conjunto-inteligente-cad-agent:dev
+    container_name: conjunto-inteligente-cad-agent
+    environment:
+      AI__LLM_PROVIDER: ollama
+      AI__LLM_ALLOWED_PROVIDERS: ollama
+      AI__OLLAMA_BASE_URL: http://ollama:11434
+      AI__LLM_TIMEOUT_SECONDS: ${CAD_AGENT_LLM_TIMEOUT_SECONDS:-180}
+      OLLAMA_NUM_PREDICT: ${CAD_AGENT_OLLAMA_NUM_PREDICT:-64}
+      OLLAMA_MODEL: ${CAD_AGENT_OLLAMA_MODEL:-llama3.2:3b}
+      AI__INTERNAL_SERVICE_TOKEN: ${CAD_AGENT_TOKEN:?set in .env}
+    depends_on:
+      ollama:
+        condition: service_healthy
+      cad-agent-model:
+        condition: service_completed_successfully
+    mem_limit: 768m
+    cpus: 1
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "8000"
+    networks:
+      - cad_private
+    restart: unless-stopped
+
+  cad-agent-gemini:
+    profiles: ["cad-gemini"]
+    build:
+      context: ../services/ai-agent/conjunto-ai-block2
+      dockerfile: Dockerfile
+    image: conjunto-inteligente-cad-agent:dev
+    container_name: conjunto-inteligente-cad-agent-gemini
+    environment:
+      AI__LLM_PROVIDER: gemini
+      AI__LLM_ALLOWED_PROVIDERS: gemini
+      AI__LLM_TIMEOUT_SECONDS: ${CAD_AGENT_LLM_TIMEOUT_SECONDS:-180}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+      AI__INTERNAL_SERVICE_TOKEN: ${CAD_AGENT_TOKEN:?set in .env}
+    mem_limit: 768m
+    cpus: 1
+    pids_limit: 128
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "8000"
+    networks:
+      - cad_private
+      - cad_model_egress
+    restart: unless-stopped
+
+  ollama:
+    profiles: ["cad-agents"]
+    image: ollama/ollama@sha256:d7edb5650ebf7affccf385e66c64dd65c73bb4d49b8d56f9d1250f5873ffcc06
+    container_name: conjunto-inteligente-cad-ollama
+    volumes:
+      - conjunto_inteligente_ollama:/root/.ollama
+    mem_limit: 3g
+    cpus: 2
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "11434"
+    networks:
+      - cad_private
+      - cad_model_egress
+    healthcheck:
+      test: ["CMD", "ollama", "ps"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  cad-agent-model:
+    profiles: ["cad-agents"]
+    image: ollama/ollama@sha256:d7edb5650ebf7affccf385e66c64dd65c73bb4d49b8d56f9d1250f5873ffcc06
+    container_name: conjunto-inteligente-cad-model-pull
+    entrypoint: ["ollama"]
+    command: ["pull", "${CAD_AGENT_OLLAMA_MODEL:-llama3.2:3b}"]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    mem_limit: 512m
+    cpus: 1
+    networks:
+      - cad_private
+    restart: "no"
+
 volumes:
   conjunto_inteligente_redis:
+  conjunto_inteligente_ollama:
+
+networks:
+  cad_private:
+    internal: true
+  cad_model_egress:
+    driver: bridge

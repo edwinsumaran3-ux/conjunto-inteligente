@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     )
     gemini_model: str = Field("gemini-3.8-flash", validation_alias="GEMINI_MODEL")
     ollama_model: str = Field("llama3.2:3b", validation_alias="OLLAMA_MODEL")
+    ollama_num_predict: int = Field(
+        64, validation_alias="OLLAMA_NUM_PREDICT", ge=32, le=2048
+    )
     ollama_base_url: str = Field(
         "http://ollama:11434", validation_alias="AI__OLLAMA_BASE_URL"
     )

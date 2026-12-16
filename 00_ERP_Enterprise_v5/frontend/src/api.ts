@@ -13,6 +13,150 @@ export type TwinOverview = {
   pending_work_requests: number;
 };
 
+export type ConstructionReport = {
+  agent: { name: string; mode: string };
+  generated_at: string;
+  scope: 'modelo_bim' | 'cartera_tenant';
+  selected_model_id: string | null;
+  models: Array<{
+    id: string;
+    model_key: string;
+    version: string;
+    source_format: string;
+    lifecycle_status: string;
+    document_ref: string | null;
+    metadata: Record<string, unknown>;
+    created_at: string;
+    entity_count: number;
+    space_count: number;
+    assigned_material_count: number;
+    not_applicable_count: number;
+  }>;
+  summary: {
+    model_count: number;
+    ifc_entity_count: number;
+    space_count: number;
+    material_assignment_count: number;
+    not_applicable_count: number;
+    material_catalog_count: number;
+    inventory_item_count: number;
+    financial_document_groups: number;
+    maintenance_order_count: number;
+  };
+  entity_types: Array<{ model_version_id: string; entity_type: string; entity_count: number }>;
+  ids_statuses: Array<{ model_version_id: string; status: string; result_count: number }>;
+  material_selections: Array<{
+    model_key: string;
+    version: string;
+    element_global_id: string;
+    not_applicable: boolean;
+    selection_note: string | null;
+    selected_at: string;
+    material_code: string | null;
+    material_name: string | null;
+    material_category: string | null;
+    material_unit: string | null;
+    quote_currency: string | null;
+    quote_unit_price: string | null;
+    quote_source_type: string | null;
+    quote_source_name: string | null;
+    quote_observed_on: string | null;
+    quote_valid_until: string | null;
+    quote_tax_treatment: string | null;
+    quote_source_url: string | null;
+    quote_region_code: string | null;
+  }>;
+  bim_quantities: Array<{
+    element_global_id: string | null;
+    element_name: string | null;
+    system_type: string;
+    area_m2: string;
+    thickness_m: string;
+    volume_m3: string;
+    status: string;
+  }>;
+  material_budget: {
+    status: string;
+    priced_subtotal_by_currency: Record<string, string>;
+    lines: Array<{
+      model_key: string | null;
+      version: string | null;
+      element_global_id: string | null;
+      element_name: string | null;
+      system_type: string | null;
+      material_code: string | null;
+      material_name: string | null;
+      unit: string | null;
+      quantity: string | null;
+      unit_price: string | null;
+      line_total: string | null;
+      currency: string | null;
+      source_type: string | null;
+      source_name: string | null;
+      source_url: string | null;
+      region_code: string | null;
+      observed_on: string | null;
+      valid_until: string | null;
+      tax_treatment: string | null;
+      status: string;
+    }>;
+    line_count: number;
+    missing_quantity_count: number;
+    missing_price_count: number;
+    reference_only_count: number;
+    scope_note: string;
+  };
+  materials: Array<{
+    code: string;
+    name: string;
+    category: string;
+    unit: string;
+    country_code: string;
+    currency: string | null;
+    unit_price: string | null;
+    source_type: string | null;
+    source_name: string | null;
+    observed_on: string | null;
+    valid_until: string | null;
+    tax_treatment: string | null;
+  }>;
+  inventory: Array<{
+    sku: string;
+    name: string;
+    unit: string;
+    active: boolean;
+    stock_quantity: string;
+    stock_updated_at: string | null;
+  }>;
+  financials: Array<{
+    direction: string;
+    currency: string;
+    lifecycle_status: string;
+    document_count: number;
+    subtotal: string | null;
+    tax_amount: string | null;
+    total_amount: string | null;
+    balance_amount: string | null;
+  }>;
+  payments: Array<{
+    direction: string;
+    currency: string;
+    status: string;
+    payment_count: number;
+    amount: string | null;
+  }>;
+  maintenance: Array<{ status: string; order_count: number; reported_cost_cop: string | null }>;
+  data_quality: {
+    material_selection_rows: number;
+    selected_material_rows: number;
+    not_applicable_rows: number;
+    selected_materials_without_quote: number;
+    financials_are_project_attributed: boolean;
+    stages_are_configured: boolean;
+    data_gaps: Array<{ area: string; detail: string }>;
+  };
+};
+
 export type TwinAnomaly = {
   anomaly_id: string;
   node_id: string;
@@ -269,6 +413,25 @@ export class DashboardApi {
     return response.json() as Promise<T>;
   }
 
+  private async requestBlob(path: string): Promise<Blob> {
+    const response = await fetch(uncachedUrl(`${this.baseUrl.replace(/\/$/, '')}${path}`), {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${this.token}` },
+    });
+
+    if (!response.ok) {
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = undefined;
+      }
+      throw new DashboardApiError(response.status, userFailureMessage(response.status, payload).message);
+    }
+
+    return response.blob();
+  }
+
   private async write<T>(path: string, body: unknown): Promise<T> {
     return this.mutate<T>('POST', path, body);
   }
@@ -348,6 +511,23 @@ export class DashboardApi {
 
   modelVersions(): Promise<TwinModelVersion[]> {
     return this.request('/api/v1/digital-twin/model-versions');
+  }
+
+  constructionReport(modelVersionId?: string): Promise<ConstructionReport> {
+    const params = new URLSearchParams();
+    if (modelVersionId) params.set('model_version_id', modelVersionId);
+    const query = params.size ? `?${params}` : '';
+    return this.request(`/api/v1/reports/construction${query}`);
+  }
+
+  downloadConstructionReport(format: 'html' | 'details' | 'xlsx', modelVersionId?: string): Promise<Blob> {
+    const params = new URLSearchParams();
+    if (modelVersionId) params.set('model_version_id', modelVersionId);
+    const query = params.size ? `?${params}` : '';
+    const path = format === 'details'
+      ? 'download-details.html'
+      : `download.${format}`;
+    return this.requestBlob(`/api/v1/reports/construction/${path}${query}`);
   }
 
   maintenanceOrders(options: { mine?: boolean; status?: string; page?: number; pageSize?: number } = {}): Promise<MaintenanceOrderPage> {

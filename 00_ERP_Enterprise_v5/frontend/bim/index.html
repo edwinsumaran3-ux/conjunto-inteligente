@@ -1,18 +1,35 @@
 <!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark"><title>BIM Twin PRO · Centro de Mando</title></head>
 <body>
-<!-- BARRA SUPERIOR: marca, estado global real del gemelo, conexión, modelo y carga de IFC -->
+<!-- BARRA SUPERIOR: marca, estado global real del gemelo, conexión, modelo y carga de IFC/DWG -->
 <header class="topbar">
   <div class="brand"><span class="logo" data-ic="cube" data-size="24"></span><h1>BIM Twin <span class="badge">PRO</span></h1></div>
+  <div id="demo-status" class="demo-status" hidden>SIMULACIÓN LOCAL · no es CCTV ni telemetría real</div>
   <div class="global-status" aria-live="polite">
-    <span class="status-pill success" id="pill-sensors" title="Puntos de medición registrados"><span data-ic="wifi"></span><b id="n-sensors">—</b> Sensores</span>
-    <span class="status-pill warning" id="pill-alerts" title="Anomalías abiertas de severidad media/baja"><span data-ic="warn"></span><b id="n-alerts">—</b> Alertas</span>
-    <span class="status-pill danger" id="pill-critical" title="Anomalías abiertas críticas o altas"><span data-ic="xcircle"></span><b id="n-critical">—</b> Críticas</span>
+    <span class="status-pill success" id="pill-sensors" title="Puntos de medición registrados"><span data-ic="wifi"></span><b id="n-sensors">—</b> <span id="label-sensors">Sensores</span></span>
+    <span class="status-pill warning" id="pill-alerts" title="Anomalías abiertas de severidad media/baja"><span data-ic="warn"></span><b id="n-alerts">—</b> <span id="label-alerts">Alertas</span></span>
+    <span class="status-pill danger" id="pill-critical" title="Anomalías abiertas críticas o altas"><span data-ic="xcircle"></span><b id="n-critical">—</b> <span id="label-critical">Críticas</span></span>
   </div>
   <div class="user-actions">
-    <select id="mv" class="select" title="Modelo IFC" aria-label="Modelo IFC"></select>
+    <select id="mv" class="select" title="Escenario o modelo BIM" aria-label="Escenario o modelo BIM"></select>
+    <select id="cad-units" class="select" title="Autoevalúa las unidades con cotas o fuerza una interpretación manual por archivo." aria-label="Unidades de coordenadas CAD">
+      <option value="auto" selected>Autoevaluar unidades</option>
+      <option value="header">Usar unidad declarada en el DXF</option>
+      <option value="m">Coordenadas en metros</option>
+      <option value="mm">Coordenadas en milímetros</option>
+    </select>
+    <select id="cad-roof" class="select" title="Elige cómo tratar losas y cubierta antes de seleccionar CAD." aria-label="Configuración de losas y cubierta">
+      <option value="residential-slabs-015-pitched" selected>Losas provisionales 0,15 m + cubierta a dos aguas</option>
+      <option value="pitched">Propuesta de cubierta a dos aguas</option>
+      <option value="residential-slabs-015">Losas residenciales provisionales · 0,15 m</option>
+      <option value="none">No inferir losas ni cubierta</option>
+    </select>
     <input id="file" type="file" accept=".ifc" hidden>
+    <input id="cad-file" type="file" accept=".dwg,.dxf" hidden>
+    <button id="report-html" class="btn ghost" title="Genera y descarga el informe detallado del modelo IFC seleccionado">Informe HTML</button>
+    <button id="report-xlsx" class="btn ghost" title="Genera y descarga el Excel del modelo IFC seleccionado">Excel</button>
     <button id="up" class="btn primary" title="Cargar un IFC: se muestra y, con sesión, se importa al gemelo"><span data-ic="upload"></span>Cargar IFC</button>
+    <button id="up-cad" class="btn ghost" title="Seleccionar un DWG o DXF para iniciar el flujo CAD→BIM">Seleccionar CAD</button>
     <div class="conn">
       <button id="conn-toggle" class="btn ghost" aria-expanded="false" aria-controls="conn-panel"><span data-ic="plug"></span><span id="conn-label">Conexión</span></button>
       <div id="conn-panel" class="popover" hidden>
@@ -34,7 +51,7 @@
 <main class="workspace">
   <!-- COLUMNA IZQUIERDA: jerarquía espacial REAL del IFC -->
   <aside class="panel-left">
-    <div class="panel-header"><h2><span data-ic="tree"></span>Espacial</h2><span class="count" id="tree-count"></span></div>
+    <div class="panel-header"><h2><span data-ic="tree"></span><span id="spatial-title">Espacial</span></h2><span class="count" id="tree-count"></span></div>
     <div class="searchbox"><span data-ic="search"></span><input id="tree-search" placeholder="Buscar por nombre, clase o GlobalId" aria-label="Buscar en el árbol"></div>
     <div class="tree-container" id="ifc-tree"><div class="empty-state"><span data-ic="folder" data-size="32"></span><p>Cargando estructura del modelo…</p></div></div>
   </aside>
@@ -42,6 +59,132 @@
   <!-- COLUMNA CENTRAL: visor 3D -->
   <section class="viewport-container" id="view">
     <canvas id="cv" aria-label="Visor 3D del modelo BIM"></canvas>
+    <section id="import-start" class="import-start" aria-labelledby="import-title">
+      <div class="import-card">
+        <span class="import-kicker">FLUJO DE IMPORTACIÓN BIM</span>
+        <h2 id="import-title">Primero, selecciona tu archivo CAD</h2>
+        <p id="import-description">El preanálisis verifica unidades, geometría, capas y evidencia disponible antes de crear un IFC de borrador.</p>
+        <label class="import-file" for="cad-budget-country">País del presupuesto preliminar
+          <select id="cad-budget-country" class="select" aria-label="País del presupuesto preliminar">
+            <option value="" selected>Elige Perú o Colombia antes de calcular</option>
+            <option value="CO">Colombia · COP</option>
+            <option value="PE">Perú · PEN</option>
+          </select>
+        </label>
+        <div id="import-default" class="import-actions">
+          <button id="start-cad" class="btn primary" type="button">Seleccionar DWG/DXF</button>
+          <button id="start-ifc" class="btn" type="button">Ya tengo un IFC</button>
+        </div>
+          <section id="design-from-zero" class="design-generator" aria-labelledby="design-title">
+            <h3 id="design-title">Construir plano desde cero</h3>
+            <p>Define los datos generales, genera el plano, revísalo y corrígelo antes de exportar. La revisión profesional se indica al final del documento impreso.</p>
+            <div class="design-grid">
+              <label>Tipo de proyecto
+                <select id="design-type" class="select">
+                  <option value="casa">Casa</option>
+                  <option value="edificio">Edificio</option>
+                  <option value="conjunto_residencial">Conjunto residencial</option>
+                  <option value="conjunto_casas">Conjunto de casas</option>
+                  <option value="conjunto_edificios">Conjunto de edificios</option>
+                  <option value="empresa">Empresa / oficina</option>
+                  <option value="fabrica">Fábrica / planta industrial</option>
+                  <option value="almacen">Almacén / depósito</option>
+                  <option value="nave">Nave industrial</option>
+                  <option value="hotel">Hotel / hospedaje</option>
+                  <option value="centro_comercial">Centro comercial</option>
+                  <option value="local_comercial">Local comercial</option>
+                </select>
+              </label>
+              <label>Modelo
+                <select id="design-mode" class="select">
+                  <option value="modular">A · Modular por ambientes</option>
+                  <option value="reticular">B · Reticular estructural</option>
+                  <option value="hybrid">C · Híbrido flexible</option>
+                </select>
+              </label>
+              <label>Pisos <input id="design-floors" type="number" min="1" max="20" value="2"></label>
+              <div class="design-level-elevations-wrap">
+                <strong>Elevación de cada nivel (m)</strong>
+                <p>Ingresa la elevación respecto al datum del proyecto. Deben aumentar en orden; no se asigna una altura predeterminada.</p>
+                <div id="design-level-elevations" class="design-level-elevations"></div>
+              </div>
+              <label>Ancho (m) <input id="design-width" type="number" min="4" max="200" step="0.1" value="12"></label>
+              <label>Fondo (m) <input id="design-depth" type="number" min="4" max="200" step="0.1" value="10"></label>
+              <label>Habitaciones <input id="design-bedrooms" type="number" min="0" max="100" value="3"></label>
+              <label>Baños <input id="design-bathrooms" type="number" min="0" max="100" value="2"></label>
+              <label id="design-quantity-label">Cantidad de bloques / locales
+                <input id="design-quantity" type="number" min="1" max="1000" value="1">
+              </label>
+            </div>
+            <label class="design-check"><input id="design-patio" type="checkbox" checked> Incluir patio</label>
+            <label class="design-check"><input id="design-stairs" type="checkbox" checked> Incluir escalera si tiene más de un piso</label>
+            <div class="import-actions">
+              <button id="generate-design" class="btn primary" type="button">Generar plano 2D borrador</button>
+              <button id="convert-generated-dxf" class="btn" type="button" hidden>Convertir este DXF a IFC</button>
+              <button id="print-design" class="btn" type="button" hidden>Imprimir resumen del proyecto</button>
+              <span id="generate-design-status" class="convert-status" role="status"></span>
+            </div>
+            <section id="design-print-page" class="design-print-page" hidden aria-label="Resumen imprimible del proyecto">
+              <h2>Resumen del proyecto</h2>
+              <dl class="design-print-summary" id="design-print-summary"></dl>
+              <footer class="design-print-footer">
+                <strong>APROBACIÓN PROFESIONAL OBLIGATORIA</strong>
+                Este documento es un borrador de diseño. Antes de construir, tramitar permisos,
+                contratar, ejecutar intervenciones u operar, debe ser revisado y aprobado por
+                el profesional competente de cada disciplina, conforme a la normativa aplicable.
+                La generación o impresión no constituye firma, cálculo certificado ni autorización.
+              </footer>
+            </section>
+          </section>
+        <div id="import-cad-guide" hidden>
+          <p id="cad-file-label" class="import-file"></p>
+          <p id="cad-conversion-notice" class="import-notice">La propuesta de presupuesto se genera desde cantidades y geometría IFC con reglas CS-05 deterministas y precios del catálogo del país elegido. No requiere que el IFC pase la revisión de entradas para análisis estructural; tampoco calcula ni certifica el diseño. Supuestos, partidas no modeladas y precios faltantes se identifican en el informe.</p>
+          <label class="import-file" for="cad-budget-profile">Costeo preliminar
+            <select id="cad-budget-profile" class="select" aria-label="Perfil de costeo preliminar">
+              <option value="cs05-diagnostic-v1" selected>Propuesta de presupuesto · reglas CS-05</option>
+              <option value="auto">Automático solo para archivos CS-05</option>
+              <option value="none">Solo convertir a IFC</option>
+            </select>
+          </label>
+          <div class="import-actions">
+            <button id="convert-dwg" class="btn" type="button">Reintentar procesamiento CAD</button>
+            <span id="convert-dwg-status" class="convert-status" role="status"></span>
+          </div>
+          <div id="cad-preflight-results" class="cad-agent-results" aria-live="polite" hidden></div>
+          <div id="cad-agent-results" class="cad-agent-results" aria-live="polite" hidden></div>
+          <ol class="import-steps">
+            <li><b>Preanálisis:</b> registra unidades, cotas, capas, bloques, ambigüedades y disciplinas no detectadas.</li>
+            <li><b>Normalización:</b> las contradicciones de escala requieren selección explícita; no se corrigen en silencio.</li>
+            <li><b>IFC borrador:</b> los elementos inferidos y excluidos quedan trazados; el resultado no se presenta como modelo aprobado.</li>
+            <li><b>IFC → gemelo:</b> requiere validar el IFC y revisar las disciplinas pendientes con el profesional responsable.</li>
+          </ol>
+          <div class="import-actions">
+            <button id="start-result-ifc" class="btn primary" type="button">Cargar IFC resultante</button>
+            <button id="start-another-cad" class="btn" type="button">Seleccionar otro CAD</button>
+          </div>
+        </div>
+        <section class="agent-team" aria-labelledby="agent-team-title">
+          <div class="agent-team-heading">
+            <h3 id="agent-team-title">Equipo de agentes BIM</h3>
+            <span class="agent-status"><i></i>Análisis automático · requiere revisión humana</span>
+          </div>
+          <p>La carga invoca análisis locales de CAD, arquitectura/estructura, MEP y sitio. Sus informes no sustituyen el modelado ni una revisión profesional.</p>
+          <ul class="agent-team-list">
+            <li><b>CAD-to-BIM Orchestrator</b><span>Coordina el flujo y las revisiones.</span></li>
+            <li><b>CAD Drawing Analyst</b><span>Revisa archivos, capas, unidades y referencias.</span></li>
+            <li><b>Architecture and Structure BIM Drafter</b><span>Prepara inventarios de arquitectura y estructura.</span></li>
+            <li><b>Building Systems BIM Coordinator</b><span>Organiza el análisis de redes MEP documentadas.</span></li>
+            <li><b>Site and Amenities BIM Drafter</b><span>Revisa entorno, accesos, zonas y amenidades.</span></li>
+            <li><b>IFC Quality and Sensor Readiness Reviewer</b><span>Revisa IFC real y prepara candidatos de activos.</span></li>
+            <li><b>BIM Memory Curator</b><span>Propone memoria de proyecto con autorización.</span></li>
+          </ul>
+          <p class="agent-run-hint">Los agentes entregan análisis y propuestas trazables; no certifican ni inventan decisiones estructurales o MEP ausentes.</p>
+        </section>
+        <p class="import-footnote">El conversor DWG→DXF requiere que el servicio privado esté activo y que hayas iniciado sesión. El conjunto de demostración está disponible en el selector superior.</p>
+        <button id="start-demo" class="import-demo" type="button">Ver conjunto residencial DEMO</button>
+        <a class="import-demo" href="./casa-cs05-pro.html" target="_blank" rel="noopener">Abrir visor Pro Casa CS-05</a>
+      </div>
+    </section>
     <div class="viewport-overlay top-left"><div class="camera-controls" id="toolbar" role="toolbar" aria-label="Controles del visor">
       <button class="icon-btn" data-act="home" title="Vista inicial (H)"><span data-ic="home"></span></button>
       <button class="icon-btn" data-act="wire" title="Alámbrico (W)" aria-pressed="false"><span data-ic="wire"></span></button>
@@ -49,6 +192,18 @@
       <button class="icon-btn" data-act="isolate" title="Aislar la selección (I)" aria-pressed="false"><span data-ic="isolate"></span></button>
       <button class="icon-btn" data-act="section" title="Corte horizontal" aria-pressed="false"><span data-ic="section"></span></button>
       <label class="section-wrap" id="section-wrap" hidden>Corte <input id="section" type="range" min="0" max="100" value="100" aria-label="Altura del plano de corte"><b id="section-val">100%</b></label>
+      <button class="viewer-mode-btn" data-act="interior" title="Selecciona un IfcSpace con geometría 3D navegable" aria-pressed="false" disabled>Vista interior</button>
+      <div id="interior-controls" class="interior-controls" hidden>
+        <button id="interior-prev" type="button" aria-label="Esquina anterior">Anterior</button>
+        <span id="interior-step" aria-live="polite">Esquina 1 / 4</span>
+        <button id="interior-next" type="button" aria-label="Siguiente esquina">Siguiente</button>
+        <span class="interior-hint">Arrastra para girar; rueda para zoom</span>
+      </div>
+      <div id="facade-color-controls" class="facade-color-controls" hidden>
+        <label class="facade-color-wrap" title="Color de muros y fachada; solo cambia la visualización del IFC">Fachada <input id="facade-color" type="color" value="#ffffff" aria-label="Color de muros y fachada"></label>
+        <button id="facade-color-reset" class="facade-color-reset" type="button" title="Restablecer el color blanco">Blanco</button>
+      </div>
+      <label id="demo-view-wrap" class="demo-view-wrap" hidden>VISTA <select id="demo-view" aria-label="Vista del conjunto"></select></label>
     </div></div>
     <div class="viewport-overlay top-left mep-overlay"><div id="mep-layers" class="mep-layers" hidden></div></div>
     <div class="viewport-overlay bottom-left"><div class="twin-legend"><h4>Gemelo Digital</h4>
@@ -66,6 +221,7 @@
       <button class="tab-btn active" role="tab" data-target="tab-inspector" aria-selected="true"><span data-ic="info"></span>Inspector</button>
       <button class="tab-btn" role="tab" data-target="tab-graph" aria-selected="false"><span data-ic="share"></span>Grafo</button>
       <button class="tab-btn" role="tab" data-target="tab-workflow" aria-selected="false"><span data-ic="flow"></span>Flujo</button>
+      <button class="tab-btn" role="tab" data-target="tab-surveillance" aria-selected="false"><span data-ic="shield"></span>Vigilancia DEMO</button>
     </div>
     <div class="tab-content active" id="tab-inspector" role="tabpanel">
       <div id="detail"><div class="empty-state"><span data-ic="cube" data-size="32"></span><p>Selecciona un elemento en el visor 3D o en el árbol.</p></div></div>
@@ -78,9 +234,61 @@
         <div id="g-tip" class="g-tip" hidden></div></div>
     </div>
     <div class="tab-content" id="tab-workflow" role="tabpanel">
+      <section class="structural-review" aria-labelledby="structural-review-title">
+        <h3 class="sec" id="structural-review-title">Revisión estructural del IFC</h3>
+        <p class="muted">Inventario de elementos y datos BIM para coordinación. No ejecuta análisis ni dimensionamiento estructural.</p>
+        <button class="btn small" id="structural-review-run" type="button">Auditar IFC seleccionado</button>
+        <div id="structural-review-result" aria-live="polite"></div>
+      </section>
+      <section class="structural-review" aria-labelledby="structural-design-v2-title">
+        <h3 class="sec" id="structural-design-v2-title">Predimensionamiento estructural · borrador</h3>
+        <p class="muted">Crea y guarda un borrador de gravedad con DXF y memoria. No es diseño constructivo ni autorización para construir. Los valores precargados son ejemplos y deben sustituirse por datos verificados del proyecto.</p>
+        <div class="structural-design-v2-grid">
+          <label class="structural-design-v2-project">ID de proyecto (UUID existente o de referencia)
+            <input id="structural-design-project-id" type="text" maxlength="36" placeholder="Pega el UUID del proyecto o crea una referencia" autocomplete="off" required>
+          </label>
+          <button class="btn small" id="structural-design-new-project-id" type="button">Generar UUID de referencia</button>
+          <label>Ejes X <input id="structural-design-nx" type="number" min="2" max="30" step="1" value="4" required></label>
+          <label>Ejes Y <input id="structural-design-ny" type="number" min="2" max="30" step="1" value="4" required></label>
+          <label>Separación X (m) <input id="structural-design-dx" type="number" min="2" max="12" step="0.1" value="6" required></label>
+          <label>Separación Y (m) <input id="structural-design-dy" type="number" min="2" max="12" step="0.1" value="6" required></label>
+          <label>Pisos <input id="structural-design-floors" type="number" min="1" max="60" step="1" value="3" required></label>
+          <label>Carga muerta (kPa) <input id="structural-design-dead" type="number" min="0.1" max="50" step="0.1" value="4.8" required></label>
+          <label>Carga viva (kPa) <input id="structural-design-live" type="number" min="0" max="50" step="0.1" value="2.4" required></label>
+          <label>Carga viva de cubierta (kPa) <input id="structural-design-roof-live" type="number" min="0" max="20" step="0.1" value="0.96" required></label>
+          <label>Concreto f'c (MPa) <input id="structural-design-fc" type="number" min="17" max="70" step="1" value="28" required></label>
+          <label>Acero fy (MPa) <input id="structural-design-fy" type="number" min="250" max="550" step="10" value="420" required></label>
+          <label>Capacidad portante (kPa) <input id="structural-design-soil" type="number" min="50" max="1000" step="10" value="150" required></label>
+          <label>Carga axial de servicio por columna (kN) <input id="structural-design-axial" type="number" min="10" max="20000" step="10" value="500" required></label>
+        </div>
+        <p class="structural-design-v2-note">El motor fija secciones de vigas 0,30 × 0,50 m y columnas 0,40 × 0,40 m, altura de columna 3 m, zona sísmica 2 y sitio D. Un UUID generado aquí solo etiqueta el borrador; no crea un proyecto en el ERP. Aplica ACI 318-19 a comprobaciones preliminares de gravedad; no calcula sismo, viento, esbeltez, P-Delta, asentamientos ni longitud de desarrollo. Verifica la capacidad portante con el estudio geotécnico. Requiere revisión profesional y norma/localidad aplicables.</p>
+        <div class="structural-design-v2-actions">
+          <button class="btn small primary" id="structural-design-generate" type="button">Generar borrador y guardar</button>
+          <button class="btn small" id="structural-design-list" type="button">Ver borradores guardados</button>
+          <button class="btn small" id="structural-design-download-dxf" type="button" disabled>Descargar DXF</button>
+          <button class="btn small" id="structural-design-download-memo" type="button" disabled>Descargar memoria</button>
+          <button class="btn small" id="structural-design-copy-validation" type="button" disabled>Copiar datos para revisión profesional</button>
+        </div>
+        <p id="structural-design-status" class="muted" role="status" aria-live="polite"></p>
+        <div id="structural-design-result" aria-live="polite"></div>
+      </section>
       <div id="wf-summary" class="wf-summary">Selecciona un equipo para ver su flujo operativo.</div>
       <div class="workflow-timeline" id="wf-timeline"></div>
       <h3 class="sec">Actividad en vivo</h3><div id="live" class="list live"><div class="muted">Sin sesión: la actividad aparece al conectar.</div></div>
+    </div>
+    <div class="tab-content" id="tab-surveillance" role="tabpanel">
+      <div class="surveillance-head"><div><span class="asset-kicker">CENTRO DE CONTROL · DEMO</span><h2>Vigilancia del conjunto</h2></div><span class="demo-live"><i></i> SIMULADO</span></div>
+      <p class="surveillance-note">Monitores virtuales para demostración. No hay cámaras conectadas ni transmisión de video real.</p>
+      <div class="operator-card"><span class="operator-avatar">OP</span><div><strong>Operador de turno · DEMO</strong><small>Consola principal · ronda virtual activa</small></div><span class="operator-state">EN PUESTO</span></div>
+      <div class="operator-card"><span class="operator-avatar">OP</span><div><strong>Operador de apoyo · DEMO</strong><small>Consola secundaria · seguimiento de accesos</small></div><span class="operator-state">EN PUESTO</span></div>
+      <div class="camera-summary"><strong>8</strong><span>canales de cámara sintéticos</span><strong>18</strong><span>personas representadas</span><strong>9</strong><span>vehículos DEMO</span></div>
+      <div class="camera-grid">
+        <button class="camera-card" data-demo-camera="security"><span class="camera-feed feed-gate"><i></i><b>CAM 01 · ACCESO</b><em>DEMO · SIN VIDEO REAL</em></span><strong>Ingreso y caseta</strong></button>
+        <button class="camera-card" data-demo-camera="landscape"><span class="camera-feed feed-park"><i></i><b>CAM 02 · PARQUE</b><em>DEMO · SIN VIDEO REAL</em></span><strong>Parque y pileta</strong></button>
+        <button class="camera-card" data-demo-camera="amenities"><span class="camera-feed feed-pool"><i></i><b>CAM 03 · PISCINA</b><em>DEMO · SIN VIDEO REAL</em></span><strong>Piscina y solárium</strong></button>
+        <button class="camera-card" data-demo-camera="amenities"><span class="camera-feed feed-sports"><i></i><b>CAM 04 · CANCHAS</b><em>DEMO · SIN VIDEO REAL</em></span><strong>Deporte y juegos</strong></button>
+      </div>
+      <h3 class="sec">Bitácora de simulación</h3><div id="demo-events" class="demo-events" aria-live="polite"></div>
     </div>
   </aside>
 </main>

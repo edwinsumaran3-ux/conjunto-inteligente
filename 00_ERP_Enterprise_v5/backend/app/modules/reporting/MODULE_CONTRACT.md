@@ -1,7 +1,19 @@
-# reporting
+# Reporting module
 
-Status: NOT IMPLEMENTED IN THIS STAGE.
+Status: IMPLEMENTED for read-only construction portfolio and BIM report snapshots.
 
-The module boundary exists to prevent accidental cross-domain coupling. Functional code must be added only after its requirements, invariants, dependencies and gates are satisfied.
+The reporting agent reads tenant-scoped source records and produces JSON, standalone
+HTML, and XLSX snapshots on demand. It does not write into source domains, alter
+financial records, or generate estimates for missing values.
 
-Forbidden: placeholder endpoints, fake persistence, silent fallbacks, cross-module database writes that bypass application services.
+## Invariants
+
+- Every query is restricted by the authenticated tenant and uses the tenant session.
+- A model-specific request must resolve to a model visible to that tenant.
+- Financial documents and inventory are tenant-level unless a verified project
+  relationship exists; they must not be allocated to a BIM model or construction stage.
+- Imported material prices remain dated reference observations, not proof of purchase.
+- Missing schedule, stage, budget, quantity, or cost relationships are surfaced as
+  coverage gaps and left blank in exports.
+- Generated exports are uncached snapshots; the source data is queried again for each
+  request.

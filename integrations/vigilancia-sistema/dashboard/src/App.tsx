@@ -1,4 +1,4 @@
-import{useEffect,useState}from"react";import{api}from"./api/client";import{Activity,AlertTriangle,Camera,Map,Shield,Cable,RadioTower,Bot}from"lucide-react";import ZonesView from"./views/ZonesView";import IncidentsView from"./views/IncidentsView";import CamerasView from"./views/CamerasView";import HealthView from"./views/HealthView";import MapView from"./views/MapView";import AgentOrchestratorView from"./views/AgentOrchestratorView";import EquipmentTopologyView from"./views/EquipmentTopologyView";import DeviceDiscoveryView from"./views/DeviceDiscoveryView";
+import{useEffect,useState}from"react";import{api,setOperatorToken}from"./api/client";import{Activity,AlertTriangle,Camera,Map,Shield,Cable,RadioTower,Bot}from"lucide-react";import ZonesView from"./views/ZonesView";import IncidentsView from"./views/IncidentsView";import CamerasView from"./views/CamerasView";import HealthView from"./views/HealthView";import MapView from"./views/MapView";import AgentOrchestratorView from"./views/AgentOrchestratorView";import EquipmentTopologyView from"./views/EquipmentTopologyView";import DeviceDiscoveryView from"./views/DeviceDiscoveryView";
 
 const tabs=["zones","incidents","cameras","agents","topology","discovery","health","map"] as const;
 const TAB_LABEL:Record<typeof tabs[number],string>={zones:"Zonas",incidents:"Incidentes",cameras:"Cámaras",agents:"Agentes",topology:"Topología",discovery:"Descubrimiento",health:"Salud",map:"Mapa"};
@@ -8,6 +8,8 @@ export default function App(){
   const[tab,setTab]=useState<typeof tabs[number]>("zones");
   const[mode,setMode]=useState("FULL");
   const[clock,setClock]=useState("");
+  const[operatorTokenInput,setOperatorTokenInput]=useState("");
+  const[operatorAuthorized,setOperatorAuthorized]=useState(false);
   useEffect(()=>{const t=setInterval(async()=>{try{await api.health();setMode("FULL")}catch{setMode("LOCAL")}},5000);return()=>clearInterval(t)},[]);
   useEffect(()=>{const t=setInterval(()=>setClock(new Date().toLocaleTimeString("es-MX")),1000);return()=>clearInterval(t)},[]);
 
@@ -25,6 +27,10 @@ export default function App(){
         <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full border border-ops-line text-ops-inkdim">
           <span className={`w-1.5 h-1.5 rounded-full ${mode==="FULL"?"bg-ops-green":"bg-ops-amber"}`} /> modo {mode}
         </span>
+        <form className="flex items-center gap-2" onSubmit={event=>{event.preventDefault();setOperatorToken(operatorTokenInput);setOperatorAuthorized(Boolean(operatorTokenInput.trim()))}}>
+          {!operatorAuthorized&&<input aria-label="Token de operador" autoComplete="current-password" className="w-32 sm:w-44 rounded border border-ops-line bg-ops-panel px-2 py-1 text-xs" type="password" placeholder="Token operador" value={operatorTokenInput} onChange={event=>setOperatorTokenInput(event.target.value)} />}
+          <button className="rounded border border-ops-line px-2 py-1 text-xs text-ops-inkdim hover:text-ops-ink" type={operatorAuthorized?"button":"submit"} onClick={operatorAuthorized?()=>{setOperatorToken("");setOperatorTokenInput("");setOperatorAuthorized(false)}:undefined}>{operatorAuthorized?"Salir":"Ingresar"}</button>
+        </form>
         <span className="font-mono-ui text-xs text-ops-inkdim tabular-nums">{clock}</span>
       </header>
 

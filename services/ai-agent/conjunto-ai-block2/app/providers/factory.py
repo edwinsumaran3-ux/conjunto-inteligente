@@ -53,6 +53,7 @@ def build_providers() -> list[LLMProvider]:
                     base_url=s.ollama_base_url,
                     model=s.ollama_model,
                     timeout=s.llm_timeout_seconds,
+                    num_predict=s.ollama_num_predict,
                 )
             )
         elif name == "openai_compatible" and s.compat_base_url:

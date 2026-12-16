@@ -1,5 +1,6 @@
-import asyncio,json,os,time
+import asyncio,json,os,time,ssl
 from fastapi import FastAPI,HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import Counter,Gauge,generate_latest,CONTENT_TYPE_LATEST
 from fastapi.responses import Response
 import paho.mqtt.client as mqtt
@@ -12,10 +13,10 @@ from device_autodiscovery import DeviceAutoDiscovery, DiscoveredDevice
 from security_headers import SecurityHeadersMiddleware
 from durable_buffer import DurableBuffer
 from correlation_id import CorrelationIdMiddleware
-GATEWAY_ID=os.getenv("GATEWAY_ID","edge-01");MQTT_HOST=os.getenv("MQTT_HOST","mosquitto");MQTT_PORT=int(os.getenv("MQTT_PORT","1883"));PEERS=os.getenv("PEERS","http://ingestion:8000").split(",");BUFFER_PATH=os.getenv("BUFFER_PATH",f"/var/lib/edge/{GATEWAY_ID}/buffer.jsonl")
+GATEWAY_ID=os.getenv("GATEWAY_ID","edge-01");MQTT_HOST=os.getenv("MQTT_HOST","mosquitto");MQTT_PORT=int(os.getenv("MQTT_PORT","8883"));MQTT_USERNAME=os.getenv("MQTT_USERNAME","");MQTT_PASSWORD=os.getenv("MQTT_PASSWORD","");MQTT_CA_CERT=os.getenv("MQTT_CA_CERT","/etc/mqtt/tls/ca.crt");INGEST_API_KEY=os.getenv("INGEST_API_KEY","");PEERS=os.getenv("PEERS","http://ingestion:8000").split(",");BUFFER_PATH=os.getenv("BUFFER_PATH",f"/var/lib/edge/{GATEWAY_ID}/buffer.jsonl")
 RABBIT_URL=os.getenv("RABBIT_URL","amqp://vigia:change-me@rabbitmq/")
 buffer=DurableBuffer(BUFFER_PATH,int(os.getenv("BUFFER_MAX_EVENTS","50000")));DROPPED=Counter("edge_buffer_dropped_total","Eventos descartados por buffer lleno");REJECTED=Counter("edge_events_rejected_total","Eventos rechazados de forma permanente por el servidor");flush_lock=None
-os.makedirs(os.path.dirname(BUFFER_PATH),exist_ok=True);app=FastAPI(title=f"Edge Gateway {GATEWAY_ID}");app.add_middleware(CorrelationIdMiddleware);app.add_middleware(SecurityHeadersMiddleware);registry=DeviceRegistry();rules=LocalRuleEngine();failover=GatewayFailover(PEERS);mesh=SensorMesh();discovery=DeviceAutoDiscovery();EVENTS=Counter("edge_events_in_total","Events",["type","priority"]);FWD=Counter("edge_events_forwarded_total","Forwarded");BUF=Gauge("edge_local_buffer_size","Local buffer");MODE=Gauge("edge_mode","0 online 1 degraded");CASCADE=Counter("edge_cascade_commands_total","Comandos de cascada cámara-sensor emitidos");loop=None;mqtt_client=None
+os.makedirs(os.path.dirname(BUFFER_PATH),exist_ok=True);app=FastAPI(title=f"Edge Gateway {GATEWAY_ID}");app.add_middleware(CorrelationIdMiddleware);app.add_middleware(SecurityHeadersMiddleware);app.add_middleware(CORSMiddleware,allow_origins=os.getenv("CORS_ORIGINS","http://localhost:5173").split(","),allow_methods=["GET","POST"],allow_headers=["Content-Type","X-Correlation-ID"]);registry=DeviceRegistry();rules=LocalRuleEngine();failover=GatewayFailover(PEERS);mesh=SensorMesh();discovery=DeviceAutoDiscovery();EVENTS=Counter("edge_events_in_total","Events",["type","priority"]);FWD=Counter("edge_events_forwarded_total","Forwarded");BUF=Gauge("edge_local_buffer_size","Local buffer");MODE=Gauge("edge_mode","0 online 1 degraded");CASCADE=Counter("edge_cascade_commands_total","Comandos de cascada cámara-sensor emitidos");loop=None;mqtt_client=None
 
 def append_local(e):
  before=buffer.dropped;buffer.append(e);BUF.set(len(buffer))
@@ -25,7 +26,7 @@ async def forward_ex(e):
  try:
   peer=await failover.pick()
   import httpx
-  hdrs={"X-Ingest-Key":os.environ["INGEST_API_KEY"]} if os.getenv("INGEST_API_KEY") else {}
+  hdrs={"X-Ingest-Key":INGEST_API_KEY}
   async with httpx.AsyncClient(timeout=3) as c:r=await c.post(peer+"/ingest",json=e,headers=hdrs)
   if r.status_code in (200,202):FWD.inc();return r.json(),False
   if 400<=r.status_code<500 and r.status_code not in (408,429):return None,True
@@ -82,7 +83,11 @@ async def handle(e):
 @app.on_event("startup")
 async def startup():
  global loop,mqtt_client
+ if not MQTT_USERNAME or not MQTT_PASSWORD:raise RuntimeError("MQTT credentials are not configured")
+ if not INGEST_API_KEY:raise RuntimeError("ingestion API key is not configured")
+ if not os.path.isfile(MQTT_CA_CERT):raise RuntimeError("MQTT CA certificate is unavailable")
  loop=asyncio.get_running_loop();mqtt_client=mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,client_id=GATEWAY_ID)
+ mqtt_client.username_pw_set(MQTT_USERNAME,MQTT_PASSWORD);mqtt_client.tls_set(ca_certs=MQTT_CA_CERT,tls_version=ssl.PROTOCOL_TLS_CLIENT)
  # CORRECCIÓN CRÍTICA: el callback on_message existía pero nunca se asignaba al cliente, por lo que los
  # eventos de los ESP32 llegaban al broker y el gateway jamás los procesaba ni los reenviaba.
  mqtt_client.on_message=on_message;mqtt_client.on_connect=on_connect

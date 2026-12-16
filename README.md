@@ -12,9 +12,9 @@ Plataforma SaaS multi-tenant para conjuntos residenciales, edificios y condomini
 | Vigilancia e integraciones IoT | `integrations/vigilancia-sistema/` | Plataforma Python y pruebas presentes; verificación de vigilancia aprobó 42 pruebas y HIL del gateway 2. |
 | Gateway C++20 | `edge/gateway/conjunto/edge/` | Compilación Linux en contenedor y suite CTest: 21 aprobadas. |
 | Firmware ESP32 | `edge/esp32-firmware/edge/esp32/firmware/` | Pruebas nativas PlatformIO configuradas en CI; hardware físico y release firmado requieren validación/provisión externa. |
-| API central .NET 8 | `services/core-api-dotnet/` | Gateway HTTP con paso de JWT, health/readiness, OpenAPI del ERP y pruebas automatizadas configuradas en CI. PostgreSQL/RLS permanecen en FastAPI. |
+| API central .NET 10 | `services/core-api-dotnet/` | Gateway HTTP con paso de JWT, health/readiness, OpenAPI del ERP y pruebas automatizadas configuradas en CI. PostgreSQL/RLS permanecen en FastAPI. |
 | API ERP de mantenimiento | `00_ERP_Enterprise_v5/backend/app/modules/maintenance/` | Órdenes con aprobación, transiciones auditadas, proveedores y asignación de residentes a unidades; migración 0013 pendiente de aplicar en despliegues existentes. |
-| Puente PowerBuilder/.NET 8 | `services/powerbuilder-bridge/ConjuntoInteligente-Bloque7-PowerBuilder-Bridge/legacy/powerbuilder-admin/` | Conectado a API central con login ERP/JWT de usuario y contratos de mantenimiento, residentes, proveedores y tenant actual; build y pruebas .NET configurados en CI. Incluye exportaciones de objetos PowerBuilder, no un `.pbl` compilable. |
+| Puente PowerBuilder/.NET 10 | `services/powerbuilder-bridge/ConjuntoInteligente-Bloque7-PowerBuilder-Bridge/legacy/powerbuilder-admin/` | Conectado a API central con login ERP/JWT de usuario y contratos de mantenimiento, residentes, proveedores y tenant actual; build y pruebas .NET configurados en CI. Incluye exportaciones de objetos PowerBuilder, no un `.pbl` compilable. |
 
 ## Brechas conocidas del workspace integrado
 
@@ -32,6 +32,8 @@ Plataforma SaaS multi-tenant para conjuntos residenciales, edificios y condomini
 ## Requisitos compartidos y arquitectura
 
 - [Trazabilidad de requisitos, revisión del ZIP y brechas](docs/PROJECT_REQUIREMENTS_TRACEABILITY.md)
+- [Gobernanza de la información para todo el proyecto](docs/INFORMATION_GOVERNANCE.md)
+- [Flujo de presupuesto BIM trazable (guía de agente)](.github/skills/ifc-construction-budgeting/SKILL.md)
 - [Arquitectura de referencia de hardware industrial](docs/HARDWARE_REFERENCE_ARCHITECTURE.md)
 - [Política operativa del agente](docs/AGENT_OPERATING_POLICY.md)
 - [Instrucciones Copilot del proyecto](.github/copilot-instructions.md)

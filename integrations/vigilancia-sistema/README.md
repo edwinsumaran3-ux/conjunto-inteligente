@@ -18,15 +18,17 @@ Esta versión corrige los fallos de integración del paquete original y conviert
 - Buffer ESP32 usa LittleFS en lugar de guardar solo índices en NVS.
 
 ## Arranque local
-1. Copia `infrastructure/.env.example` a `infrastructure/.env` y cambia todos los secretos.
-2. Ejecuta `cd infrastructure && docker compose up --build`.
-3. API: `http://localhost:8000/healthz`.
-4. Edge: `http://localhost:8001/healthz`.
-5. Dashboard: `http://localhost:5173`.
-6. Prometheus: `http://localhost:9090`.
+1. Copia `infrastructure/.env.example` a `infrastructure/.env` y reemplaza los valores de ejemplo con secretos aleatorios; comparte solo los tokens que conectan componentes del mismo límite de confianza.
+2. Provisiona `infrastructure/mosquitto/passwords` con `mosquitto_passwd` y una identidad `edge-gateway` cuyo secreto coincida con `MQTT_PASSWORD`. Prepara `infrastructure/mosquitto/tls/ca.crt`, `server.crt` y `server.key` con un certificado válido para el nombre DNS `mosquitto`; no guardes claves privadas en el repositorio.
+3. La ACL de ejemplo permite al gateway solo sus topics operativos. Agrega usuarios y permisos específicos para cada dispositivo MQTT que se conecte.
+4. Ejecuta `cd infrastructure && docker compose up --build`.
+5. API: `http://localhost:8000/healthz`.
+6. Edge: `http://localhost:8001/healthz`.
+7. Dashboard: `http://localhost:5173`. Ingresa el `OPERATOR_TOKEN` en el control de acceso; se conserva solo en memoria del navegador y no se compila en JavaScript.
+8. Prometheus: `http://localhost:9090`.
 
 ## Producción real
-Este repositorio no contiene certificados, claves privadas, credenciales, modelos de IA ni una CA real. Deben provisionarse mediante un gestor de secretos/PKI y configuración de infraestructura. Antes de producción deben ejecutarse pruebas hardware, carga, pérdida de energía, partición de red, recuperación de PostgreSQL/RabbitMQ, OTA firmado y pruebas de penetración.
+Este repositorio no contiene certificados, claves privadas, credenciales, modelos de IA ni una CA real. Deben provisionarse mediante un gestor de secretos/PKI y configuración de infraestructura. La API y el dashboard se enlazan a loopback en el Compose local; en producción deben publicarse solo detrás de un proxy autenticado con TLS. Antes de producción deben ejecutarse pruebas hardware, carga, pérdida de energía, partición de red, recuperación de PostgreSQL/RabbitMQ, OTA firmado y pruebas de penetración.
 
 ## Ampliación: agentes autónomos, cámaras 1-24, auto-descubrimiento y fusión de seguridad
 

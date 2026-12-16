@@ -1,0 +1,11 @@
+name: bim-twin
+services:
+  bim-twin:
+    build: ./bim-twin
+    ports: ["127.0.0.1:8090:8000"]
+    environment:
+      JWT_SECRET: ${JWT_SECRET:?define JWT_SECRET}
+      DB_PATH: /data/twin_v2.db
+      MQTT_HOST: ${TWIN_MQTT_HOST:-}
+    volumes: [twindata:/data]
+volumes: {twindata:}

@@ -1,0 +1,1023 @@
+import base64
+import json
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+import ezdxf
+import ifcopenshell
+from ifcopenshell.validate import json_logger, validate, validate_guid
+
+from dxf_to_bim_pro import (
+    DEFAULT_RULES,
+    MeshRec,
+    build_ifc,
+    build_takeoff,
+    build_viewer_payload,
+    default_storeys,
+    extract_meshes,
+    mesh_guid,
+    render_viewer_html,
+    stable_guid,
+    _gable_roof_mesh,
+    _storeys_from_level_layers,
+    _space_camera_views,
+    _spiral_stair_geometry,
+    unit_scale_to_meters,
+)
+
+
+def make_dxf(directory: str) -> Path:
+    document = ezdxf.new("R2018", setup=True)
+    document.units = ezdxf.units.MM
+    modelspace = document.modelspace()
+    modelspace.add_lwpolyline(
+        [(0, 0), (5000, 0), (5000, 4000), (0, 4000), (0, 0)],
+        dxfattribs={"layer": "A-MUROS"},
+    )
+    modelspace.add_lwpolyline(
+        [(500, 500), (4500, 500), (4500, 3500), (500, 3500), (500, 500)],
+        dxfattribs={"layer": "A-ESPACIO"},
+    )
+    modelspace.add_lwpolyline(
+        [(800, 800), (1200, 800), (1200, 1200), (800, 1200), (800, 800)],
+        dxfattribs={"layer": "A-MOBILIARIO"},
+    )
+    modelspace.add_lwpolyline(
+        [(1300, 1300), (1700, 1300), (1700, 1700), (1300, 1700), (1300, 1300)],
+        dxfattribs={"layer": "B-MOBILIARIO"},
+    )
+    path = Path(directory) / "plan.dxf"
+    with path.open("w", encoding="cp1252") as stream:
+        document.write(stream)
+    return path
+
+
+class DxfToBimProTests(unittest.TestCase):
+    def test_structural_design_layers_keep_ifc_semantics(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_lwpolyline(
+            [(0, 0), (0.4, 0), (0.4, 0.4), (0, 0.4)],
+            close=True,
+            dxfattribs={"layer": "STR-COL"},
+        )
+        modelspace.add_lwpolyline(
+            [(-1.55, -1.55), (1.55, -1.55), (1.55, 1.55), (-1.55, 1.55)],
+            close=True,
+            dxfattribs={"layer": "STR-FOOT"},
+        )
+        modelspace.add_lwpolyline(
+            [(0, -0.15), (6, -0.15), (6, 0.15), (0, 0.15)],
+            close=True,
+            dxfattribs={"layer": "STR-BEAM"},
+        )
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+
+        self.assertEqual(
+            {record.ifc_class for record in records},
+            {"IfcColumn", "IfcFooting", "IfcBeam"},
+        )
+        self.assertEqual(
+            {record.category for record in records},
+            {"Columnas", "Cimentaciones", "Vigas"},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "structural-layers.ifc"
+            build_ifc(records, default_storeys(), "Structural layers", "Test", "Test", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+
+        self.assertEqual(len(model.by_type("IfcColumn")), 1)
+        self.assertEqual(len(model.by_type("IfcFooting")), 1)
+        self.assertEqual(len(model.by_type("IfcBeam")), 1)
+
+    def test_semantic_level_layers_build_multistorey_ifc_with_shared_xy_alignment(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        for floor_number in (1, 2):
+            prefix = f"NIVEL-{floor_number:02d}-"
+            modelspace.add_line(
+                (0, 0), (6000, 0),
+                dxfattribs={"layer": prefix + "ARQ-MUROS"},
+            )
+            modelspace.add_lwpolyline(
+                [(500, 500), (5500, 500), (5500, 4500), (500, 4500)],
+                close=True,
+                dxfattribs={"layer": prefix + "ARQ-ESPACIOS"},
+            )
+        modelspace.add_text(
+            "BIM_LEVEL_ELEVATION:01=0.0000",
+            dxfattribs={"layer": "TEXTOS"},
+        )
+        modelspace.add_text(
+            "BIM_LEVEL_ELEVATION:02=4.1500",
+            dxfattribs={"layer": "TEXTOS"},
+        )
+
+        storeys = _storeys_from_level_layers(document)
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "semantic-levels-test.ifc"
+            build_ifc(records, storeys, "Semantic levels", "Test", "Test", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+
+        self.assertEqual([storey.name for storey in storeys], ["Planta Baja", "Planta Alta", "Azotea"])
+        self.assertEqual(
+            {(record.storey, record.elev) for record in records},
+            {("Planta Baja", 0.0), ("Planta Alta", 4.15)},
+        )
+        self.assertEqual(
+            [(storey.Name, storey.Elevation) for storey in sorted(model.by_type("IfcBuildingStorey"), key=lambda item: item.Elevation)],
+            [("Planta Baja", 0.0), ("Planta Alta", 4.15)],
+        )
+
+    def test_ignores_wall_hatch_patterns_as_annotation_geometry(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        for offset in (0, 500):
+            document.modelspace().add_line(
+                (offset, 0), (offset + 500, 0),
+                dxfattribs={"layer": "A-WALL-PATT"},
+            )
+        document.modelspace().add_line(
+            (1000, 0), (2500, 0),
+            dxfattribs={"layer": "A-WALL"},
+        )
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+
+        walls = [record for record in records if record.category == "Muros"]
+        self.assertEqual(len(walls), 1)
+        self.assertEqual(walls[0].psets["BIMPro_Source"]["CapaDXF"], "A-WALL")
+
+    def test_pitched_roof_mesh_has_slope_and_closed_shell(self):
+        hull = [(0.0, 0.0), (6.0, 0.0), (6.0, 10.0), (0.0, 10.0)]
+
+        verts, tris = _gable_roof_mesh(hull, 2.7, 30.0, 0.15)
+
+        self.assertTrue(verts)
+        self.assertTrue(tris)
+        self.assertAlmostEqual(max(point[2] for point in verts), 3.6)
+        self.assertAlmostEqual(min(point[2] for point in verts), 2.55)
+        edge_counts = {}
+        for triangle in tris:
+            for index in range(3):
+                edge = tuple(sorted((triangle[index], triangle[(index + 1) % 3])))
+                edge_counts[edge] = edge_counts.get(edge, 0) + 1
+        self.assertTrue(all(count == 2 for count in edge_counts.values()))
+
+    def test_converts_line_entities_to_wall_segments(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        document.modelspace().add_line(
+            (0, 0), (5000, 0), dxfattribs={"layer": "A-MUROS"}
+        )
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+
+        self.assertEqual(len(records), 1)
+        wall = records[0]
+        self.assertEqual(wall.category, "Muros")
+        self.assertAlmostEqual(max(point[0] for point in wall.verts) - min(point[0] for point in wall.verts), 5.0)
+        self.assertAlmostEqual(max(point[1] for point in wall.verts) - min(point[1] for point in wall.verts), 0.12)
+        self.assertAlmostEqual(max(point[2] for point in wall.verts) - min(point[2] for point in wall.verts), 2.7)
+
+    def test_explicit_metre_override_takes_precedence_over_dxf_header(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        document.modelspace().add_line(
+            (0, 0), (12, 0), dxfattribs={"layer": "A-MUROS"}
+        )
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), "m")
+
+        wall = records[0]
+        self.assertAlmostEqual(max(point[0] for point in wall.verts) - min(point[0] for point in wall.verts), 12.0)
+        self.assertEqual(wall.psets["BIMPro_Source"]["UnitOverride"], "m")
+        self.assertEqual(wall.psets["BIMPro_Source"]["UnitScaleToMeters"], 1.0)
+
+    def test_inherits_insert_layer_and_does_not_treat_layer_zero_as_walls(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        block = document.blocks.new("LINEWORK")
+        block.add_line((0, 0), (5000, 0), dxfattribs={"layer": "0"})
+        modelspace = document.modelspace()
+        modelspace.add_blockref("LINEWORK", (0, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_blockref("LINEWORK", (10000, 0), dxfattribs={"layer": "A-SIMB EJES"})
+        modelspace.add_line((20000, 0), (25000, 0), dxfattribs={"layer": "0"})
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        self.assertEqual(len(records), 1)
+        inherited_wall = next(record for record in records if record.category == "Muros")
+        self.assertEqual(inherited_wall.psets["BIMPro_Source"]["CapaDXF"], "A-MUROS")
+        self.assertEqual(inherited_wall.psets["BIMPro_Source"]["CapaDXFOriginal"], "0")
+        self.assertGreaterEqual(stats["excluded_entity_reason_counts"]["NO_SEMANTIC_CLASSIFICATION"], 1)
+
+    def test_applies_insert_rotation_and_scale_only_once(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        block = document.blocks.new("TRANSFORMED_LINE")
+        block.add_line((0, 0), (1, 0), dxfattribs={"layer": "0"})
+        document.modelspace().add_blockref(
+            "TRANSFORMED_LINE",
+            (10, 5),
+            dxfattribs={"layer": "A-MUROS", "xscale": 2, "yscale": 2, "rotation": 90},
+        )
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), "m")
+
+        self.assertEqual(len(records), 1)
+        wall = records[0]
+        self.assertAlmostEqual(min(point[0] for point in wall.verts), 9.94)
+        self.assertAlmostEqual(max(point[0] for point in wall.verts), 10.06)
+        self.assertAlmostEqual(min(point[1] for point in wall.verts), 5.0)
+        self.assertAlmostEqual(max(point[1] for point in wall.verts), 7.0)
+
+    def test_scales_millimetre_geometry_to_ifc_metres(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        document.modelspace().add_lwpolyline(
+            [(0, 0), (5000, 0), (5000, 4000), (0, 4000)],
+            close=True,
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+
+        wall = next(record for record in records if record.category == "Muros")
+        for axis, expected in enumerate((5.0, 4.0, 2.7)):
+            extent = max(point[axis] for point in wall.verts) - min(point[axis] for point in wall.verts)
+            self.assertAlmostEqual(extent, expected, places=6)
+
+    def test_rejects_metre_sized_plan_declared_as_millimetres(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        document.modelspace().add_lwpolyline(
+            [(0, 0), (5, 0), (5, 4), (0, 4)],
+            close=True,
+            dxfattribs={"layer": "A-MUROS"},
+        )
+
+        with self.assertRaisesRegex(ValueError, "La planta mide menos de 1 m"):
+            extract_meshes(document, DEFAULT_RULES, default_storeys())
+
+    def test_assigns_and_aligns_explicit_side_by_side_floor_plans(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2500, 5000), "layer": "A-TEXTOS"})
+        modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (17500, 5000), "layer": "A-TEXTOS"})
+        modelspace.add_lwpolyline(
+            [(0, 0), (5000, 0), (5000, 4000), (0, 4000)],
+            close=True,
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        modelspace.add_lwpolyline(
+            [(15000, 0), (20000, 0), (20000, 4000), (15000, 4000)],
+            close=True,
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        modelspace.add_lwpolyline(
+            [(500, 500), (4500, 500), (4500, 3500), (500, 3500)],
+            close=True,
+            dxfattribs={"layer": "A-ESPACIO"},
+        )
+        modelspace.add_lwpolyline(
+            [(15500, 500), (19500, 500), (19500, 3500), (15500, 3500)],
+            close=True,
+            dxfattribs={"layer": "A-ESPACIO"},
+        )
+
+        storeys = default_storeys()
+        stats = {}
+        default_records = extract_meshes(document, DEFAULT_RULES, storeys)
+        self.assertFalse(any(record.category == "Cubiertas" for record in default_records))
+        records = extract_meshes(document, DEFAULT_RULES, storeys, stats=stats, roof_configuration="pitched")
+        walls = [record for record in records if record.category == "Muros"]
+        ground = next(record for record in walls if record.storey == "Planta Baja")
+        upper = next(record for record in walls if record.storey == "Planta Alta")
+        roofs = [record for record in records if record.category == "Cubiertas"]
+
+        self.assertEqual(len(walls), 2)
+        self.assertEqual(len(roofs), 1)
+        self.assertEqual(roofs[0].ifc_class, "IfcRoof")
+        self.assertEqual(roofs[0].psets["BIMPro_Roof"]["GeometryStatus"], "SUPUESTO")
+        self.assertEqual(roofs[0].psets["BIMPro_Roof"]["RoofType"], "PITCHED_GABLE")
+        self.assertEqual(roofs[0].psets["BIMPro_Roof"]["PitchPercent"], 30.0)
+        self.assertEqual(roofs[0].psets["BIMPro_Roof"]["MaterialSpecification"], "NOT_SPECIFIED")
+        self.assertEqual(roofs[0].psets["BIMPro_Roof"]["ConstructionUse"], "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING")
+        self.assertTrue(stats["inferred_roof"]["generated"])
+        self.assertEqual(stats["inferred_roof"]["status"], "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING")
+        self.assertEqual(upper.elev, 3.0)
+        for axis in (0, 1):
+            self.assertAlmostEqual(min(point[axis] for point in ground.verts), min(point[axis] for point in upper.verts))
+            self.assertAlmostEqual(max(point[axis] for point in ground.verts), max(point[axis] for point in upper.verts))
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "two-storey.ifc"
+            build_ifc(records, storeys, "Test", "Tester", "Test Lab", str(output))
+            model = ifcopenshell.open(str(output))
+
+        self.assertEqual(len(model.by_type("IfcBuilding")), 1)
+        self.assertEqual(
+            [storey.Name for storey in model.by_type("IfcBuildingStorey")],
+            ["Planta Baja", "Planta Alta"],
+        )
+        self.assertEqual(len(model.by_type("IfcRoof")), 1)
+        _, viewer_meta = build_viewer_payload(records, storeys, [], "Test")
+        self.assertEqual(
+            [storey["name"] for storey in viewer_meta["storeys"]],
+            ["Planta Baja", "Planta Alta"],
+        )
+
+        slab_stats = {}
+        slab_records = extract_meshes(
+            document,
+            DEFAULT_RULES,
+            storeys,
+            stats=slab_stats,
+            roof_configuration="residential-slabs-015",
+        )
+        slabs = [record for record in slab_records if record.ifc_class == "IfcSlab"]
+        self.assertEqual(len(slabs), 3)
+        self.assertEqual([record.category for record in slabs], ["Losas", "Losas", "Cubiertas"])
+        self.assertEqual(slabs[0].name, "Firme PB (provisional)")
+        self.assertEqual(slab_stats["inferred_ground_floor_slab"]["generated"], 1)
+        self.assertFalse(any(record.ifc_class == "IfcRoof" for record in slab_records))
+        self.assertEqual(slab_stats["inferred_interfloor_slabs"]["generated"], 1)
+        self.assertTrue(slab_stats["inferred_roof"]["generated"])
+        self.assertGreater(slab_stats["inferred_roof"]["footprint_area_m2"], 0)
+        json.dumps(slab_stats, allow_nan=False)
+        for slab in slabs:
+            construction = slab.psets["BIMPro_Construction"]
+            self.assertEqual(construction["Thickness_m"], 0.15)
+            self.assertGreater(construction["FootprintArea_m2"], 0)
+            self.assertEqual(construction["CostStatus"], "PENDING_BUDGET_AND_MARKET_REFERENCE")
+            self.assertEqual(
+                construction["ConstructionUse"],
+                "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
+            )
+            z_values = [point[2] for point in slab.verts]
+            self.assertAlmostEqual(max(z_values) - min(z_values), 0.15)
+            edge_counts = {}
+            for triangle in slab.tris:
+                for index in range(3):
+                    edge = tuple(sorted((triangle[index], triangle[(index + 1) % 3])))
+                    edge_counts[edge] = edge_counts.get(edge, 0) + 1
+            self.assertTrue(all(count == 2 for count in edge_counts.values()))
+        combined_stats = {}
+        combined_records = extract_meshes(
+            document,
+            DEFAULT_RULES,
+            storeys,
+            stats=combined_stats,
+            roof_configuration="residential-slabs-015-pitched",
+        )
+        self.assertEqual(
+            sum(record.ifc_class == "IfcSlab" for record in combined_records),
+            2,
+        )
+        self.assertEqual(
+            sum(record.ifc_class == "IfcRoof" for record in combined_records),
+            1,
+        )
+        self.assertEqual(combined_stats["inferred_interfloor_slabs"]["generated"], 1)
+        self.assertEqual(combined_stats["inferred_roof"]["profile"], "PITCHED_GABLE")
+        takeoff = build_takeoff(slab_records)
+        slab_items = [
+            item for item in takeoff["items"]
+            if item["construction"] is not None
+        ]
+        self.assertEqual(len(slab_items), 3)
+        self.assertTrue(all(item["material"]["unit_cost"] is None for item in slab_items))
+        self.assertTrue(all(item["quantities"]["volume_m3"] is not None for item in slab_items))
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "residential-slabs.ifc"
+            build_ifc(slab_records, storeys, "Test", "Tester", "Test Lab", str(output))
+            slab_model = ifcopenshell.open(str(output))
+            logger = json_logger()
+            validate(str(output), logger, express_rules=True)
+        self.assertEqual(len(slab_model.by_type("IfcSlab")), 3)
+        self.assertEqual(len(slab_model.by_type("IfcRoof")), 0)
+        self.assertEqual(logger.statements, [])
+        for slab in slab_model.by_type("IfcSlab"):
+            pset_names = [
+                relation.RelatingPropertyDefinition.Name
+                for relation in slab.IsDefinedBy
+                if relation.is_a("IfcRelDefinesByProperties")
+            ]
+            self.assertIn("Pset_BIMPro_Construction", pset_names)
+        _, slab_meta = build_viewer_payload(slab_records, storeys, [], "Test")
+        self.assertEqual(slab_meta["takeoff"]["status"], "PRELIMINARY_GEOMETRY_ONLY")
+        roof_psets = [
+            relation.RelatingPropertyDefinition.Name
+            for relation in model.by_type("IfcRoof")[0].IsDefinedBy
+            if relation.is_a("IfcRelDefinesByProperties")
+        ]
+        self.assertIn("Pset_BIMPro_Roof", roof_psets)
+        upper_storey = next(storey for storey in model.by_type("IfcBuildingStorey") if storey.Name == "Planta Alta")
+        upper_elements = [element for relation in upper_storey.ContainsElements for element in relation.RelatedElements]
+        self.assertTrue(any(element.is_a("IfcWall") for element in upper_elements))
+        upper_sensors = [
+            sensor for sensor in model.by_type("IfcSensor")
+            if sensor.ObjectPlacement.PlacementRelTo == upper_storey.ObjectPlacement
+        ]
+        self.assertEqual(len(upper_sensors), 3)
+        self.assertTrue(all(sensor.ObjectPlacement.RelativePlacement.Location.Coordinates[2] == 2.4 for sensor in upper_sensors))
+
+    def test_excludes_unlabelled_second_wall_cluster_and_reports_removed_elements(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2500, 5000)})
+        modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (17500, 5000)})
+
+        def add_rectangle(x, y, layer):
+            corners = [(x, y), (x + 5000, y), (x + 5000, y + 4000), (x, y + 4000)]
+            for index, start in enumerate(corners):
+                modelspace.add_line(start, corners[(index + 1) % len(corners)], dxfattribs={"layer": layer})
+
+        add_rectangle(0, 0, "A-MUROS")
+        add_rectangle(15000, 0, "A-MUROS")
+        add_rectangle(30000, 0, "A-MUROS")
+        modelspace.add_line((1000, 2000), (1300, 2200), dxfattribs={"layer": "A-JARDINERIA"})
+        modelspace.add_lwpolyline(
+            [(31000, 1000), (31500, 1000), (31500, 1500), (31000, 1500)],
+            close=True,
+            dxfattribs={"layer": "A-MOBILIARIO"},
+        )
+        modelspace.add_line((32000, 1000), (32500, 1000), dxfattribs={"layer": "A-PUERTASVENTANAS"})
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        upper_walls = [record for record in records if record.category == "Muros" and record.storey == "Planta Alta"]
+        self.assertEqual(len(upper_walls), 4)
+        self.assertTrue(all(max(point[0] for point in record.verts) <= 5.2 for record in upper_walls))
+        self.assertFalse(any(record.category in {"Mobiliario", "Ventanas"} for record in records))
+        self.assertEqual(stats["unlabelled_geometry_excluded"], 5)
+        self.assertEqual(stats["excluded_entity_reason_counts"]["MIXED_LAYER_CLASSIFICATION"], 1)
+        self.assertGreaterEqual(stats["excluded_entity_reason_counts"]["NO_SEMANTIC_CLASSIFICATION"], 1)
+
+    def test_excludes_detached_furniture_and_windows_outside_marked_building(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2500, 5000)})
+        modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (17500, 5000)})
+        modelspace.add_lwpolyline(
+            [(0, 0), (5000, 0), (5000, 4000), (0, 4000)],
+            close=True,
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        modelspace.add_lwpolyline(
+            [(15000, 0), (20000, 0), (20000, 4000), (15000, 4000)],
+            close=True,
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        modelspace.add_lwpolyline(
+            [(500, 500), (1000, 500), (1000, 1000), (500, 1000)],
+            close=True,
+            dxfattribs={"layer": "A-MOBILIARIO"},
+        )
+        modelspace.add_lwpolyline(
+            [(30000, 500), (30500, 500), (30500, 1000), (30000, 1000)],
+            close=True,
+            dxfattribs={"layer": "A-MOBILIARIO"},
+        )
+        modelspace.add_lwpolyline(
+            [(31000, 500), (31500, 500), (31500, 1000), (31000, 1000)],
+            close=True,
+            dxfattribs={"layer": "A-VENTANAS"},
+        )
+        oversized_block = document.blocks.new("mueble fuera de escala")
+        oversized_block.add_line((-10000, 0), (10000, 0), dxfattribs={"layer": "0"})
+        modelspace.add_blockref(
+            "mueble fuera de escala", (2500, 1000), dxfattribs={"layer": "A-MOBILIARIO"},
+        )
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        furniture = [record for record in records if record.category == "Mobiliario"]
+        windows = [record for record in records if record.category == "Ventanas"]
+        self.assertEqual(len(furniture), 1)
+        self.assertEqual(len(windows), 0)
+        self.assertEqual(stats["geometry_outside_building_excluded"], 3)
+        self.assertEqual(stats["detached_ancillary_count"], 0)
+
+    def test_excludes_windows_not_associated_with_walls(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2500, 5000)})
+        modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (17500, 5000)})
+
+        def add_rectangle_walls(x):
+            corners = [(x, 0), (x + 5000, 0), (x + 5000, 4000), (x, 4000)]
+            for index, start in enumerate(corners):
+                modelspace.add_line(start, corners[(index + 1) % len(corners)], dxfattribs={"layer": "A-MUROS"})
+
+        add_rectangle_walls(0)
+        add_rectangle_walls(15000)
+        modelspace.add_lwpolyline(
+            [(0, 1500), (100, 1500), (100, 2400), (0, 2400)],
+            close=True,
+            dxfattribs={"layer": "A-VENTANAS"},
+        )
+        modelspace.add_lwpolyline(
+            [(2000, 1500), (3000, 1500), (3000, 2400), (2000, 2400)],
+            close=True,
+            dxfattribs={"layer": "A-VENTANAS"},
+        )
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        windows = [record for record in records if record.category == "Ventanas"]
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(stats["unattached_windows_excluded"], 1)
+
+    def test_merges_window_geometry_from_each_insert(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        block = document.blocks.new("puerta 0.90")
+        block.add_lwpolyline(
+            [(0, 0), (900, 0), (900, 80), (0, 80)],
+            close=True,
+            dxfattribs={"layer": "0"},
+        )
+        block.add_line((0, 0), (900, 0), dxfattribs={"layer": "0"})
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2500, 5000)})
+        modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (17500, 5000)})
+        for x in (0, 15000):
+            corners = [(x, 0), (x + 5000, 0), (x + 5000, 4000), (x, 4000)]
+            for index, start in enumerate(corners):
+                modelspace.add_line(start, corners[(index + 1) % len(corners)], dxfattribs={"layer": "A-MUROS"})
+        insert = modelspace.add_blockref(
+            "puerta 0.90", (-450, 1500), dxfattribs={"layer": "A-PUERTASVENTANAS"},
+        )
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+
+        doors = [record for record in records if record.category == "Puertas"]
+        self.assertEqual(len(doors), 1)
+        self.assertEqual(doors[0].handle, insert.dxf.handle)
+        self.assertEqual(doors[0].psets["BIMPro_Source"]["BloqueDXF"], "puerta 0.90")
+        self.assertGreater(len(doors[0].tris), 2)
+
+    def test_infers_window_panels_from_repeated_geometry_on_mixed_layer(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        layer = "A-PUERTASVENTANAS"
+        block = document.blocks.new("puerta 0.90")
+        block.add_line((0, 0), (0.9, 0))
+        document.modelspace().add_blockref(
+            "puerta 0.90", (0, 0), dxfattribs={"layer": layer},
+        )
+
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (0, 0)})
+        modelspace.add_line((2.075, 0.0), (2.075, 1.0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((2.075, 1.9), (2.075, 3.0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_lwpolyline(
+            [(2.0, 1.0), (2.05, 1.0), (2.05, 1.9), (2.0, 1.9)],
+            close=True,
+            dxfattribs={"layer": layer},
+        )
+        modelspace.add_lwpolyline(
+            [(2.1, 1.0), (2.15, 1.0), (2.15, 1.9), (2.1, 1.9)],
+            close=True,
+            dxfattribs={"layer": layer},
+        )
+        for x in (2.0, 2.05, 2.1, 2.15, 2.075):
+            modelspace.add_line((x, 1.0), (x, 1.9), dxfattribs={"layer": layer})
+        modelspace.add_lwpolyline(
+            [(10.0, 1.0), (10.05, 1.0), (10.05, 2.6), (10.0, 2.6)],
+            close=True,
+            dxfattribs={"layer": layer},
+        )
+        modelspace.add_lwpolyline(
+            [(10.1, 1.0), (10.15, 1.0), (10.15, 2.6), (10.1, 2.6)],
+            close=True,
+            dxfattribs={"layer": layer},
+        )
+        for x in (10.0, 10.05, 10.1, 10.15, 10.075):
+            modelspace.add_line((x, 1.0), (x, 2.6), dxfattribs={"layer": layer})
+        modelspace.add_line((5.0, 0.0), (6.0, 0.0), dxfattribs={"layer": layer})
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        windows = [record for record in records if record.ifc_class == "IfcWindow"]
+        doors = [record for record in records if record.ifc_class == "IfcDoor"]
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(len(doors), 1)
+        window = windows[0]
+        self.assertEqual(window.psets["BIMPro_Source"]["ClassificationStatus"], "INFERRED")
+        self.assertEqual(window.psets["BIMPro_Window"]["Width_m"], 0.9)
+        self.assertEqual(window.psets["BIMPro_Window"]["SillHeight_m"], 0.9)
+        self.assertEqual(window.psets["BIMPro_Window"]["Height_m"], 1.2)
+        self.assertEqual(len(window.psets["BIMPro_Window"]["SourceEntityHandles"].split(",")), 7)
+        self.assertEqual(stats["inferred_window_symbol_count"], 1)
+        self.assertEqual(stats["inferred_window_source_entity_count"], 7)
+        self.assertEqual(stats["excluded_entity_reason_counts"]["MIXED_LAYER_CLASSIFICATION"], 8)
+        self.assertEqual(min(point[2] for point in window.verts), 0.9)
+        self.assertEqual(max(point[2] for point in window.verts), 2.1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "mixed-layer-windows.ifc"
+            build_ifc(records, default_storeys(), "Mixed layer windows", "Test", "Test", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+        self.assertEqual(len(model.by_type("IfcWindow")), 1)
+
+    def test_groups_inserted_furniture_with_block_name_and_plan_placement(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        block = document.blocks.new("cama king size")
+        block.add_lwpolyline(
+            [(0, 0), (2000, 0), (2000, 1500), (0, 1500)],
+            close=True,
+            dxfattribs={"layer": "0"},
+        )
+        block.add_line((200, 200), (800, 200), dxfattribs={"layer": "0"})
+        document.modelspace().add_text("PLANTA BAJA", dxfattribs={"insert": (0, 1000)})
+        document.modelspace().add_text("PLANTA ALTA", dxfattribs={"insert": (1200, 1000)})
+        document.modelspace().add_line(
+            (-10000, 0), (10000, 0), dxfattribs={"layer": "A-MUROS"}
+        )
+        insert = document.modelspace().add_blockref(
+            "cama king size",
+            (1000, 1000),
+            dxfattribs={"layer": "A-MOBILIARIO", "rotation": 90},
+        )
+        chair_block = document.blocks.new("silla1")
+        chair_block.add_circle((0, 0), 400, dxfattribs={"layer": "0"})
+        document.modelspace().add_blockref("silla1", (7000, 1000), dxfattribs={"layer": "0"})
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+
+        furniture = [record for record in records if record.category == "Mobiliario"]
+        self.assertEqual(len(furniture), 2)
+        bed = next(record for record in furniture if record.name.startswith("cama king size"))
+        chair = next(record for record in furniture if record.name.startswith("silla1"))
+        self.assertTrue(bed.name.startswith("cama king size"))
+        self.assertEqual(bed.psets["BIMPro_Source"]["BloqueDXF"], "cama king size")
+        self.assertEqual(bed.handle, insert.dxf.handle)
+        self.assertEqual(bed.ifc_class, "IfcFurnishingElement")
+        self.assertEqual(bed.storey, "Planta Alta")
+        self.assertEqual(bed.psets["BIMPro_Furniture"]["CatalogKey"], "CAMA_KING_SIZE")
+        self.assertEqual(bed.psets["BIMPro_Furniture"]["CatalogBBoxWidth_m"], 2.0)
+        self.assertAlmostEqual(max(point[2] for point in bed.verts), 0.55)
+        self.assertAlmostEqual(max(point[0] for point in bed.verts) - min(point[0] for point in bed.verts), 1.5)
+        self.assertAlmostEqual(max(point[1] for point in bed.verts) - min(point[1] for point in bed.verts), 2.0)
+        self.assertEqual(chair.ifc_class, "IfcFurnishingElement")
+        self.assertEqual(chair.psets["BIMPro_Source"]["CapaDXF"], "0")
+        self.assertEqual(chair.psets["BIMPro_Furniture"]["CatalogKey"], "SILLA")
+
+    def test_builds_ifc_spiral_stair_from_named_dxf_block(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        block = document.blocks.new("ESCALERA_CARACOL")
+        block.add_circle((0, 0), 1000, dxfattribs={"layer": "0"})
+        document.modelspace().add_blockref(
+            "ESCALERA_CARACOL", (5000, 7000), dxfattribs={"layer": "0"}
+        )
+        storeys = default_storeys()
+        records = extract_meshes(document, DEFAULT_RULES, storeys)
+        stair_record = next(record for record in records if record.ifc_class == "IfcStair")
+        column_record = next(record for record in records if record.ifc_class == "IfcColumn")
+
+        self.assertEqual(stair_record.psets["BIMPro_Stair"]["IfcPredefinedType"], "SPIRAL_STAIR")
+        self.assertEqual(stair_record.psets["BIMPro_Stair"]["NumeroPeldanos"], 17)
+        self.assertAlmostEqual(stair_record.psets["BIMPro_Stair"]["RadioExterior_m"], 1.0, places=2)
+        self.assertEqual(stair_record.storey, "Planta Baja")
+        self.assertEqual(column_record.psets["BIMPro_Stair"]["IfcPredefinedType"], "COLUMN")
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "spiral-stair.ifc"
+            build_ifc(records, storeys, "Spiral stair test", "Tester", "Test Lab", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+            logger = json_logger()
+            validate(str(output), logger, express_rules=True)
+            stair = model.by_type("IfcStair")[0]
+            column = model.by_type("IfcColumn")[0]
+
+        self.assertEqual(stair.PredefinedType, "SPIRAL_STAIR")
+        self.assertEqual(stair.ObjectType, "Escalera de caracol paramétrica")
+        self.assertEqual(column.PredefinedType, "COLUMN")
+        self.assertEqual(logger.statements, [])
+
+    def test_rejects_invalid_spiral_stair_dimensions(self):
+        with self.assertRaisesRegex(ValueError, "Parámetros inválidos"):
+            _spiral_stair_geometry(
+                (0, 0),
+                {
+                    "radio_exterior": 0.5,
+                    "radio_interior": 0.6,
+                    "altura_piso": 3.0,
+                    "num_peldanos": 16,
+                    "angulo_total": 360.0,
+                },
+            )
+
+    def test_extrudes_filled_furniture_solids_instead_of_leaving_flat_faces(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        document.modelspace().add_line(
+            (-10000, 0), (10000, 0), dxfattribs={"layer": "A-MUROS"}
+        )
+        document.modelspace().add_solid(
+            [(0, 0), (1000, 0), (1000, 500), (0, 500)],
+            dxfattribs={"layer": "A-MOBILIARIO"},
+        )
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+
+        furniture = next(record for record in records if record.category == "Mobiliario")
+        self.assertAlmostEqual(max(point[2] for point in furniture.verts), 0.85)
+
+    def test_rejects_missing_dxf_units(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = 0
+        document.modelspace().add_lwpolyline(
+            [(0, 0), (5000, 0), (5000, 4000), (0, 4000)],
+            close=True,
+            dxfattribs={"layer": "A-MUROS"},
+        )
+
+        with self.assertRaisesRegex(ValueError, "unidades compatibles"):
+            unit_scale_to_meters(document)
+
+    def test_converts_ellipse_layer_geometry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            document = ezdxf.new("R2018", setup=True)
+            document.units = ezdxf.units.MM
+            document.modelspace().add_ellipse(
+                center=(0, 0),
+                major_axis=(1000, 0),
+                ratio=0.5,
+                dxfattribs={"layer": "A-MUROS"},
+            )
+            path = Path(directory) / "ellipse.dxf"
+            with path.open("w", encoding="cp1252") as stream:
+                document.write(stream)
+            records = extract_meshes(ezdxf.readfile(str(path)), DEFAULT_RULES, default_storeys())
+
+        self.assertEqual(len(records), 1)
+        self.assertGreater(len(records[0].tris), 0)
+        self.assertAlmostEqual(max(p[0] for p in records[0].verts) - min(p[0] for p in records[0].verts), 2.0, places=3)
+
+    def test_generates_valid_deterministic_ifc_guid(self):
+        first = stable_guid("wall|handle|category")
+        second = stable_guid("wall|handle|category")
+
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 22)
+        self.assertIn(first[0], "0123")
+        self.assertIsNone(validate_guid(first))
+
+    def test_generates_unique_guids_for_same_name_on_different_layers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            records = extract_meshes(ezdxf.readfile(str(make_dxf(directory))), DEFAULT_RULES, default_storeys())
+
+        furniture = [record for record in records if record.category == "Mobiliario"]
+        guids = [mesh_guid(record) for record in furniture]
+
+        self.assertEqual(len(furniture), 2)
+        self.assertEqual(len(set(guids)), 2)
+        self.assertTrue(all(validate_guid(guid) is None for guid in guids))
+
+    def test_builds_ifc_with_spatial_structure_and_sensors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = make_dxf(directory)
+            document = ezdxf.readfile(str(source))
+            storeys = default_storeys()
+            records = extract_meshes(document, DEFAULT_RULES, storeys)
+            output = Path(directory) / "model.ifc"
+            result = build_ifc(records, storeys, "Test", "Tester", "Test Lab", str(output))
+            model = ifcopenshell.open(str(output))
+            logger = json_logger()
+            validate(str(output), logger, express_rules=True)
+
+            self.assertGreater(len(records), 0)
+            self.assertEqual(logger.statements, [])
+            self.assertEqual(model.schema, "IFC4")
+            self.assertEqual(
+                [storey.Name for storey in model.by_type("IfcBuildingStorey")],
+                ["Planta Baja"],
+            )
+            self.assertGreater(len(model.by_type("IfcWall")), 0)
+            self.assertGreater(len(model.by_type("IfcSpace")), 0)
+            self.assertGreater(len(model.by_type("IfcSensor")), 0)
+            self.assertEqual(len(result["sensors"]), len(result["spaces"]) * 3)
+            wall = model.by_type("IfcWall")[0]
+            body_item = wall.Representation.Representations[0].Items[0]
+            style_item = next(item for item in model.by_type("IfcStyledItem") if item.Item == body_item)
+            rendering = style_item.Styles[0].Styles[0].Styles[0]
+            self.assertEqual(
+                (rendering.SurfaceColour.Red, rendering.SurfaceColour.Green, rendering.SurfaceColour.Blue),
+                (1.0, 1.0, 1.0),
+            )
+
+    def test_exports_furniture_catalog_metadata_and_material_without_replacing_dxf_footprint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            document = ezdxf.new("R2018", setup=True)
+            document.units = ezdxf.units.MM
+            chair_block = document.blocks.new("SILLA_OFICINA")
+            chair_block.add_lwpolyline(
+                [(0, 0), (400, 0), (400, 300), (0, 300)],
+                close=True,
+                dxfattribs={"layer": "0"},
+            )
+            document.modelspace().add_line(
+                (-1000, 0), (2000, 0), dxfattribs={"layer": "A-MUROS"}
+            )
+            document.modelspace().add_blockref(
+                "SILLA_OFICINA", (2000, 1000), dxfattribs={"layer": "0"}
+            )
+            storeys = default_storeys()
+            records = extract_meshes(document, DEFAULT_RULES, storeys)
+            chair_record = next(record for record in records if record.category == "Mobiliario")
+            self.assertAlmostEqual(
+                max(point[0] for point in chair_record.verts) - min(point[0] for point in chair_record.verts),
+                0.4,
+            )
+            output = Path(directory) / "catalogued-furniture.ifc"
+            build_ifc(records, storeys, "Furniture test", "Tester", "Test Lab", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+            chair = model.by_type("IfcFurnishingElement")[0]
+            furniture_pset = next(
+                pset for pset in model.by_type("IfcPropertySet")
+                if pset.Name == "Pset_BIMPro_Furniture"
+            )
+            furniture_props = {
+                prop.Name: prop.NominalValue.wrappedValue
+                for prop in furniture_pset.HasProperties
+            }
+            material_relation = next(
+                relation for relation in model.by_type("IfcRelAssociatesMaterial")
+                if chair in relation.RelatedObjects
+            )
+            logger = json_logger()
+            validate(str(output), logger, express_rules=True)
+
+        self.assertEqual(chair.ObjectType, "Silla de oficina ergonómica")
+        self.assertEqual(furniture_props["CatalogPredefinedType"], "NOTDEFINED")
+        self.assertEqual(furniture_props["CatalogBBoxWidth_m"], 0.6)
+        self.assertEqual(material_relation.RelatingMaterial.Name, "Tapizado tela / Metal cromado")
+        self.assertEqual(logger.statements, [])
+
+    def test_builds_viewer_with_sensor_and_zone_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = make_dxf(directory)
+            document = ezdxf.readfile(str(source))
+            storeys = default_storeys()
+            records = extract_meshes(document, DEFAULT_RULES, storeys)
+            geo, meta = build_viewer_payload(records, storeys, [], "Test")
+            html = render_viewer_html(geo, meta, "Test")
+
+        self.assertGreater(len(geo), 0)
+        self.assertEqual(
+            [storey["name"] for storey in meta["storeys"]],
+            ["Planta Baja"],
+        )
+        self.assertIn("Visor BIM Pro", html)
+        self.assertIn("THREE.WebGLRenderer", html)
+        self.assertIn('id="facadeColor"', html)
+        self.assertIn('id="facadeReset"', html)
+        self.assertEqual(len(meta["zones"][0][4]), 4)
+        self.assertIn('id="bTour"', html)
+        self.assertIn('id="tourControls"', html)
+        self.assertIn('id="bTakeoff"', html)
+        self.assertIn('id="takeoffDownload"', html)
+        self.assertIn("META.elems[u.guid]", html)
+        self.assertEqual(meta["takeoff"]["element_count"], len(records))
+        self.assertEqual(
+            set(meta["elems"]),
+            {record.psets["BIMPro_Source"]["GUID"] for record in records},
+        )
+
+    def test_takeoff_uses_closed_mesh_volume_and_preserves_material_uncertainty(self):
+        vertices = [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+        ]
+        closed = MeshRec(
+            name="Elemento repetido",
+            category="Mobiliario",
+            ifc_class="IfcFurnishingElement",
+            storey="Planta Baja",
+            elev=0.0,
+            color=(0.2, 0.3, 0.5, 1.0),
+            verts=vertices,
+            tris=[(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)],
+            psets={
+                "BIMPro_Source": {"CapaDXF": "A-MOBILIARIO"},
+                "BIMPro_Furniture": {"Material": "Madera"},
+            },
+            handle="A1",
+            is_space=False,
+        )
+        opened = MeshRec(
+            **{
+                **closed.__dict__,
+                "handle": "A2",
+                "tris": closed.tris[:-1],
+                "psets": {"BIMPro_Source": {"CapaDXF": "A-MOBILIARIO"}},
+            }
+        )
+        for record in (closed, opened):
+            record.psets["BIMPro_Source"]["GUID"] = mesh_guid(record)
+
+        takeoff = build_takeoff([closed, opened])
+        first, second = takeoff["items"]
+
+        self.assertNotEqual(first["global_id"], second["global_id"])
+        self.assertEqual(takeoff["element_count"], 2)
+        self.assertEqual(takeoff["material_specified_count"], 1)
+        self.assertAlmostEqual(first["quantities"]["volume_m3"], 1 / 6, places=3)
+        self.assertIsNone(second["quantities"]["volume_m3"])
+        self.assertEqual(second["material"]["source"], "NOT_SPECIFIED")
+
+    def test_viewer_escapes_json_script_terminators(self):
+        payload = "</title><script>alert(1)</script>"
+        html = render_viewer_html([], {"name": payload}, payload)
+
+        self.assertIn(r"\u003c/script\u003e", html)
+        self.assertNotIn("</script><script>alert(1)</script>", html)
+        self.assertIn("&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;", html)
+
+    def test_space_corner_views_require_a_valid_room_volume(self):
+        room = MeshRec(
+            name="Habitación",
+            category="Espacios",
+            ifc_class="IfcSpace",
+            storey="Planta Baja",
+            elev=0.0,
+            color=(0.45, 0.65, 0.8, 0.85),
+            verts=[
+                (0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (4.0, 3.0, 0.0), (0.0, 3.0, 0.0),
+                (0.0, 0.0, 2.6), (4.0, 0.0, 2.6), (4.0, 3.0, 2.6), (0.0, 3.0, 2.6),
+            ],
+            tris=[],
+            psets={},
+            handle="",
+            is_space=True,
+        )
+        small_room = MeshRec(
+            **{
+                **room.__dict__,
+                "name": "Espacio pequeño",
+                "verts": [(x * 0.1, y * 0.1, z) for x, y, z in room.verts],
+            }
+        )
+
+        views = _space_camera_views(room, 3.0)
+
+        self.assertEqual(len(views), 4)
+        self.assertTrue(all(view[0][1] == 4.6 for view in views))
+        self.assertEqual(_space_camera_views(small_room, 0.0), [])
+
+    def test_viewer_converts_dxf_axes_and_stacks_storeys(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (0, 1000)})
+        modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (20000, 1000)})
+        modelspace.add_line((0, 0), (5000, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((20000, 0), (25000, 0), dxfattribs={"layer": "A-MUROS"})
+        storeys = default_storeys()
+        records = extract_meshes(document, DEFAULT_RULES, storeys)
+        geo, _ = build_viewer_payload(records, storeys, [], "Two floors")
+
+        def decode_points(level):
+            item = next(mesh for mesh in geo if mesh[0] == "Muros" and mesh[1] == level)
+            raw = base64.b64decode(item[5])
+            values = struct.unpack("<" + "h" * (len(raw) // 2), raw)
+            return [tuple(values[index + axis] / 1000 for axis in range(3)) for index in range(0, len(values), 3)]
+
+        lower = decode_points("Planta Baja")
+        upper = decode_points("Planta Alta")
+        self.assertAlmostEqual(min(point[1] for point in lower), 0.0)
+        self.assertAlmostEqual(min(point[1] for point in upper), 3.0)
+        self.assertAlmostEqual(max(point[1] for point in lower), 2.7, places=2)
+        self.assertAlmostEqual(max(point[1] for point in upper), 5.7, places=2)
+        self.assertAlmostEqual(
+            (min(point[0] for point in lower) + max(point[0] for point in lower)) / 2,
+            (min(point[0] for point in upper) + max(point[0] for point in upper)) / 2,
+        )
+        self.assertLess(max(abs(point[2]) for point in lower + upper), 0.1)
+
+
+if __name__ == "__main__":
+    unittest.main()

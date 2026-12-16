@@ -1,0 +1,24 @@
+clave,descripcion,unidad,min,prom,max,tipo,fuente,nota
+REF-PUERTA,"Puerta de madera entamborada con marco, bisagras y cerradura (instalada) 0,75-0,90 x 2,20 m",Un,550000,750000,1100000,Subcontrato,ESTIMADO,Validar con cotización de carpintería
+REF-VENTANA,"Ventana de aluminio con vidrio 4 mm, instalada",m²,350000,450000,600000,Subcontrato,ESTIMADO,Validar con cotización
+REF-CANCEL,"Cancel corredizo aluminio + vidrio templado, instalado",m²,550000,700000,900000,Subcontrato,ESTIMADO,Validar con cotización
+REF-INODORO,"Inodoro ahorrador de una pieza con accesorios",Un,320000,480000,850000,Material,ESTIMADO,Gama económica a media
+REF-LAVAMANOS,"Lavamanos con pedestal y grifería",Un,180000,280000,450000,Material,ESTIMADO,
+REF-LAVADERO,"Lavadero prefabricado con grifería",Un,220000,330000,520000,Material,ESTIMADO,
+REF-DUCHA,"Grifería de ducha monocomando con regadera",Un,150000,260000,450000,Material,ESTIMADO,
+REF-COCINA,"Cocina integral (muebles bajos/altos + mesón), instalada",ml,900000,1400000,2200000,Subcontrato,ESTIMADO,No incluye estufa ni electrodomésticos
+REF-BARANDAL,"Barandal metálico escalera/terraza, instalado",ml,150000,230000,380000,Subcontrato,ESTIMADO,
+REF-FORMALETA,"Formaleta (alquiler + armada/desarmada) por m² de contacto",m²,38000,52000,75000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-CONCRETO,"M.O. fundida y vibrada de concreto",m³,90000,130000,180000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-ACERO,"M.O. figurado y amarre de acero de refuerzo",kg,1600,2200,3000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-MURO,"M.O. mampostería de ladrillo/bloque",m²,28000,38000,50000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-PANETE,"M.O. pañete en mortero 1:4",m²,18000,24000,32000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-PINTURA,"M.O. estuco y pintura 2 manos",m²,14000,20000,28000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-ENCHAPE,"M.O. instalación de enchape/porcelanato (incluye afinado)",m²,28000,38000,55000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-IMPER,"M.O. aplicación de impermeabilización",m²,12000,18000,28000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-ELEC,"M.O. instalación eléctrica por salida (luz/toma)",Un,55000,85000,130000,Mano de obra,ESTIMADO,Validar con cotización
+REF-MO-HS,"M.O. instalación hidrosanitaria por punto",Un,90000,140000,210000,Mano de obra,ESTIMADO,Validar con cotización
+REF-EXCAVACION,"Excavación manual de cimentación",m³,38000,55000,85000,Mano de obra,ESTIMADO,Validar con cotización
+REF-RELLENO,"Relleno y compactación con material de excavación",m³,25000,38000,60000,Mano de obra,ESTIMADO,Validar con cotización
+REF-REPLANTEO,"Localización y replanteo",m²,3000,5000,8000,Mano de obra,ESTIMADO,Validar con cotización
+REF-LIMPIEZA,"Aseo y limpieza final de obra",m²,3500,5000,8000,Mano de obra,ESTIMADO,Validar con cotización

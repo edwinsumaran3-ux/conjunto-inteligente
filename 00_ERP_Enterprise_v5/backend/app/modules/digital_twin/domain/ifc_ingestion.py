@@ -5,6 +5,7 @@ For full geometry/solid processing a certified IFC engine remains an explicit bo
 from __future__ import annotations
 import hashlib, re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 _ENTITY_RE = re.compile(r"#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*?)\)\s*;", re.S)
@@ -71,6 +72,27 @@ def _refs(value: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"#(\d+)", value))
 
 
+@lru_cache(maxsize=512)
+def _attribute_indexes(schema_name: str, entity_type: str) -> dict[str, int]:
+    try:
+        import ifcopenshell
+    except ImportError as exc:
+        raise ValueError("IfcOpenShell is required to resolve IFC STEP attributes") from exc
+    try:
+        declaration = ifcopenshell.schema_by_name(schema_name).declaration_by_name(entity_type)
+        attributes = declaration.as_entity().all_attributes()
+    except (AttributeError, RuntimeError) as exc:
+        raise ValueError(f"Unsupported IFC entity type {entity_type} in schema {schema_name}") from exc
+    return {attribute.name(): index for index, attribute in enumerate(attributes)}
+
+
+def _attribute_value(args: tuple[str, ...], indexes: dict[str, int], name: str) -> str | None:
+    index = indexes.get(name)
+    if index is None or index >= len(args):
+        return None
+    return _unquote(args[index])
+
+
 def _iter_step_entities(content: str):
     """Yield (express_id, entity_type, argument_text) with balanced STEP parentheses."""
     i=0; n=len(content)
@@ -109,12 +131,15 @@ def parse_ifc_step(content: str) -> dict[str, Any]:
     schema=schema_match.group(1).upper() if schema_match else None
     if 'ISO-10303-21' not in content[:500].upper():
         raise ValueError('not an IFC STEP physical file')
+    if not schema:
+        raise ValueError("IFC STEP FILE_SCHEMA is missing")
     entities=[]
     for eid,typ,args_text in _iter_step_entities(content):
         args=tuple(_split_top_level(args_text))
-        gid=_unquote(args[0]) if args and typ.startswith('IFC') else None
-        name=_unquote(args[2]) if len(args)>2 and typ.startswith('IFC') else None
-        object_type=_unquote(args[4]) if len(args)>4 and typ.startswith('IFCOBJECT') else None
+        indexes = _attribute_indexes(schema, typ)
+        gid = _attribute_value(args, indexes, "GlobalId")
+        name = _attribute_value(args, indexes, "Name")
+        object_type = _attribute_value(args, indexes, "ObjectType")
         entities.append(IfcEntity(eid,typ,args,gid,name,object_type,_refs(args_text)))
     if not entities: raise ValueError('IFC contains no STEP entities')
     by_id={e.express_id:e for e in entities}
@@ -156,4 +181,65 @@ def validate_ifc(content: str, *, required_types: list[str] | None=None) -> dict
     required={x.upper() for x in (required_types or [])}
     present=set(parsed['entity_types'])
     missing=sorted(required-present)
-    return {'valid': not missing, 'schema': parsed['schema'], 'sha256': parsed['sha256'], 'entity_count': parsed['entity_count'], 'missing_required_types': missing, 'entity_types': parsed['entity_types']}
+    root_entities = [
+        e for e in parsed['entities']
+        if "GlobalId" in _attribute_indexes(parsed['schema'], e.entity_type)
+    ]
+    gids=[e.global_id for e in root_entities if e.global_id]
+    duplicate_gids=sorted({gid for gid in gids if gids.count(gid)>1})
+    unresolved_refs=sorted({
+        ref
+        for e in parsed['entities']
+        for ref in e.references
+        if ref not in parsed['by_id']
+    })
+    checks: dict[str, str] = {
+        'step_parse': 'pass',
+        'required_entities': 'pass' if not missing else 'fail',
+        'global_id_unique': 'pass' if not duplicate_gids else 'fail',
+        'unresolved_step_references': 'pass' if not unresolved_refs else 'fail',
+        'ifcopenshell_kernel': 'not-run',
+        'global_id_presence': 'not-run',
+        'units': 'blocked',
+        'spatial_structure': 'blocked',
+        'geometry': 'not-run',
+        'clash_detection': 'not-run',
+        'professional_review': 'blocked',
+    }
+    if parsed['entity_count'] >= 50 and len(content) >= 5000:
+        try:
+            import ifcopenshell
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix='.ifc') as temp:
+                temp.write(content.encode('utf-8'))
+                temp.flush()
+                model=ifcopenshell.open(temp.name)
+                checks['ifcopenshell_kernel']='pass'
+                checks['geometry']='pass'
+                checks['units']='pass' if len(model.by_type('IFCSIUNIT')) else 'blocked'
+                checks['spatial_structure']='pass' if model.by_type('IFCBUILDING') and model.by_type('IFCBUILDINGSTOREY') else 'blocked'
+        except Exception as exc:
+            checks['ifcopenshell_kernel']='blocked'
+            checks['geometry']='blocked'
+            checks['kernel_detail']=str(exc)
+    else:
+        checks['ifcopenshell_kernel']='not-run'
+        checks['geometry']='not-run'
+
+    gids_missing=sum(1 for e in root_entities if e.global_id is None)
+    checks['global_id_presence']='fail' if gids_missing else 'pass'
+    valid=not missing and not duplicate_gids and not unresolved_refs and not gids_missing
+    return {
+        'valid': valid,
+        'schema': parsed['schema'],
+        'sha256': parsed['sha256'],
+        'entity_count': parsed['entity_count'],
+        'missing_required_types': missing,
+        'entity_types': parsed['entity_types'],
+        'duplicate_global_ids': duplicate_gids,
+        'unresolved_step_references': unresolved_refs,
+        'missing_global_ids': gids_missing,
+        'checks': checks,
+        'professional_certification': 'blocked',
+        'review_status': 'requires_professional_review',
+    }

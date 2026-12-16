@@ -1,0 +1,3300 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+DXF → BIM Pro — Pipeline profesional DXF → IFC4 + Gemelo Digital
+================================================================
+Genera:
+  1. IFC4 con estructura espacial (Site→Building→Storey→Space→Elemento)
+  2. Propiedades Pset + cantidades Qto + clasificación Uniclass 2015
+  3. Sensores IoT (IfcSensor) anclados a espacios — base del gemelo digital
+  4. Visor web BIM embebido: árbol espacial, inspector de propiedades,
+     corte por caja de sección, herramienta de medición, sol dinámico,
+     mini-mapa por planta y recorrido en primera persona.
+
+Uso:
+    python dxf_to_bim_pro.py modelo.dxf --out edificio --title "Mi Proyecto"
+
+Requiere: ezdxf, ifcopenshell, numpy   (pip install -r requirements.txt)
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import logging
+import math
+import re
+import struct
+import sys
+import time
+from dataclasses import dataclass, replace
+from html import escape as escape_html
+from pathlib import Path
+import unicodedata
+
+from ezdxf import units as dxf_units
+
+log = logging.getLogger("bimpro")
+logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+
+APP_NAME = "DXF→BIM Pro"
+APP_VERSION = "2.6.8"
+WINDOW_SYMBOL_GAP_M = 0.06
+WINDOW_SYMBOL_MIN_ENTITIES = 5
+WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
+WINDOW_SYMBOL_MAX_WIDTH_M = 1.5
+WINDOW_SYMBOL_MAX_DEPTH_M = 0.20
+INFERRED_WINDOW_SILL_M = 0.90
+INFERRED_WINDOW_HEIGHT_M = 1.20
+INFERRED_WINDOW_PANEL_THICKNESS_M = 0.02
+ROOF_CONFIGURATIONS = {
+    "pitched",
+    "residential-slabs-015",
+    "residential-slabs-015-pitched",
+    "none",
+}
+
+# ══════════════════════════════════════════════════════════════════
+# 1 · CONFIGURACIÓN SEMÁNTICA — edita estas reglas según tus capas DXF
+# ══════════════════════════════════════════════════════════════════
+@dataclass
+class LayerRule:
+    pattern: str            # regex sobre el nombre de capa (insensible)
+    ifc_class: str          # clase IFC4 del elemento
+    category: str           # categoría en el visor y agrupación
+    kind: str = "solid"     # solid | wall | slab | space | ignore
+    height: float = 2.70    # altura de extrusión (m)
+    thickness: float = 0.12 # espesor para muros tipo cinta
+    color: tuple = (0.82, 0.80, 0.76, 0.0)   # RGBA (A>0 = transparente)
+
+DEFAULT_RULES = [
+    LayerRule(r"HATCH|PATT(?:ERN)?|TRAMA",               "","", "ignore"),
+    LayerRule(r"(?:^|[-_ ])(?:MUROS?|PARED|WALL)(?:$|[-_ ])", "IfcWall",       "Muros",      "wall", 2.70, 0.12, (1.0, 1.0, 1.0, 0.0)),
+    LayerRule(r"VENTANA|WINDOW|VIDRIO|GLASS",            "IfcWindow",            "Ventanas",   "solid",1.40, 0.06, (0.55, 0.75, 0.85, 0.75)),
+    LayerRule(r"PUERTA|DOOR|PORTON",                     "IfcDoor",              "Puertas",    "solid",2.10, 0.08, (0.46, 0.33, 0.21, 0.0)),
+    LayerRule(r"(?:^|[-_])STR[-_]COL(?:$|[-_])",         "IfcColumn",            "Columnas",   "solid",2.70, 0.30, (0.55, 0.55, 0.58, 0.0)),
+    LayerRule(r"(?:^|[-_])STR[-_]FOOT(?:ING)?(?:$|[-_])|ZAPATAS?|CIMENTACION(?:ES)?|FOUNDATIONS?", "IfcFooting", "Cimentaciones", "solid",0.05, 0.05, (0.46, 0.62, 0.48, 0.0)),
+    LayerRule(r"COLUM|COLUMN|PILAR",                     "IfcColumn",            "Columnas",   "solid",2.70, 0.30, (0.55, 0.55, 0.58, 0.0)),
+    LayerRule(r"VIGA|BEAM",                              "IfcBeam",              "Vigas",      "solid",0.50, 0.20, (0.50, 0.50, 0.54, 0.0)),
+    LayerRule(r"ESCALERA|STAIR|RAMP",                    "IfcStair",             "Escaleras",  "solid",2.70, 0.00, (0.58, 0.56, 0.52, 0.0)),
+    LayerRule(r"AZOTEA|TECHO|ROOF",                      "IfcRoof",              "Cubiertas",  "slab", 0.15, 0.00, (0.42, 0.40, 0.40, 0.0)),
+    LayerRule(r"LOSA|FIRME|ENTREPISO|SLAB",              "IfcSlab",              "Losas",      "slab", 0.15, 0.00, (0.63, 0.63, 0.65, 0.0)),
+    LayerRule(r"ESPACIO|ESTANCIA|AREA|SPACE|HABIT|ROOM", "IfcSpace",            "Espacios",   "space",2.60, 0.00, (0.45, 0.65, 0.80, 0.85)),
+    LayerRule(r"MOBILIARIO|MUEBLE|FURNITURE",            "IfcFurnishingElement", "Mobiliario", "solid",0.85, 0.03, (0.62, 0.50, 0.36, 0.0)),
+    LayerRule(r"SANITARIO|PLUMBING|WC\W",                "IfcSanitaryTerminal",  "Sanitarios", "solid",0.60, 0.00, (0.86, 0.88, 0.90, 0.0)),
+    LayerRule(r"TEXTO|TEXT|DIM|COTA|ANNOT|LEADER|EJES?|AXES|AXIS|GRID", "",     "",           "ignore"),
+    LayerRule(r".*",                                     "IfcBuildingElementProxy", "Otros",   "ignore",0.40, 0.05, (0.70, 0.70, 0.72, 0.0)),
+]
+
+MOBILIARIO_IFC_CLASSES = {
+    "SILLA_OFICINA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Silla de oficina ergonómica", "material": "Tapizado tela / Metal cromado",
+        "color_rgb": (0.2, 0.3, 0.5), "height": 1.0, "bbox": (0.6, 0.6, 1.0),
+    },
+    "SILLA_VISITA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Silla visita apilable", "material": "Polipropileno inyectado",
+        "color_rgb": (0.9, 0.9, 0.9), "height": 0.85, "bbox": (0.5, 0.5, 0.85),
+    },
+    "SOFA_3P": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Sofá 3 plazas", "material": "Tela antimanchas / Madera pino",
+        "color_rgb": (0.6, 0.4, 0.3), "height": 0.85, "bbox": (2.2, 0.9, 0.85),
+    },
+    "MESA_REUNION": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Mesa de reunión 8 personas", "material": "Melamina blanca / Metal",
+        "color_rgb": (0.95, 0.95, 0.95), "height": 0.75, "bbox": (3.2, 1.4, 0.75),
+    },
+    "MESA_ESCRITORIO": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Escritorio operativo", "material": "Roble natural / Acero",
+        "color_rgb": (0.75, 0.65, 0.55), "height": 0.75, "bbox": (1.6, 0.8, 0.75),
+    },
+    "PUESTO_TRABAJO": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "WORKSTATION",
+        "object_type": "Puesto de trabajo completo", "material": "Compuesto",
+        "color_rgb": (0.85, 0.85, 0.9), "height": 1.2, "bbox": (1.8, 0.9, 1.2),
+    },
+    "ARCHIVADOR": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Archivador metálico 3 cajones", "material": "Acero galvanizado",
+        "color_rgb": (0.4, 0.4, 0.45), "height": 0.7, "bbox": (0.5, 0.6, 0.7),
+    },
+    "ARMARIO_ALTO": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Armario archivador alto", "material": "Melamina gris antracita",
+        "color_rgb": (0.3, 0.3, 0.32), "height": 2.2, "bbox": (1.0, 0.45, 2.2),
+    },
+    "RECEPCION": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Mostrador recepción curvo", "material": "Corian blanco / LED",
+        "color_rgb": (0.98, 0.98, 0.98), "height": 1.1, "bbox": (3.0, 1.0, 1.1),
+    },
+    "BANCO_ESPERA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Banco espera 4 plazas", "material": "Acero inoxidable / Poliuretano",
+        "color_rgb": (0.5, 0.5, 0.55), "height": 0.45, "bbox": (2.4, 0.6, 0.45),
+    },
+    "TAQUILLA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Taquilla personal", "material": "Acero laminado",
+        "color_rgb": (0.2, 0.5, 0.7), "height": 1.8, "bbox": (0.4, 0.5, 1.8),
+    },
+    "NEVERA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Nevera combi 300L", "material": "Acero inoxidable",
+        "color_rgb": (0.75, 0.75, 0.78), "height": 1.85, "bbox": (0.7, 0.7, 1.85),
+    },
+    "MICROONDAS": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Microondas integrable", "material": "Acero negro",
+        "color_rgb": (0.1, 0.1, 0.1), "height": 0.38, "bbox": (0.6, 0.35, 0.38),
+    },
+    "CAFETERA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Máquina café espresso", "material": "Acero / Negro",
+        "color_rgb": (0.15, 0.15, 0.15), "height": 0.45, "bbox": (0.4, 0.45, 0.45),
+    },
+    "MESAS_COMEDOR": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "DININGTABLE",
+        "object_type": "Mesa comedor 6 personas", "material": "Roble macizo",
+        "color_rgb": (0.65, 0.5, 0.35), "height": 0.75, "bbox": (1.8, 0.9, 0.75),
+    },
+    "ARMARIO_LIMPIEZA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Armario productos limpieza", "material": "Resina plástica",
+        "color_rgb": (0.9, 0.9, 0.2), "height": 1.9, "bbox": (0.9, 0.4, 1.9),
+    },
+    "CARRO_LIMPIEZA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Carro limpieza profesional", "material": "Plástico HDPE",
+        "color_rgb": (0.8, 0.2, 0.2), "height": 1.0, "bbox": (0.8, 0.5, 1.0),
+    },
+    "CAMA_KING_SIZE": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Cama king size", "material": "Textil / madera",
+        "color_rgb": (0.76, 0.70, 0.61), "height": 0.55, "bbox": (2.0, 2.0, 0.55),
+    },
+    "CAMA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Cama", "material": "Textil / madera",
+        "color_rgb": (0.76, 0.70, 0.61), "height": 0.55, "bbox": (1.5, 2.0, 0.55),
+    },
+    "SILLA_COMEDOR": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Silla de comedor", "material": "Madera / tapizado",
+        "color_rgb": (0.66, 0.54, 0.42), "height": 0.85, "bbox": (0.5, 0.5, 0.85),
+    },
+    "SILLA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Silla", "material": "Material según plano",
+        "color_rgb": (0.78, 0.78, 0.76), "height": 0.85, "bbox": (0.5, 0.5, 0.85),
+    },
+    "SILLON_PEQUENO": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Sillón pequeño", "material": "Tela / madera",
+        "color_rgb": (0.62, 0.48, 0.37), "height": 0.82, "bbox": (0.9, 0.9, 0.82),
+    },
+    "SILLON": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Sillón", "material": "Tela / madera",
+        "color_rgb": (0.62, 0.48, 0.37), "height": 0.82, "bbox": (0.9, 0.9, 0.82),
+    },
+    "BANCO_BARRA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Banco para barra", "material": "Madera / metal",
+        "color_rgb": (0.58, 0.47, 0.36), "height": 1.05, "bbox": (0.45, 0.45, 1.05),
+    },
+    "BURO": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Buró", "material": "Madera",
+        "color_rgb": (0.66, 0.54, 0.42), "height": 0.55, "bbox": (0.5, 0.45, 0.55),
+    },
+    "ESTUFA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Estufa", "material": "Acero / vidrio",
+        "color_rgb": (0.28, 0.29, 0.30), "height": 0.90, "bbox": (0.75, 0.70, 0.90),
+    },
+    "LAVADORA": {
+        "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
+        "object_type": "Lavadora", "material": "Acero esmaltado",
+        "color_rgb": (0.88, 0.88, 0.86), "height": 0.90, "bbox": (0.65, 0.65, 0.90),
+    },
+}
+
+MOBILIARIO_IFC_ALIASES = {
+    "SOFA_3P": ("SOFA 3P", "SOFA 3 PLAZAS"),
+    "MESA_REUNION": ("MESA DE REUNION",),
+    "MESA_ESCRITORIO": ("ESCRITORIO", "MESA DE ESCRITORIO"),
+    "PUESTO_TRABAJO": ("PUESTO DE TRABAJO", "WORKSTATION"),
+    "ARMARIO_ALTO": ("ARMARIO ALTO", "CLOSET ALTO"),
+    "BANCO_ESPERA": ("BANCO DE ESPERA",),
+    "MESAS_COMEDOR": ("MESA COMEDOR", "MESA DE COMEDOR"),
+    "CAMA_KING_SIZE": ("CAMA KING", "CAMA KING SIZE"),
+    "SILLA_COMEDOR": ("SILLA COMEDOR", "SILLA DE COMEDOR"),
+    "SILLON_PEQUENO": ("SILLON PEQUENO", "SILLON CHICO"),
+    "BANCO_BARRA": ("BANCO BARRA", "BANCO DE BARRA"),
+    "NEVERA": ("REFRIGERADOR", "FRIDGE"),
+}
+
+@dataclass
+class Storey:
+    name: str
+    elev: float
+    top: float
+
+def default_storeys() -> list:
+    return [Storey("Planta Baja", 0.0, 3.0),
+            Storey("Planta Alta", 3.0, 6.0),
+            Storey("Azotea",       6.0, 1e9)]
+
+def storey_of(z: float, storeys: list) -> Storey:
+    for s in storeys:
+        if s.elev - 0.01 <= z < s.top:
+            return s
+    return storeys[0] if z < storeys[0].elev else storeys[-1]
+
+
+def _floor_markers(doc, scale: float, storeys: list) -> list:
+    by_name = {storey.name.casefold(): storey for storey in storeys}
+    markers = []
+    for entity in doc.modelspace().query("TEXT MTEXT"):
+        text = entity.plain_text() if entity.dxftype() == "MTEXT" else entity.dxf.text
+        normalized = re.sub(r"[^A-Z0-9]+", " ", text.upper())
+        if "PLANTA BAJA" in normalized or re.search(r"\b(?:PLANTA|PISO|NIVEL)\s*1\b", normalized):
+            name = "Planta Baja"
+        elif "PLANTA ALTA" in normalized or re.search(r"\b(?:PLANTA|PISO|NIVEL)\s*2\b", normalized):
+            name = "Planta Alta"
+        else:
+            continue
+        storey = by_name.get(name.casefold())
+        if storey is None:
+            continue
+        insert = entity.dxf.insert
+        markers.append((float(insert.x) * scale, float(insert.y) * scale, storey))
+
+    if len({marker[2].name for marker in markers}) < 2:
+        return []
+    return markers
+
+
+def _layer_level_number(layer: str) -> int | None:
+    normalized = re.sub(r"[^A-Z0-9]+", " ", (layer or "").upper())
+    match = re.search(r"\b(?:NIVEL|PISO|LEVEL)\s*0*(\d+)\b", normalized)
+    if not match:
+        return None
+    number = int(match.group(1))
+    return number if number >= 1 else None
+
+
+def _level_elevation_overrides(doc) -> dict[int, float]:
+    overrides = {}
+    marker_pattern = re.compile(
+        r"\bBIM_LEVEL_ELEVATION\s*:\s*0*(\d+)\s*=\s*([-+]?\d+(?:[.,]\d+)?)",
+        re.IGNORECASE,
+    )
+    for entity in doc.modelspace().query("TEXT MTEXT"):
+        text = entity.plain_text() if entity.dxftype() == "MTEXT" else entity.dxf.text
+        match = marker_pattern.search(text)
+        if not match:
+            continue
+        level = int(match.group(1))
+        elevation = float(match.group(2).replace(",", "."))
+        if level < 1 or not math.isfinite(elevation):
+            raise ValueError("La metadata de elevación de niveles del DXF no es válida.")
+        if level in overrides and not math.isclose(overrides[level], elevation, abs_tol=1e-6):
+            raise ValueError(f"El DXF declara elevaciones contradictorias para el nivel {level}.")
+        overrides[level] = elevation
+    ordered = sorted(overrides.items())
+    if any(
+        current_elevation <= previous_elevation
+        for (_, previous_elevation), (_, current_elevation) in zip(ordered, ordered[1:])
+    ):
+        raise ValueError("Las elevaciones IFC de los niveles deben aumentar estrictamente.")
+    return overrides
+
+
+def _storeys_from_level_layers(doc) -> list[Storey] | None:
+    numbers = {
+        number
+        for entity in doc.modelspace()
+        if (number := _layer_level_number(str(entity.dxf.get("layer", "")))) is not None
+    }
+    if not numbers:
+        return None
+    highest = max(numbers)
+    elevation_overrides = _level_elevation_overrides(doc)
+    elevations = {
+        number: elevation_overrides.get(number, (number - 1) * 3.2)
+        for number in range(1, highest + 1)
+    }
+    if any(
+        elevations[number] <= elevations[number - 1]
+        for number in range(2, highest + 1)
+    ):
+        raise ValueError("Las elevaciones IFC de los niveles deben aumentar estrictamente.")
+
+    storeys = []
+    for number in range(1, highest + 1):
+        name = "Planta Baja" if number == 1 else "Planta Alta" if number == 2 else f"Planta {number}"
+        elevation = elevations[number]
+        top = elevations[number + 1] if number < highest else elevation + 3.2
+        storeys.append(Storey(name, elevation, top))
+    last_interval = elevations[highest] - elevations[highest - 1] if highest > 1 else 3.2
+    storeys.append(Storey("Azotea", elevations[highest] + last_interval, 1e9))
+    return storeys
+
+
+def unit_scale_to_meters(doc, unit_override: str = "header") -> float:
+    if unit_override == "m":
+        return 1.0
+    if unit_override == "mm":
+        return dxf_units.conversion_factor(dxf_units.MM, dxf_units.M)
+    if unit_override != "header":
+        raise ValueError("La unidad debe ser 'header', 'm' o 'mm'.")
+    units_code = int(doc.header.get("$INSUNITS", 0) or 0)
+    try:
+        return dxf_units.conversion_factor(units_code, dxf_units.M)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("El DXF no declara unidades compatibles; configure $INSUNITS.") from exc
+
+def _normalized_semantics(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value or "")
+    return re.sub(r"[^A-Z0-9]+", " ", normalized.upper()).strip()
+
+
+def _mixed_door_window_layer(layer: str) -> bool:
+    normalized = _normalized_semantics(layer)
+    has_door = any(token in normalized for token in ("PUERTA", "DOOR", "PORTON"))
+    has_window = any(token in normalized for token in ("VENTANA", "WINDOW", "VIDRIO", "GLASS"))
+    return has_door and has_window
+
+
+def _rule_for_ifc_class(ifc_class: str, rules: list) -> LayerRule:
+    return next((rule for rule in rules if rule.ifc_class == ifc_class), rules[-1])
+
+
+def match_rule(layer: str, rules: list) -> LayerRule:
+    if _mixed_door_window_layer(layer):
+        return LayerRule(
+            "mixed-door-window",
+            "IfcBuildingElementProxy",
+            "Ambiguos Puertas/Ventanas",
+            "ignore",
+        )
+    for r in rules:
+        if re.search(r.pattern, layer or "0", re.IGNORECASE):
+            return r
+    return rules[-1]
+
+
+def _rule_for_element(layer: str, block_name: str | None, rules: list) -> tuple[LayerRule, str, str]:
+    if _mixed_door_window_layer(layer):
+        normalized_block = _normalized_semantics(block_name or "")
+        has_door = any(token in normalized_block for token in ("PUERTA", "DOOR", "PORTON"))
+        has_window = any(token in normalized_block for token in ("VENTANA", "WINDOW", "VIDRIO", "GLASS"))
+        if has_door != has_window:
+            ifc_class = "IfcDoor" if has_door else "IfcWindow"
+            evidence = f"BLOCK_NAME:{block_name}"
+            return _rule_for_ifc_class(ifc_class, rules), "PROPOSED", evidence
+        return (
+            LayerRule(
+                "mixed-door-window",
+                "IfcBuildingElementProxy",
+                "Ambiguos Puertas/Ventanas",
+                "ignore",
+            ),
+            "AMBIGUOUS",
+            f"MIXED_LAYER:{layer}",
+        )
+    rule = match_rule(layer, rules)
+    if rule.category == "Otros":
+        return rule, "UNCLASSIFIED", f"NO_RULE_MATCH:{layer}"
+    return rule, "PROPOSED", f"LAYER_RULE:{layer}"
+
+
+def _record_exclusion(stats: dict | None, entity, layer: str, reason: str,
+                      classification_status: str, candidates: tuple[str, ...] = ()) -> None:
+    if stats is None:
+        return
+    row = {
+        "handle": str(getattr(entity.dxf, "handle", "")),
+        "entity_type": entity.dxftype(),
+        "layer": layer,
+        "block_name": (
+            str(getattr(entity.dxf, "name", ""))
+            if entity.dxftype() == "INSERT" else None
+        ),
+        "reason": reason,
+        "classification_status": classification_status,
+        "classification_candidates": list(candidates),
+    }
+    _append_excluded_row(stats, row, reason)
+
+
+def _record_mesh_exclusion(stats: dict | None, record, reason: str) -> None:
+    if stats is None:
+        return
+    source = record.psets.get("BIMPro_Source", {})
+    row = {
+        "handle": record.handle,
+        "entity_type": source.get("DXFEntity"),
+        "layer": source.get("CapaDXF"),
+        "block_name": source.get("BloqueDXF"),
+        "record_name": record.name,
+        "ifc_class": record.ifc_class,
+        "reason": reason,
+        "classification_status": source.get("ClassificationStatus"),
+        "classification_candidates": [],
+    }
+    _append_excluded_row(stats, row, reason)
+
+
+def _append_excluded_row(stats: dict, row: dict, reason: str) -> None:
+    stats["excluded_entity_count"] = stats.get("excluded_entity_count", 0) + 1
+    reason_counts = stats.setdefault("excluded_entity_reason_counts", {})
+    reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    rows = stats.setdefault("excluded_entities", [])
+    if len(rows) < 500:
+        rows.append(row)
+    else:
+        stats["excluded_entities_truncated"] = True
+
+def stable_guid(key: str) -> str:
+    """GUID IFC determinista (misma geometría → mismo GUID: clave para BIM)."""
+    digest = hashlib.md5(key.encode("utf-8")).hexdigest()
+    try:
+        from ifcopenshell import guid as _g
+        return _g.compress(digest)
+    except ImportError as exc:
+        raise RuntimeError("IfcOpenShell es necesario para generar GUID IFC válidos.") from exc
+
+def mesh_guid(rec: "MeshRec") -> str:
+    layer = rec.psets.get("BIMPro_Source", {}).get("CapaDXF", "")
+    return stable_guid("|".join((rec.name, rec.handle, rec.category, layer)))
+
+# ══════════════════════════════════════════════════════════════════
+# 2 · GEOMETRÍA — triangulación por recorte de orejas + primitivas
+# ══════════════════════════════════════════════════════════════════
+def triangulate(pts: list) -> list:
+    """pts: [(x, y)] polígono simple. Devuelve índices de triángulos."""
+    n = len(pts)
+    if n < 3:
+        return []
+    def area(a, b, c):
+        return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
+    total = 0.0
+    for i in range(n):
+        total += pts[i][0]*pts[(i+1) % n][1] - pts[(i+1) % n][0]*pts[i][1]
+    idx = list(range(n)) if total > 0 else list(range(n-1, -1, -1))
+    tris, guard = [], 0
+    while len(idx) > 3 and guard < 10000:
+        guard += 1
+        ear = False
+        for k in range(len(idx)):
+            i0, i1, i2 = idx[k-1], idx[k], idx[(k+1) % len(idx)]
+            a, b, c = pts[i0], pts[i1], pts[i2]
+            if area(a, b, c) <= 1e-12:
+                continue
+            ok = True
+            for j in idx:
+                if j in (i0, i1, i2):
+                    continue
+                p = pts[j]
+                d1, d2, d3 = area(a, b, p), area(b, c, p), area(c, a, p)
+                if d1 >= 0 and d2 >= 0 and d3 >= 0:
+                    ok = False
+                    break
+            if ok:
+                tris.append((i0, i1, i2))
+                idx.pop(k)
+                ear = True
+                break
+        if not ear:
+            break
+    if len(idx) == 3:
+        tris.append((idx[0], idx[1], idx[2]))
+    return tris
+
+def poly_area(pts: list) -> float:
+    return abs(sum(pts[i][0]*pts[(i+1) % len(pts)][1]
+                   - pts[(i+1) % len(pts)][0]*pts[i][1]
+                   for i in range(len(pts))) / 2.0)
+
+def prism(pts3: list, h: float) -> tuple:
+    """Extruye polígono plano verticalmente. → (verts, tris)."""
+    z0 = min(p[2] for p in pts3)
+    n = len(pts3)
+    verts = [(p[0], p[1], z0) for p in pts3] + [(p[0], p[1], z0 + h) for p in pts3]
+    tris = []
+    for i in range(n):
+        j = (i + 1) % n
+        tris += [(i, j, n+j), (i, n+j, n+i)]
+    for t in triangulate([(p[0], p[1]) for p in pts3]):
+        tris.append(tuple(n + i for i in t))
+        tris.append(tuple(reversed(t)))
+    return verts, tris
+
+def ribbon(p0: list, p1: list, h: float, th: float) -> tuple:
+    """Cinta vertical con espesor (muro dibujado como línea abierta)."""
+    dx, dy = p1[0]-p0[0], p1[1]-p0[1]
+    L = math.hypot(dx, dy)
+    if L < 1e-9:
+        return [], []
+    nx, ny = -dy/L*th/2.0, dx/L*th/2.0
+    z0 = min(p0[2], p1[2])
+    v = [(p0[0]-nx, p0[1]-ny, z0), (p0[0]+nx, p0[1]+ny, z0),
+         (p1[0]+nx, p1[1]+ny, z0), (p1[0]-nx, p1[1]-ny, z0),
+         (p0[0]-nx, p0[1]-ny, z0+h), (p0[0]+nx, p0[1]+ny, z0+h),
+         (p1[0]+nx, p1[1]+ny, z0+h), (p1[0]-nx, p1[1]-ny, z0+h)]
+    t = [(0,1,2),(0,2,3),(4,6,5),(4,7,6),
+         (0,4,5),(0,5,1),(1,5,6),(1,6,2),
+         (2,6,7),(2,7,3),(3,7,4),(3,4,0)]
+    return v, t
+
+def arc_midpoints(x1, y1, x2, y2, bulge, n=10):
+    """Subdivisión de arcos (bulge de polilíneas DXF) en segmentos."""
+    chord = math.hypot(x2-x1, y2-y1)
+    if chord < 1e-12 or abs(bulge) < 1e-9:
+        return []
+    half = chord / 2.0
+    ha = 2.0 * math.atan(abs(bulge))
+    r = half / math.sin(ha)
+    d = r - abs(bulge) * half
+    ux, uy = (x2-x1)/chord, (y2-y1)/chord
+    s = 1.0 if bulge > 0 else -1.0
+    cx = (x1+x2)/2.0 - uy*d*s
+    cy = (y1+y2)/2.0 + ux*d*s
+    a1 = math.atan2(y1-cy, x1-cx)
+    a2 = math.atan2(y2-cy, x2-cx)
+    if bulge > 0:
+        while a2 <= a1:
+            a2 += 2*math.pi
+    else:
+        while a2 >= a1:
+            a2 -= 2*math.pi
+    return [(cx + r*math.cos(a1 + (a2-a1)*k/(n+1)),
+             cy + r*math.sin(a1 + (a2-a1)*k/(n+1))) for k in range(1, n+1)]
+
+def planar_loops(e, curve_tolerance: float = 0.01) -> list:
+    """Devuelve [(puntos3D, cerrado)] en el plano de la entidad."""
+    t = e.dxftype()
+    try:
+        if t == "LINE":
+            start, end = e.dxf.start, e.dxf.end
+            return [([(start.x, start.y, start.z), (end.x, end.y, end.z)], False)]
+        if t == "LWPOLYLINE":
+            with e.points() as point_iterator:
+                raw = list(point_iterator)
+            m = len(raw)
+            pts = []
+            for i, p in enumerate(raw):
+                x, y = p[0], p[1]
+                b = p[4] if len(p) > 4 else 0
+                z = float(e.dxf.elevation or 0)
+                pts.append((x, y, z))
+                if b and (i < m-1 or e.closed):
+                    j = (i+1) % m
+                    pts += [(ax, ay, z) for ax, ay in arc_midpoints(x, y, raw[j][0], raw[j][1], b)]
+            return [(pts, bool(e.closed))]
+        if t == "POLYLINE":
+            pts = [(v.dxf.location.x, v.dxf.location.y, v.dxf.location.z) for v in e.vertices]
+            return [(pts, bool(getattr(e, "closed", False)))]
+        if t == "CIRCLE":
+            c, r = e.dxf.center, e.dxf.radius
+            return [([(c.x + r*math.cos(2*math.pi*k/40),
+                       c.y + r*math.sin(2*math.pi*k/40), c.z) for k in range(40)], True)]
+        if t == "ARC":
+            c, r = e.dxf.center, e.dxf.radius
+            a1, a2 = e.dxf.start_angle, e.dxf.end_angle
+            if a2 < a1:
+                a2 += 360
+            n = max(4, int(abs(a2-a1)/8) + 1)
+            return [([(c.x + r*math.cos(math.radians(a1+(a2-a1)*k/n)),
+                       c.y + r*math.sin(math.radians(a1+(a2-a1)*k/n)), c.z)
+                      for k in range(n+1)], False)]
+        if t == "ELLIPSE":
+            vs = e.vertices(2 * math.pi * k / 40 for k in range(41))
+            return [([(v.x, v.y, v.z) for v in vs], True)]
+        if t == "SPLINE":
+            return [([(p.x, p.y, p.z) for p in e.control_points], bool(e.closed))]
+        if t == "HATCH":
+            from ezdxf.path import make_path
+            path = make_path(e)
+            pts = [(float(point.x), float(point.y), float(point.z)) for point in path.flattening(distance=curve_tolerance)]
+            if len(pts) > 1 and math.dist(pts[0], pts[-1]) <= curve_tolerance:
+                pts.pop()
+            return [(pts, bool(path.is_closed))] if len(pts) >= 3 else []
+    except Exception as ex:
+        log.debug("Entidad %s omitida: %s", t, ex)
+    return []
+
+def geometry_of(e, rule, xf, curve_tolerance: float = 0.01) -> tuple:
+    """Convierte una entidad DXF en (verts, tris) con transformación xf."""
+    t = e.dxftype()
+    if t == "SOLID":
+        vs = [xf(v.x, v.y, v.z) for v in e.wcs_vertices()]
+        if len(vs) == 4:
+            vs = [vs[0], vs[1], vs[3], vs[2]]
+        if len(vs) > 1 and math.dist(vs[0], vs[-1]) <= 1e-9:
+            vs.pop()
+        if rule.category in {"Mobiliario", "Sanitarios"} and len(vs) >= 3 and poly_area(vs) > 0.02:
+            return prism(vs, rule.height)
+        tris = [(0, 1, 2)]
+        if vs[2] != vs[3]:
+            tris.append((0, 2, 3))
+        return vs, tris
+    if t == "3DFACE":
+        vs = [xf(v.x, v.y, v.z) for v in (e.vtx0, e.vtx1, e.vtx2, e.vtx3)]
+        tris = [(0, 1, 2)]
+        if vs[2] != vs[3]:
+            tris.append((0, 2, 3))
+        return vs, tris
+    if t == "MESH":
+        vs = [xf(v.x, v.y, v.z) for v in e.vertices]
+        tris = []
+        for f in e.faces:
+            tris.append((f[0], f[1], f[2]))
+            if len(f) == 4:
+                tris.append((f[0], f[2], f[3]))
+        return vs, tris
+    verts, tris = [], []
+    for pts, closed in planar_loops(e, curve_tolerance):
+        pts = [xf(p[0], p[1], p[2]) for p in pts]
+        clean = []
+        for p in pts:
+            if not clean or math.dist(p, clean[-1]) > 1e-6:
+                clean.append(p)
+        if len(clean) < 2:
+            continue
+        if closed and len(clean) >= 3 and poly_area(clean) > 0.02:
+            v, t2 = prism(clean, rule.height)
+        else:
+            v, t2 = [], []
+            for i in range(len(clean) - 1):
+                vv, tt = ribbon(clean[i], clean[i+1], rule.height, rule.thickness or 0.06)
+                base = len(v)
+                v += vv
+                t2 += [(a+base, b+base, c+base) for a, b, c in tt]
+        base = len(verts)
+        verts += v
+        tris += [(a+base, b+base, c+base) for a, b, c in t2]
+    return verts, tris
+
+def metrics(rec) -> tuple:
+    """(área m², volumen m³, dimensiones (dx, dy, dz)) de un MeshRec."""
+    A = V = 0.0
+    for a, b, c in rec.tris:
+        p, q, r = rec.verts[a], rec.verts[b], rec.verts[c]
+        ux, uy, uz = q[0]-p[0], q[1]-p[1], q[2]-p[2]
+        vx, vy, vz = r[0]-p[0], r[1]-p[1], r[2]-p[2]
+        cx_, cy_, cz_ = uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx
+        A += 0.5 * math.sqrt(cx_*cx_ + cy_*cy_ + cz_*cz_)
+        V += (p[0]*cx_ + p[1]*cy_ + p[2]*cz_) / 6.0
+    xs = [v[0] for v in rec.verts]
+    ys = [v[1] for v in rec.verts]
+    zs = [v[2] for v in rec.verts]
+    dims = (max(xs)-min(xs), max(ys)-min(ys), max(zs)-min(zs))
+    return abs(A), abs(V), dims
+
+
+def _is_closed_mesh(rec: MeshRec) -> bool:
+    if not rec.tris:
+        return False
+    edge_counts = {}
+    for triangle in rec.tris:
+        if len(triangle) != 3:
+            return False
+        for index in range(3):
+            edge = tuple(sorted((triangle[index], triangle[(index + 1) % 3])))
+            edge_counts[edge] = edge_counts.get(edge, 0) + 1
+    return bool(edge_counts) and all(count == 2 for count in edge_counts.values())
+
+
+def build_takeoff(records: list) -> dict:
+    items = []
+    categories = {}
+    for record in records:
+        area, volume, dims = metrics(record)
+        closed = _is_closed_mesh(record)
+        length = max(dims[0], dims[1]) if record.category == "Muros" else dims[2]
+        furniture = record.psets.get("BIMPro_Furniture")
+        construction = record.psets.get("BIMPro_Construction")
+        material_name = (furniture.get("Material") or "").strip() if furniture else ""
+        material_name = material_name or None
+        classification = UNICLASS.get(record.category)
+        volume_m3 = round(volume, 3) if closed and volume > 1e-9 else None
+        item = {
+            "global_id": record.psets["BIMPro_Source"]["GUID"],
+            "name": record.name,
+            "category": record.category,
+            "ifc_class": record.ifc_class,
+            "storey": record.storey,
+            "classification": {
+                "system": "Uniclass 2015",
+                "code": classification[0],
+                "name": classification[1],
+            } if classification else None,
+            "material": {
+                "name": material_name,
+                "source": "FURNITURE_CATALOG_REQUIRES_REVIEW" if material_name else "NOT_SPECIFIED",
+                "supplier": None,
+                "unit_cost": None,
+                "standard": None,
+                "cost_status": construction.get("CostStatus", "NOT_CALCULATED") if construction else "NOT_CALCULATED",
+                "requested_cost_sources": construction.get("RequestedCostSources") if construction else None,
+            },
+            "construction": {
+                "system_type": construction["SystemType"],
+                "material_status": construction["MaterialStatus"],
+                "thickness_m": construction["Thickness_m"],
+                "footprint_area_m2": construction["FootprintArea_m2"],
+                "geometry_status": construction["GeometryStatus"],
+                "cost_status": construction["CostStatus"],
+            } if construction else None,
+            "display_color_rgb": [round(value, 3) for value in record.color[:3]],
+            "display_color_source": "FURNITURE_CATALOG" if furniture else "CATEGORY_PREVIEW",
+            "measurement_source": "DXF_TRIANGULATED_GEOMETRY",
+            "quantities": {
+                "bounding_extent_m": round(length, 3),
+                "gross_surface_area_m2": round(area, 3),
+                "volume_m3": volume_m3,
+                "volume_status": "CLOSED_MESH_GEOMETRIC_ESTIMATE" if volume_m3 is not None else "UNAVAILABLE_OPEN_OR_DEGENERATE_MESH",
+            },
+        }
+        items.append(item)
+        category = categories.setdefault(record.category, {
+            "element_count": 0,
+            "declared_material_count": 0,
+            "gross_surface_area_m2": 0.0,
+            "closed_mesh_volume_m3": 0.0,
+            "volume_measured_count": 0,
+        })
+        category["element_count"] += 1
+        category["declared_material_count"] += int(material_name is not None)
+        category["gross_surface_area_m2"] += item["quantities"]["gross_surface_area_m2"]
+        if volume_m3 is not None:
+            category["closed_mesh_volume_m3"] += volume_m3
+            category["volume_measured_count"] += 1
+
+    return {
+        "schema_version": "1.0",
+        "status": "PRELIMINARY_GEOMETRY_ONLY",
+        "unit_system": "SI",
+        "element_count": len(items),
+        "material_specified_count": sum(category["declared_material_count"] for category in categories.values()),
+        "volume_measured_count": sum(category["volume_measured_count"] for category in categories.values()),
+        "by_category": [
+            {
+                **{"category": category},
+                **{
+                    key: round(value, 3) if isinstance(value, float) else value
+                    for key, value in values.items()
+                },
+            }
+            for category, values in sorted(categories.items())
+        ],
+        "scope_limitations": [
+            "Las cantidades son estimaciones geométricas de mallas inferidas desde DXF; requieren revisión.",
+            "Área es superficie triangular bruta, no área neta de acabado ni área de piso.",
+            "Volumen solo se informa para mallas cerradas y sigue siendo una estimación geométrica.",
+            "La longitud es una extensión de caja envolvente, no una longitud de trazado.",
+            "No se calculan acero, despiece, dosificaciones, desperdicio, costos, proveedores ni cumplimiento normativo.",
+        ],
+        "items": items,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════
+# 3 · EXTRACCIÓN DXF → registros de malla
+# ══════════════════════════════════════════════════════════════════
+@dataclass
+class MeshRec:
+    name: str
+    category: str
+    ifc_class: str
+    storey: str
+    elev: float
+    color: tuple
+    verts: list
+    tris: list
+    psets: dict
+    handle: str
+    is_space: bool = False
+    center: tuple = (0.0, 0.0, 0.0)
+
+
+def _count_detached_ancillary(recs: list, margin: float = 1.0) -> int:
+    wall_verts = [point for rec in recs if rec.category == "Muros" for point in rec.verts]
+    if not wall_verts:
+        return 0
+
+    min_x = min(point[0] for point in wall_verts) - margin
+    max_x = max(point[0] for point in wall_verts) + margin
+    min_y = min(point[1] for point in wall_verts) - margin
+    max_y = max(point[1] for point in wall_verts) + margin
+    ancillary = {"Mobiliario", "Ventanas"}
+    detached_count = 0
+    for rec in recs:
+        if rec.category in ancillary:
+            xs = [point[0] for point in rec.verts]
+            ys = [point[1] for point in rec.verts]
+            if (
+                max(xs) < min_x or min(xs) > max_x
+                or max(ys) < min_y or min(ys) > max_y
+            ):
+                detached_count += 1
+    return detached_count
+
+
+def _record_bounds_xy(record: MeshRec) -> tuple:
+    xs = [point[0] for point in record.verts]
+    ys = [point[1] for point in record.verts]
+    return min(xs), max(xs), min(ys), max(ys)
+
+
+def _convex_hull_xy(points: list) -> list:
+    unique = sorted({(round(point[0], 5), round(point[1], 5)) for point in points})
+    if len(unique) < 3:
+        return []
+
+    def cross(origin, first, second):
+        return ((first[0] - origin[0]) * (second[1] - origin[1])
+                - (first[1] - origin[1]) * (second[0] - origin[0]))
+
+    lower = []
+    for point in unique:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], point) <= 0:
+            lower.pop()
+        lower.append(point)
+
+    upper = []
+    for point in reversed(unique):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], point) <= 0:
+            upper.pop()
+        upper.append(point)
+
+    return lower[:-1] + upper[:-1]
+
+
+def _space_camera_views(record: MeshRec, floor_elevation: float) -> list:
+    if not record.is_space or len(record.verts) < 4:
+        return []
+    hull = _convex_hull_xy(record.verts)
+    if len(hull) < 3:
+        return []
+    min_x, max_x = min(point[0] for point in hull), max(point[0] for point in hull)
+    min_y, max_y = min(point[1] for point in hull), max(point[1] for point in hull)
+    width, depth = max_x - min_x, max_y - min_y
+    heights = [point[2] for point in record.verts]
+    if width < 0.8 or depth < 0.8 or max(heights) - min(heights) < 2.0:
+        return []
+
+    center_x = sum(point[0] for point in hull) / len(hull)
+    center_y = sum(point[1] for point in hull) / len(hull)
+    camera_y = floor_elevation + min(heights) + 1.6
+    inset = min(0.35, min(width, depth) * 0.3)
+    candidates = [
+        (min_x, min_y), (max_x, min_y),
+        (max_x, max_y), (min_x, max_y),
+    ]
+    selected = []
+    for corner_x, corner_y in candidates:
+        available = [
+            point for point in hull
+            if all(math.hypot(point[0] - x, point[1] - y) > 0.25 for x, y in selected)
+        ]
+        if not available:
+            continue
+        point_x, point_y = min(
+            available,
+            key=lambda point: math.hypot(point[0] - corner_x, point[1] - corner_y),
+        )
+        selected.append((point_x, point_y))
+    if len(selected) < 2:
+        return []
+
+    target = [round(center_x, 3), round(camera_y, 3), round(-center_y, 3)]
+    views = []
+    for point_x, point_y in selected:
+        distance = math.hypot(center_x - point_x, center_y - point_y)
+        ratio = min(1.0, inset / max(distance, 1e-6))
+        position = [
+            round(point_x + (center_x - point_x) * ratio, 3),
+            round(camera_y, 3),
+            round(-(point_y + (center_y - point_y) * ratio), 3),
+        ]
+        views.append([position, target])
+    return views
+
+
+def _gable_roof_mesh(hull: list, eave_z: float, pitch_percent: float,
+                     thickness: float) -> tuple:
+    center_x = sum(point[0] for point in hull) / len(hull)
+    center_y = sum(point[1] for point in hull) / len(hull)
+    xx = sum((point[0] - center_x) ** 2 for point in hull) / len(hull)
+    yy = sum((point[1] - center_y) ** 2 for point in hull) / len(hull)
+    xy = sum((point[0] - center_x) * (point[1] - center_y) for point in hull) / len(hull)
+    angle = 0.5 * math.atan2(2 * xy, xx - yy)
+    cos_angle, sin_angle = math.cos(angle), math.sin(angle)
+    local = [
+        (
+            (x - center_x) * cos_angle + (y - center_y) * sin_angle,
+            -(x - center_x) * sin_angle + (y - center_y) * cos_angle,
+        )
+        for x, y in hull
+    ]
+    min_v = min(point[1] for point in local)
+    max_v = max(point[1] for point in local)
+    center_v = (min_v + max_v) / 2
+    half_span = (max_v - min_v) / 2
+    if half_span <= 1e-6 or pitch_percent <= 0 or thickness <= 0:
+        return [], []
+
+    def clip(keep_lower: bool) -> list:
+        clipped = []
+        for index, start in enumerate(local):
+            end = local[(index + 1) % len(local)]
+            start_inside = start[1] <= center_v if keep_lower else start[1] >= center_v
+            end_inside = end[1] <= center_v if keep_lower else end[1] >= center_v
+            if start_inside:
+                clipped.append(start)
+            if start_inside != end_inside:
+                ratio = (center_v - start[1]) / (end[1] - start[1])
+                clipped.append((start[0] + ratio * (end[0] - start[0]), center_v))
+        return clipped
+
+    side_polygons = [clip(True), clip(False)]
+    if any(len(polygon) < 3 for polygon in side_polygons):
+        return [], []
+
+    verts = []
+    tris = []
+    top_indices = {}
+    bottom_indices = {}
+
+    def roof_vertex(point: tuple, underside: bool = False) -> int:
+        u, v = point
+        x = center_x + u * cos_angle - v * sin_angle
+        y = center_y + u * sin_angle + v * cos_angle
+        z = eave_z + (pitch_percent / 100) * (half_span - abs(v - center_v))
+        if underside:
+            z -= thickness
+        key = (round(x, 8), round(y, 8))
+        indices = bottom_indices if underside else top_indices
+        if key not in indices:
+            indices[key] = len(verts)
+            verts.append((x, y, z))
+        return indices[key]
+
+    boundary_edges = {}
+    for polygon in side_polygons:
+        top = [roof_vertex(point) for point in polygon]
+        bottom = [roof_vertex(point, underside=True) for point in polygon]
+        for index in range(1, len(top) - 1):
+            tris.append((top[0], top[index], top[index + 1]))
+            tris.append((bottom[0], bottom[index + 1], bottom[index]))
+        for index, first in enumerate(top):
+            second = top[(index + 1) % len(top)]
+            edge = tuple(sorted((first, second)))
+            if edge in boundary_edges:
+                boundary_edges[edge] = (boundary_edges[edge][0] + 1, first, second)
+            else:
+                boundary_edges[edge] = (1, first, second)
+
+    for count, first, second in boundary_edges.values():
+        if count != 1:
+            continue
+        first_xy = tuple(round(value, 8) for value in verts[first][:2])
+        second_xy = tuple(round(value, 8) for value in verts[second][:2])
+        bottom_first = bottom_indices[first_xy]
+        bottom_second = bottom_indices[second_xy]
+        tris.extend((
+            (first, second, bottom_second),
+            (first, bottom_second, bottom_first),
+        ))
+    return verts, tris
+
+
+def _flat_slab_mesh(hull: list, bottom_z: float, thickness: float) -> tuple:
+    if len(hull) < 3 or thickness <= 0:
+        return [], []
+
+    count = len(hull)
+    verts = (
+        [(x, y, bottom_z) for x, y in hull]
+        + [(x, y, bottom_z + thickness) for x, y in hull]
+    )
+    tris = []
+    for index in range(1, count - 1):
+        tris.append((0, index + 1, index))
+        tris.append((count, count + index, count + index + 1))
+    for index in range(count):
+        next_index = (index + 1) % count
+        top_index = count + index
+        next_top_index = count + next_index
+        tris.extend((
+            (index, next_index, next_top_index),
+            (index, next_top_index, top_index),
+        ))
+    return verts, tris
+
+
+def _bounds_gap(first: tuple, second: tuple) -> float:
+    dx = max(first[0] - second[1], second[0] - first[1], 0.0)
+    dy = max(first[2] - second[3], second[2] - first[3], 0.0)
+    return math.hypot(dx, dy)
+
+
+def _mixed_layer_window_symbols(msp, scale: float) -> list:
+    entities_by_layer = {}
+    for entity in msp:
+        layer = str(getattr(entity.dxf, "layer", "0"))
+        if not _mixed_door_window_layer(layer) or entity.dxftype() not in {"LINE", "LWPOLYLINE"}:
+            continue
+        if entity.dxftype() == "LINE":
+            points = [entity.dxf.start, entity.dxf.end]
+            if any(abs(point.z) > 1e-6 for point in points):
+                continue
+        else:
+            if abs(float(getattr(entity.dxf, "elevation", 0.0))) > 1e-6:
+                continue
+            points = list(entity.get_points("xyb"))
+            if any(len(point) > 2 and abs(point[2]) > 1e-6 for point in points):
+                continue
+        if len(points) < 2:
+            continue
+        xs = [float(point[0]) * scale for point in points]
+        ys = [float(point[1]) * scale for point in points]
+        entities_by_layer.setdefault(layer, []).append({
+            "entity": entity,
+            "bounds": (min(xs), max(xs), min(ys), max(ys)),
+        })
+
+    symbols = []
+    for layer, rows in entities_by_layer.items():
+        parents = list(range(len(rows)))
+
+        def root(index):
+            while parents[index] != index:
+                parents[index] = parents[parents[index]]
+                index = parents[index]
+            return index
+
+        ordered = sorted(range(len(rows)), key=lambda index: rows[index]["bounds"][0])
+        active = []
+        for first in ordered:
+            first_bounds = rows[first]["bounds"]
+            active = [
+                second for second in active
+                if rows[second]["bounds"][1] >= first_bounds[0] - WINDOW_SYMBOL_GAP_M
+            ]
+            for second in active:
+                second_bounds = rows[second]["bounds"]
+                if _bounds_gap(first_bounds, second_bounds) <= WINDOW_SYMBOL_GAP_M:
+                    first_root, second_root = root(first), root(second)
+                    if first_root != second_root:
+                        parents[second_root] = first_root
+            active.append(first)
+
+        groups = {}
+        for index, row in enumerate(rows):
+            groups.setdefault(root(index), []).append(row)
+        for members in groups.values():
+            if len(members) < WINDOW_SYMBOL_MIN_ENTITIES:
+                continue
+            bounds = (
+                min(row["bounds"][0] for row in members),
+                max(row["bounds"][1] for row in members),
+                min(row["bounds"][2] for row in members),
+                max(row["bounds"][3] for row in members),
+            )
+            width = max(bounds[1] - bounds[0], bounds[3] - bounds[2])
+            depth = min(bounds[1] - bounds[0], bounds[3] - bounds[2])
+            if not (
+                WINDOW_SYMBOL_MIN_WIDTH_M <= width <= WINDOW_SYMBOL_MAX_WIDTH_M
+                and depth <= WINDOW_SYMBOL_MAX_DEPTH_M
+                and width >= depth * 2.5
+            ):
+                continue
+            symbols.append({
+                "layer": layer,
+                "bounds": bounds,
+                "entities": [row["entity"] for row in members],
+                "width_m": width,
+            })
+    return symbols
+
+
+def _window_symbol_panel(bounds: tuple) -> tuple:
+    min_x, max_x, min_y, max_y = bounds
+    if max_x - min_x >= max_y - min_y:
+        center_y = (min_y + max_y) / 2
+        half_depth = INFERRED_WINDOW_PANEL_THICKNESS_M / 2
+        footprint = [
+            (min_x, center_y - half_depth, INFERRED_WINDOW_SILL_M),
+            (max_x, center_y - half_depth, INFERRED_WINDOW_SILL_M),
+            (max_x, center_y + half_depth, INFERRED_WINDOW_SILL_M),
+            (min_x, center_y + half_depth, INFERRED_WINDOW_SILL_M),
+        ]
+    else:
+        center_x = (min_x + max_x) / 2
+        half_depth = INFERRED_WINDOW_PANEL_THICKNESS_M / 2
+        footprint = [
+            (center_x - half_depth, min_y, INFERRED_WINDOW_SILL_M),
+            (center_x + half_depth, min_y, INFERRED_WINDOW_SILL_M),
+            (center_x + half_depth, max_y, INFERRED_WINDOW_SILL_M),
+            (center_x - half_depth, max_y, INFERRED_WINDOW_SILL_M),
+        ]
+    return prism(footprint, INFERRED_WINDOW_HEIGHT_M)
+
+
+def _distance_to_bounds(x: float, y: float, bounds: tuple) -> float:
+    dx = max(bounds[0] - x, 0.0, x - bounds[1])
+    dy = max(bounds[2] - y, 0.0, y - bounds[3])
+    return math.hypot(dx, dy)
+
+
+def _wall_components(records: list, gap: float = 1.5) -> list:
+    walls = [record for record in records if record.category == "Muros"]
+    bounds = [_record_bounds_xy(record) for record in walls]
+    parents = list(range(len(walls)))
+
+    def root(index):
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    for first in range(len(walls)):
+        for second in range(first + 1, len(walls)):
+            if _bounds_gap(bounds[first], bounds[second]) <= gap:
+                root_first, root_second = root(first), root(second)
+                if root_first != root_second:
+                    parents[root_second] = root_first
+
+    grouped = {}
+    for index, record in enumerate(walls):
+        grouped.setdefault(root(index), []).append((record, bounds[index]))
+    components = []
+    for members in grouped.values():
+        member_bounds = [item[1] for item in members]
+        components.append({
+            "records": [item[0] for item in members],
+            "bounds": (
+                min(item[0] for item in member_bounds),
+                max(item[1] for item in member_bounds),
+                min(item[2] for item in member_bounds),
+                max(item[3] for item in member_bounds),
+            ),
+        })
+    return components
+
+
+def _exclude_unlabelled_layout_clusters(recs: list, floor_markers: list,
+                                        reference_marker, stats: dict | None) -> list:
+    marker_counts = {}
+    for _, _, storey in floor_markers:
+        marker_counts[storey.name] = marker_counts.get(storey.name, 0) + 1
+    if len(marker_counts) < 2 or any(count != 1 for count in marker_counts.values()):
+        return recs
+
+    selected = {}
+    secondary_bounds = []
+    for storey_name in marker_counts:
+        components = _wall_components([record for record in recs if record.storey == storey_name])
+        candidates = [component for component in components if len(component["records"]) >= 3]
+        if not candidates:
+            return recs
+        main = min(
+            candidates,
+            key=lambda component: _distance_to_bounds(
+                reference_marker[0], reference_marker[1], component["bounds"],
+            ),
+        )
+        selected[storey_name] = main
+        for component in candidates:
+            if component is main:
+                continue
+            if _bounds_gap(main["bounds"], component["bounds"]) >= 3.0:
+                secondary_bounds.append(component["bounds"])
+
+    selected_bounds = [component["bounds"] for component in selected.values()]
+    if any(_bounds_gap(first, second) > 2.5
+           for index, first in enumerate(selected_bounds)
+           for second in selected_bounds[index + 1:]):
+        return recs
+    if not secondary_bounds:
+        return recs
+
+    margin = 1.0
+    kept = []
+    for record in recs:
+        bounds = _record_bounds_xy(record)
+        if any(_bounds_gap(bounds, secondary) <= margin for secondary in secondary_bounds):
+            _record_mesh_exclusion(stats, record, "UNLABELLED_LAYOUT_CLUSTER")
+            continue
+        kept.append(record)
+
+    excluded_count = len(recs) - len(kept)
+    if excluded_count:
+        if stats is not None:
+            stats["unlabelled_geometry_excluded"] = excluded_count
+        log.warning(
+            "Se excluyeron %d elementos de grupos de muros sin planta etiquetada; "
+            "se conservan en el DXF original para revisión",
+            excluded_count,
+        )
+    return kept
+
+
+def _exclude_geometry_outside_wall_envelope(recs: list, stats: dict | None,
+                                             margin: float = 1.0) -> list:
+    walls = [record for record in recs if record.category == "Muros"]
+    if not walls:
+        return recs
+
+    wall_bounds = [_record_bounds_xy(record) for record in walls]
+    envelope = (
+        min(bounds[0] for bounds in wall_bounds) - margin,
+        max(bounds[1] for bounds in wall_bounds) + margin,
+        min(bounds[2] for bounds in wall_bounds) - margin,
+        max(bounds[3] for bounds in wall_bounds) + margin,
+    )
+    if (
+        max(bounds[1] for bounds in wall_bounds) - min(bounds[0] for bounds in wall_bounds) < 2.0
+        or max(bounds[3] for bounds in wall_bounds) - min(bounds[2] for bounds in wall_bounds) < 2.0
+    ):
+        return recs
+
+    kept = []
+    for record in recs:
+        bounds = _record_bounds_xy(record)
+        if (
+            bounds[0] >= envelope[0] and bounds[1] <= envelope[1]
+            and bounds[2] >= envelope[2] and bounds[3] <= envelope[3]
+        ):
+            kept.append(record)
+        else:
+            _record_mesh_exclusion(stats, record, "OUTSIDE_WALL_ENVELOPE")
+    excluded_count = len(recs) - len(kept)
+    if excluded_count:
+        if stats is not None:
+            stats["geometry_outside_building_excluded"] = excluded_count
+        log.warning(
+            "Se excluyeron %d elementos fuera de la envolvente de muros; "
+            "se conservan en el DXF original para revisión",
+            excluded_count,
+        )
+    return kept
+
+
+def _exclude_unattached_windows(recs: list, stats: dict | None,
+                                max_wall_gap: float = 0.25) -> list:
+    wall_segments = set()
+    for record in recs:
+        if record.category != "Muros":
+            continue
+        for triangle in record.tris:
+            points = [record.verts[index] for index in triangle]
+            xy = {(round(point[0], 5), round(point[1], 5)) for point in points}
+            z = {round(point[2], 5) for point in points}
+            if len(xy) == 2 and len(z) > 1:
+                wall_segments.add(tuple(sorted(xy)))
+    if not wall_segments:
+        return recs
+
+    def distance_to_wall(x: float, y: float) -> float:
+        nearest = float("inf")
+        for (x1, y1), (x2, y2) in wall_segments:
+            dx, dy = x2 - x1, y2 - y1
+            length_squared = dx * dx + dy * dy
+            projection = 0.0 if length_squared == 0 else max(
+                0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / length_squared)
+            )
+            nearest = min(nearest, math.hypot(x - (x1 + projection * dx), y - (y1 + projection * dy)))
+        return nearest
+
+    kept = []
+    excluded_count = 0
+    for record in recs:
+        if record.category == "Ventanas":
+            bounds = _record_bounds_xy(record)
+            center_x = (bounds[0] + bounds[1]) / 2
+            center_y = (bounds[2] + bounds[3]) / 2
+            attachment_points = [(center_x, center_y)]
+            if "BIMPro_Window" in record.psets:
+                attachment_points.extend((
+                    (bounds[0], bounds[2]),
+                    (bounds[0], bounds[3]),
+                    (bounds[1], bounds[2]),
+                    (bounds[1], bounds[3]),
+                ))
+            if min(distance_to_wall(x, y) for x, y in attachment_points) > max_wall_gap:
+                excluded_count += 1
+                _record_mesh_exclusion(stats, record, "WINDOW_NOT_ATTACHED_TO_WALL")
+                continue
+        kept.append(record)
+
+    if excluded_count:
+        if stats is not None:
+            stats["unattached_windows_excluded"] = excluded_count
+        log.warning(
+            "Se excluyeron %d elementos de ventana separados más de %.2f m de los muros; "
+            "se conservan en el DXF original para revisión",
+            excluded_count,
+            max_wall_gap,
+        )
+    return kept
+
+
+def _exclude_unclassified_geometry(recs: list, stats: dict | None) -> list:
+    excluded = [record for record in recs if record.category == "Otros"]
+    if not excluded:
+        return recs
+
+    layers = sorted({
+        record.psets["BIMPro_Source"]["CapaDXF"] for record in excluded
+    })
+    if stats is not None:
+        stats["unclassified_geometry_excluded"] = len(excluded)
+        stats["unclassified_layers"] = layers
+    for record in excluded:
+        _record_mesh_exclusion(stats, record, "UNCLASSIFIED_GEOMETRY")
+    log.warning(
+        "Se excluyeron %d elementos de capas sin clasificar como BIM (%s); "
+        "se conservan en el DXF original para revisión",
+        len(excluded),
+        ", ".join(layers),
+    )
+    return [record for record in recs if record.category != "Otros"]
+
+
+def _add_provisional_pitched_roof(recs: list, storeys: list, stats: dict | None) -> list:
+    def record_result(generated: bool, **details):
+        result = {"generated": generated, **details}
+        if stats is not None:
+            stats["inferred_roof"] = result
+        return result
+
+    if any(record.category == "Cubiertas" for record in recs):
+        record_result(False, reason="explicit_roof_geometry_found")
+        return recs
+
+    storey_by_name = {storey.name: storey for storey in storeys}
+    wall_storeys = [
+        name for name in storey_by_name
+        if any(record.category == "Muros" and record.storey == name for record in recs)
+    ]
+    if not wall_storeys:
+        record_result(False, reason="no_wall_geometry")
+        return recs
+
+    top_storey = max(wall_storeys, key=lambda name: storey_by_name[name].elev)
+    top_walls = [
+        record for record in recs
+        if record.category == "Muros" and record.storey == top_storey
+    ]
+    wall_top = max(point[2] for record in top_walls for point in record.verts)
+    if any(
+        record.category == "Losas"
+        and record.storey == top_storey
+        and max(point[2] for point in record.verts) >= wall_top - 0.3
+        for record in recs
+    ):
+        record_result(False, reason="top_level_slab_requires_roof_review")
+        return recs
+
+    hull = _convex_hull_xy([
+        point for record in top_walls for point in record.verts
+    ])
+    area = poly_area(hull)
+    if len(hull) < 3 or area < 1.0 or wall_top <= 0:
+        record_result(False, reason="upper_wall_footprint_not_reliable")
+        return recs
+
+    thickness = 0.15
+    pitch_percent = 30.0
+    roof_rule = next(rule for rule in DEFAULT_RULES if rule.category == "Cubiertas")
+    verts, tris = _gable_roof_mesh(hull, wall_top, pitch_percent, thickness)
+    if not tris:
+        record_result(False, reason="pitched_roof_geometry_not_reliable")
+        return recs
+    source_pset = {
+        "CapaDXF": "INFERRED_ROOF",
+        "CapaDXFOriginal": "",
+        "Handle": "",
+        "Regla": "Convex hull of highest storey wall geometry",
+        "UnitOverride": "inferred",
+        "UnitScaleToMeters": 1.0,
+        "Conversor": APP_NAME + " " + APP_VERSION,
+        "Revision": "DRAFT",
+    }
+    roof_pset = {
+        "RoofType": "PITCHED_GABLE",
+        "GeometryStatus": "SUPUESTO",
+        "FootprintMethod": "CONVEX_HULL_OF_TOP_STOREY_WALLS",
+        "PitchPercent": pitch_percent,
+        "PitchStatus": "ASSUMED_NOT_CODE_VERIFIED",
+        "Thickness_m": thickness,
+        "MaterialSpecification": "NOT_SPECIFIED",
+        "StructureStatus": "NOT_DESIGNED",
+        "DrainageStatus": "NOT_DESIGNED",
+        "CodeBasis": "NSR-10_AND_NEIVA_LOCAL_PERMIT_REVIEW_REQUIRED",
+        "DesignChecksPending": (
+            "Loads; roof framing and connections; manufacturer minimum pitch; "
+            "rainwater drainage; waterproofing; ventilation; local permit review; "
+            "professional structural approval"
+        ),
+        "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
+    }
+    roof = MeshRec(
+        name="Cubierta a dos aguas provisional",
+        category="Cubiertas",
+        ifc_class="IfcRoof",
+        storey=top_storey,
+        elev=storey_by_name[top_storey].elev,
+        color=roof_rule.color,
+        verts=verts,
+        tris=tris,
+        psets={
+            "BIMPro_Source": source_pset,
+            "BIMPro_Roof": roof_pset,
+        },
+        handle="",
+        is_space=False,
+        center=(
+            sum(point[0] for point in hull) / len(hull),
+            sum(point[1] for point in hull) / len(hull),
+            sum(point[2] for point in verts) / len(verts),
+        ),
+    )
+    recs.append(roof)
+    record_result(
+        True,
+        profile="PITCHED_GABLE",
+        storey=top_storey,
+        footprint_method="CONVEX_HULL_OF_TOP_STOREY_WALLS",
+        footprint_area_m2=round(area, 3),
+        pitch_percent=pitch_percent,
+        pitch_status="ASSUMED_NOT_CODE_VERIFIED",
+        thickness_m=thickness,
+        material="NOT_SPECIFIED",
+        structure_status="NOT_DESIGNED",
+        drainage_status="NOT_DESIGNED",
+        status="VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING",
+    )
+    log.warning(
+        "Se generó una cubierta provisional a dos aguas de %.2f m² con pendiente asumida de %.1f%%; "
+        "estructura, material y drenaje sin diseñar; no apta para construcción",
+        area, pitch_percent,
+    )
+    return recs
+
+
+def _catalog_tokens(value: str) -> set:
+    normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii").upper()
+    normalized = re.sub(r"[^A-Z0-9]+", " ", normalized).strip()
+    return {
+        re.sub(r"\d+$", "", word)
+        for word in normalized.split()
+        if word not in {"DE", "DEL", "LA", "LAS", "EL", "LOS"}
+    }
+
+
+def _furniture_catalog_match(name: str):
+    name_tokens = _catalog_tokens(name)
+    matches = []
+    for key, spec in MOBILIARIO_IFC_CLASSES.items():
+        aliases = (key,) + MOBILIARIO_IFC_ALIASES.get(key, ())
+        for alias in aliases:
+            required = _catalog_tokens(alias)
+            if required and required.issubset(name_tokens):
+                matches.append((len(required), key, spec))
+    if not matches:
+        return None
+    _, key, spec = max(matches, key=lambda match: (match[0], match[1]))
+    return key, spec
+
+
+def _catalog_furniture_properties(key: str, spec: dict) -> dict:
+    width, depth, bbox_height = spec["bbox"]
+    red, green, blue = spec["color_rgb"]
+    return {
+        "CatalogKey": key,
+        "CatalogIfcClass": spec["ifc_class"],
+        "CatalogPredefinedType": spec["predefined_type"],
+        "ObjectType": spec["object_type"],
+        "Material": spec["material"],
+        "ColorR": red,
+        "ColorG": green,
+        "ColorB": blue,
+        "CatalogHeight_m": spec["height"],
+        "CatalogBBoxWidth_m": width,
+        "CatalogBBoxDepth_m": depth,
+        "CatalogBBoxHeight_m": bbox_height,
+        "FootprintSource": "DXF; catálogo usado solo como referencia",
+    }
+
+
+def _named_furniture_rule(name: str, rule: LayerRule, rules: list) -> LayerRule:
+    if rule.kind == "ignore" and rule.category != "Otros":
+        return rule
+    normalized = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii").upper()
+    normalized = re.sub(r"[^A-Z0-9]+", " ", normalized).strip()
+
+    words = {re.sub(r"\d+$", "", word) for word in normalized.split()}
+    catalog_match = _furniture_catalog_match(name)
+
+    def has_token(*tokens: str) -> bool:
+        return any(token in normalized if " " in token else token in words for token in tokens)
+
+    sanitary = has_token("INODORO", "TOILET", "WATER CLOSET", "WC", "LAVABO", "TARJA", "LAVADERO", "FREGADERO")
+    furniture = has_token(
+        "MOBILIARIO", "MUEBLE", "FURNITURE", "CAMA", "BED", "SILLA", "CHAIR", "SILLON", "SOFA",
+        "MESA", "TABLE", "ESCRITORIO", "DESK", "BANCO", "BARRA", "BAR", "REFRIGERADOR",
+        "REFRIGERATOR", "FRIDGE", "ESTUFA", "COCINA", "RANGE", "LAVADORA", "WASHER", "ARMARIO",
+        "CLOSET", "ROPERO", "GABINETE", "CABINET",
+    )
+    if rule.category == "Otros" and (sanitary or furniture):
+        desired_category = "Sanitarios" if sanitary else "Mobiliario"
+        rule = next((candidate for candidate in rules if candidate.category == desired_category), rule)
+    if rule.category == "Mobiliario" and sanitary:
+        rule = next((candidate for candidate in rules if candidate.category == "Sanitarios"), rule)
+    if catalog_match and not sanitary:
+        spec = catalog_match[1]
+        furniture_rule = next((candidate for candidate in rules if candidate.category == "Mobiliario"), rule)
+        rule = replace(
+            furniture_rule,
+            ifc_class=spec["ifc_class"],
+            height=spec["height"],
+        )
+    height_rules = (
+        (("INODORO", "TOILET", "WATER CLOSET"), 0.45),
+        (("CAMA", "BED"), 0.55),
+        (("REFRIGERADOR", "REFRIGERATOR", "FRIDGE"), 1.80),
+        (("ESTUFA", "COCINA", "RANGE"), 0.90),
+        (("LAVADORA", "WASHER", "LAVADERO", "TARJA", "FREGADERO", "LAVABO"), 0.90),
+        (("BANCO BARRA", "BARRA"), 1.05),
+        (("SILLA", "CHAIR"), 0.85),
+        (("SILLON", "SOFA"), 0.82),
+        (("MESA", "TABLE", "ESCRITORIO", "DESK"), 0.75),
+    )
+    height = (
+        catalog_match[1]["height"]
+        if catalog_match and not sanitary
+        else next((value for tokens, value in height_rules if has_token(*tokens)), rule.height)
+    )
+    return replace(rule, height=height)
+
+
+def _is_spiral_stair_name(name: str) -> bool:
+    return bool(_catalog_tokens(name) & {"CARACOL", "SPIRAL", "HELICOIDAL"})
+
+
+def _named_spiral_stair_rule(name: str, rule: LayerRule, rules: list) -> LayerRule:
+    if (rule.kind == "ignore" and rule.category != "Otros") or not _is_spiral_stair_name(name):
+        return rule
+    return next((candidate for candidate in rules if candidate.category == "Escaleras"), rule)
+
+
+def _spiral_stair_geometry(center: tuple, parameters: dict, base_z: float = 0.0) -> tuple:
+    radius_outer = float(parameters["radio_exterior"])
+    radius_inner = float(parameters["radio_interior"])
+    height = float(parameters["altura_piso"])
+    count = int(parameters["num_peldanos"])
+    angle_total = float(parameters["angulo_total"])
+    if (
+        not all(math.isfinite(value) for value in (radius_outer, radius_inner, height, angle_total, base_z))
+        or radius_inner <= 0
+        or radius_inner >= radius_outer
+        or height <= 0
+        or count < 3
+        or count > 200
+        or not 0 < angle_total <= 720
+    ):
+        raise ValueError("Parámetros inválidos para escalera de caracol.")
+
+    cx, cy = center
+    riser = height / count
+    tread_thickness = min(0.06, riser * 0.35)
+    tread_verts, tread_tris = [], []
+    for index in range(count):
+        start = math.radians(angle_total * index / count)
+        end = math.radians(angle_total * (index + 1) / count)
+        z = base_z + riser * index
+        footprint = [
+            (cx + radius_inner * math.cos(start), cy + radius_inner * math.sin(start), z),
+            (cx + radius_outer * math.cos(start), cy + radius_outer * math.sin(start), z),
+            (cx + radius_outer * math.cos(end), cy + radius_outer * math.sin(end), z),
+            (cx + radius_inner * math.cos(end), cy + radius_inner * math.sin(end), z),
+        ]
+        vertices, triangles = prism(footprint, tread_thickness)
+        offset = len(tread_verts)
+        tread_verts.extend(vertices)
+        tread_tris.extend((a + offset, b + offset, c + offset) for a, b, c in triangles)
+
+    column_footprint = [
+        (cx + radius_inner * math.cos(2 * math.pi * index / 32),
+         cy + radius_inner * math.sin(2 * math.pi * index / 32),
+         base_z)
+        for index in range(32)
+    ]
+    column_verts, column_tris = prism(column_footprint, height)
+    return (tread_verts, tread_tris), (column_verts, column_tris), tread_thickness
+
+
+def _make_spiral_stair_records(records: list, block_name: str, handle: str,
+                               storeys: list, block_counts: dict):
+    if not records or len({record.storey for record in records}) != 1:
+        log.warning("No se pudo inferir la planta de la escalera caracol %s; se conserva su geometría DXF", block_name)
+        return None
+
+    first = records[0]
+    current_storey = next((storey for storey in storeys if storey.name == first.storey), None)
+    upper_storeys = [storey for storey in storeys if current_storey and storey.elev > current_storey.elev]
+    next_storey = min(upper_storeys, key=lambda storey: storey.elev) if upper_storeys else None
+    if current_storey is None or next_storey is None:
+        log.warning("No hay una planta superior definida para inferir la altura de %s; se conserva su geometría DXF", block_name)
+        return None
+
+    points = [point for record in records for point in record.verts]
+    xs, ys, zs = ([point[axis] for point in points] for axis in range(3))
+    diameter = min(max(xs) - min(xs), max(ys) - min(ys))
+    radius_outer = diameter / 2
+    if not math.isfinite(radius_outer) or radius_outer <= 0.3:
+        log.warning("La huella DXF de %s es insuficiente para inferir la escalera caracol; se conserva su geometría DXF", block_name)
+        return None
+
+    height = next_storey.elev - current_storey.elev
+    parameters = {
+        "radio_exterior": radius_outer,
+        "radio_interior": min(0.22, max(0.06, radius_outer * 0.18)),
+        "altura_piso": height,
+        "num_peldanos": max(8, min(64, math.ceil(height / 0.18))),
+        "angulo_total": 360.0,
+    }
+    center = ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
+    base_z = min(zs)
+    (tread_verts, tread_tris), (column_verts, column_tris), tread_thickness = (
+        _spiral_stair_geometry(center, parameters, base_z)
+    )
+    layer = first.psets["BIMPro_Source"]["CapaDXF"]
+    key = ("spiral", layer, block_name.casefold())
+    block_counts[key] = block_counts.get(key, 0) + 1
+    suffix = f"{block_counts[key]:02d}"
+    source = dict(first.psets["BIMPro_Source"])
+    source.update({
+        "Handle": handle,
+        "BloqueDXF": block_name,
+        "GeometriaEscalera": "Peldaños sectoriales paramétricos y columna central; inferida de la huella DXF",
+        "Revision": "DRAFT",
+    })
+    stair_properties = {
+        "IfcPredefinedType": "SPIRAL_STAIR",
+        "ObjectType": "Escalera de caracol paramétrica",
+        "RadioExterior_m": parameters["radio_exterior"],
+        "RadioInterior_m": parameters["radio_interior"],
+        "AlturaPiso_m": height,
+        "NumeroPeldanos": parameters["num_peldanos"],
+        "AnguloTotal_deg": parameters["angulo_total"],
+        "EspesorPeldano_m": tread_thickness,
+        "GeometriaFuente": "Huella DXF; dimensiones verticales inferidas",
+        "Revision": "DRAFT",
+    }
+    stair_center = (center[0], center[1], base_z + height / 2)
+    return [
+        MeshRec(
+            name=f"{block_name} caracol {suffix}",
+            category="Escaleras",
+            ifc_class="IfcStair",
+            storey=current_storey.name,
+            elev=current_storey.elev,
+            color=(0.68, 0.62, 0.52, 0.0),
+            verts=tread_verts,
+            tris=tread_tris,
+            psets={"BIMPro_Source": dict(source), "BIMPro_Stair": dict(stair_properties)},
+            handle=handle,
+            center=stair_center,
+        ),
+        MeshRec(
+            name=f"{block_name} columna central {suffix}",
+            category="Columnas",
+            ifc_class="IfcColumn",
+            storey=current_storey.name,
+            elev=current_storey.elev,
+            color=(0.55, 0.55, 0.58, 0.0),
+            verts=column_verts,
+            tris=column_tris,
+            psets={
+                "BIMPro_Source": dict(source),
+                "BIMPro_Stair": {
+                    "IfcPredefinedType": "COLUMN",
+                    "ObjectType": "Columna central de escalera caracol",
+                    "Radio_m": parameters["radio_interior"],
+                    "Altura_m": height,
+                    "Revision": "DRAFT",
+                },
+            },
+            handle=handle,
+            center=stair_center,
+        ),
+    ]
+
+
+def _merge_insert_records(records: list, block_name: str, handle: str, block_counts: dict) -> MeshRec:
+    first = records[0]
+    verts, tris = [], []
+    for record in records:
+        offset = len(verts)
+        verts.extend(record.verts)
+        tris.extend((a + offset, b + offset, c + offset) for a, b, c in record.tris)
+    layer = first.psets["BIMPro_Source"]["CapaDXF"]
+    key = (first.category, layer, block_name.casefold())
+    block_counts[key] = block_counts.get(key, 0) + 1
+    name = f"{block_name} {block_counts[key]:02d}"
+    xs, ys, zs = ([point[axis] for point in verts] for axis in range(3))
+    center = (
+        sum(xs) / len(xs),
+        sum(ys) / len(ys),
+        (min(zs) + max(zs)) / 2,
+    )
+    source = dict(first.psets["BIMPro_Source"])
+    source.update({
+        "Handle": handle,
+        "BloqueDXF": block_name,
+        "GeometriaMobiliario": "Huella DXF extruida; altura estimada por nombre del bloque",
+        "AlturaInferida_m": round(max(zs) - min(zs), 3),
+        "Revision": "DRAFT",
+    })
+    psets = {name: dict(values) for name, values in first.psets.items()}
+    psets["BIMPro_Source"] = source
+    return MeshRec(
+        name=name,
+        category=first.category,
+        ifc_class=first.ifc_class,
+        storey=first.storey,
+        elev=first.elev,
+        color=first.color,
+        verts=verts,
+        tris=tris,
+        psets=psets,
+        handle=handle,
+        is_space=False,
+        center=center,
+    )
+
+
+def _add_provisional_residential_slabs(recs: list, storeys: list,
+                                       stats: dict | None,
+                                       thickness: float = 0.15,
+                                       generate_roof: bool = True) -> list:
+    def main_wall_footprint(storey_name: str):
+        walls = [
+            record for record in recs
+            if record.category == "Muros" and record.storey == storey_name
+        ]
+        components = _wall_components(walls)
+        if not components:
+            return None
+        main = max(components, key=lambda component: len(component["records"]))
+        hull = _convex_hull_xy([
+            point for record in main["records"] for point in record.verts
+        ])
+        wall_top = max(
+            point[2] for record in main["records"] for point in record.verts
+        )
+        if len(hull) < 3 or poly_area(hull) < 1.0 or wall_top <= 0:
+            return None
+        return hull, wall_top
+
+    ordered = sorted(storeys, key=lambda storey: storey.elev)
+    wall_storeys = [
+        storey for storey in ordered
+        if any(record.category == "Muros" and record.storey == storey.name for record in recs)
+    ]
+    generated_interfloor = []
+    generated_ground_floor = []
+
+    def append_slab(storey: Storey, next_storey: Storey | None, name: str,
+                    category: str, system_type: str, material_status: str,
+                    roof: bool, ground_floor: bool = False) -> bool:
+        footprint = main_wall_footprint(storey.name)
+        if footprint is None:
+            return False
+        hull, wall_top = footprint
+        categories_to_check = {"Cubiertas", "Losas"} if roof else {"Losas"}
+        if any(
+            record.category in categories_to_check
+            and record.storey == storey.name
+            and (
+                abs(min(point[2] for point in record.verts) - storey.elev) <= 0.3
+                if ground_floor else
+                max(point[2] for point in record.verts) >= wall_top - 0.3
+            )
+            for record in recs
+        ):
+            return False
+
+        bottom_z = storey.elev if ground_floor else wall_top
+        verts, tris = _flat_slab_mesh(hull, bottom_z, thickness)
+        if not tris:
+            return False
+
+        category_rule = next(rule for rule in DEFAULT_RULES if rule.category == category)
+        construction_pset = {
+            "SystemType": system_type,
+            "IfcPredefinedType": "ROOF" if roof else "FLOOR",
+            "MaterialStatus": material_status,
+            "MaterialSpecification": "PENDING_PROJECT_SPECIFICATION",
+            "Thickness_m": thickness,
+            "FootprintArea_m2": round(poly_area(hull), 3),
+            "GeometryStatus": "PROVISIONAL_CONVEX_HULL",
+            "FootprintMethod": "MAIN_WALL_COMPONENT_CONVEX_HULL",
+            "SourceStorey": storey.name,
+            "SupportElevationStatus": (
+                "ASSUMED_AT_STOREY_ELEVATION"
+                if ground_floor else "ASSUMED_AT_TOP_OF_MAIN_WALL_COMPONENT"
+            ),
+            "UnmodeledSupportZone_m": 0.0,
+            "CostStatus": "PENDING_BUDGET_AND_MARKET_REFERENCE",
+            "RequestedCostSources": "APPROVED_BUDGET_AND_DATED_MARKET_REFERENCE",
+            "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
+        }
+        source_pset = {
+            "CapaDXF": (
+                "INFERRED_AZOTEA_SLAB" if roof else
+                "INFERRED_GROUND_FLOOR_SLAB" if ground_floor else
+                "INFERRED_INTERFLOOR_SLAB"
+            ),
+            "CapaDXFOriginal": "",
+            "Handle": "",
+            "Regla": "Convex hull of main storey wall component",
+            "UnitOverride": "inferred",
+            "UnitScaleToMeters": 1.0,
+            "Conversor": APP_NAME + " " + APP_VERSION,
+            "Revision": "DRAFT",
+        }
+        psets = {
+            "BIMPro_Source": source_pset,
+            "BIMPro_Construction": construction_pset,
+        }
+        if roof:
+            psets["BIMPro_Roof"] = {
+                "RoofType": "ACCESSIBLE_FLAT_SLAB",
+                "GeometryStatus": "SUPUESTO",
+                "FootprintMethod": "MAIN_WALL_COMPONENT_CONVEX_HULL",
+                "PitchStatus": "FLAT",
+                "Thickness_m": thickness,
+                "MaterialSpecification": "WATERPROOFING_SYSTEM_AND_STRUCTURAL_DETAILS_PENDING",
+                "StructureStatus": "NOT_DESIGNED",
+                "DrainageStatus": "NOT_DESIGNED",
+                "DesignChecksPending": (
+                    "Structural loads and reinforcement; waterproofing system; drainage "
+                    "and slopes; access safety; local permit review; professional approval"
+                ),
+                "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
+            }
+        elif ground_floor:
+            psets["BIMPro_GroundFloor"] = {
+                "SystemType": "GROUND_FLOOR_SLAB_ON_GRADE",
+                "GeometryStatus": "PROVISIONAL_CONVEX_HULL",
+                "Thickness_m": thickness,
+                "SupportStatus": "GROUND_BEARING_ASSUMED_NOT_VERIFIED",
+                "SubbaseAndVaporBarrier": "NOT_MODELED",
+                "ReinforcementStatus": "NOT_DESIGNED",
+                "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
+            }
+
+        recs.append(MeshRec(
+            name=name,
+            category=category,
+            ifc_class="IfcSlab",
+            storey=storey.name,
+            elev=storey.elev,
+            color=category_rule.color,
+            verts=verts,
+            tris=tris,
+            psets=psets,
+            handle="",
+            is_space=False,
+            center=(
+                sum(point[0] for point in hull) / len(hull),
+                sum(point[1] for point in hull) / len(hull),
+                bottom_z + thickness / 2,
+            ),
+        ))
+        if not roof:
+            generated_item = {
+                "storey": storey.name,
+                "next_storey": next_storey.name if next_storey else None,
+                "footprint_area_m2": round(poly_area(hull), 3),
+                "thickness_m": thickness,
+                "status": "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING",
+            }
+            if ground_floor:
+                generated_ground_floor.append(generated_item)
+            else:
+                generated_interfloor.append(generated_item)
+        return True
+
+    if wall_storeys:
+        ground_storey = wall_storeys[0]
+        append_slab(
+            ground_storey,
+            None,
+            "Firme PB (provisional)",
+            "Losas",
+            "GROUND_FLOOR_SLAB_ON_GRADE",
+            "CONCRETE_GRADE_AND_SUBBASE_PENDING",
+            False,
+            ground_floor=True,
+        )
+
+    for lower, upper in zip(wall_storeys, wall_storeys[1:]):
+        append_slab(
+            lower,
+            upper,
+            f"Losa estructural entre {lower.name} y {upper.name} (provisional)",
+            "Losas",
+            "STRUCTURAL_CONCRETE_INTERFLOOR_SLAB",
+            "CONCRETE_GRADE_AND_REINFORCEMENT_PENDING",
+            False,
+        )
+
+    roof_generated = False
+    if wall_storeys and generate_roof:
+        top_storey = wall_storeys[-1]
+        upper_bound = next(
+            (storey for storey in ordered if storey.elev > top_storey.elev + 0.01),
+            None,
+        )
+        roof_generated = append_slab(
+            top_storey,
+            upper_bound,
+            "Losa de azotea transitable e impermeabilizada (provisional)",
+            "Cubiertas",
+            "ACCESSIBLE_WATERPROOFED_ROOF_SLAB",
+            "WATERPROOFING_SYSTEM_PENDING",
+            True,
+        )
+
+    if stats is not None:
+        roof_record = next(
+            (
+                record for record in recs
+                if record.psets.get("BIMPro_Construction", {}).get("SystemType")
+                == "ACCESSIBLE_WATERPROOFED_ROOF_SLAB"
+            ),
+            None,
+        )
+        stats["inferred_interfloor_slabs"] = {
+            "generated": len(generated_interfloor),
+            "items": generated_interfloor,
+            "thickness_m": thickness,
+        }
+        stats["inferred_ground_floor_slab"] = {
+            "generated": len(generated_ground_floor),
+            "items": generated_ground_floor,
+            "thickness_m": thickness,
+        }
+        stats["inferred_roof"] = {
+            "generated": roof_generated,
+            "profile": "ACCESSIBLE_FLAT_SLAB",
+            "storey": wall_storeys[-1].name if wall_storeys and roof_generated else None,
+            "footprint_method": "MAIN_WALL_COMPONENT_CONVEX_HULL",
+            "footprint_area_m2": (
+                roof_record.psets["BIMPro_Construction"]["FootprintArea_m2"]
+                if roof_record else None
+            ),
+            "thickness_m": thickness,
+            "material_status": "SPECIFICATION_PENDING",
+            "cost_status": "PENDING_BUDGET_AND_MARKET_REFERENCE",
+            "status": "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING",
+        }
+    return recs
+
+
+def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=None,
+                   roof_configuration="none", source_filename=None, source_sha256=None) -> list:
+    rules = rules or DEFAULT_RULES
+    storeys = _storeys_from_level_layers(doc) or storeys or default_storeys()
+    if roof_configuration not in ROOF_CONFIGURATIONS:
+        raise ValueError("La configuración de cubiertas seleccionada no es válida.")
+    scale = unit_scale_to_meters(doc, unit_override)
+    msp = doc.modelspace()
+    floor_markers = _floor_markers(doc, scale, storeys)
+    reference_marker = min(floor_markers, key=lambda marker: marker[2].elev) if floor_markers else None
+    recs = []
+    counters = {}
+    block_counts = {}
+
+    def chain(outer, inner):
+        return lambda x, y, z: outer(*inner(x, y, z))
+
+    def process(e, xf, inherited_layer=None, block_name=None, forced_marker=None,
+                rule_override=None, classification_override=None, geometry_override=None):
+        t = e.dxftype()
+        source_layer = getattr(e.dxf, "layer", "0")
+        layer = inherited_layer if source_layer == "0" and inherited_layer not in (None, "0") else source_layer
+        if t == "INSERT":
+            start_index = len(recs)
+            current_block = str(getattr(e.dxf, "name", "") or "")
+            _, insert_classification, _ = _rule_for_element(layer, current_block, rules)
+            if insert_classification == "AMBIGUOUS":
+                _record_exclusion(
+                    stats, e, layer, "MIXED_LAYER_CLASSIFICATION",
+                    insert_classification, ("IfcDoor", "IfcWindow"),
+                )
+                return
+            marker = forced_marker
+            if floor_markers and marker is None:
+                insert = e.dxf.insert
+                insert_x, insert_y, _ = xf(insert.x, insert.y, insert.z)
+                marker = min(
+                    floor_markers,
+                    key=lambda item: math.hypot(item[0] - insert_x, item[1] - insert_y),
+                )
+            try:
+                for sub in e.virtual_entities():
+                    process(sub, xf, layer, current_block, marker)
+            except Exception as ex:
+                log.debug("INSERT omitido: %s", ex)
+            block_records = recs[start_index:]
+            if _is_spiral_stair_name(current_block):
+                generated = _make_spiral_stair_records(
+                    block_records, current_block, str(e.dxf.handle), storeys, block_counts,
+                )
+                if generated is not None:
+                    recs[start_index:] = generated
+                return
+            if block_records and len({(record.category, record.storey) for record in block_records}) == 1:
+                category = block_records[0].category
+                if category in {"Mobiliario", "Sanitarios", "Ventanas", "Puertas"}:
+                    recs[start_index:] = [
+                        _merge_insert_records(block_records, current_block, str(e.dxf.handle), block_counts)
+                    ]
+            return
+        if rule_override is None:
+            rule, classification_status, classification_evidence = _rule_for_element(
+                layer, block_name, rules,
+            )
+        else:
+            rule, classification_status, classification_evidence = (
+                rule_override, classification_override[0], classification_override[1],
+            )
+        layer_level_number = _layer_level_number(layer)
+        furniture_match = _furniture_catalog_match(block_name) if block_name else None
+        if block_name:
+            rule = _named_spiral_stair_rule(block_name, rule, rules)
+            rule = _named_furniture_rule(block_name, rule, rules)
+        if rule.kind == "ignore":
+            if classification_status == "AMBIGUOUS":
+                _record_exclusion(
+                    stats, e, layer, "MIXED_LAYER_CLASSIFICATION",
+                    classification_status, ("IfcDoor", "IfcWindow"),
+                )
+            elif classification_status == "UNCLASSIFIED":
+                _record_exclusion(
+                    stats, e, layer, "NO_SEMANTIC_CLASSIFICATION",
+                    classification_status,
+                )
+            return
+        verts, tris = (
+            geometry_override
+            if geometry_override is not None
+            else geometry_of(e, rule, xf, 0.01 / max(scale, 1e-12))
+        )
+        if not tris:
+            _record_exclusion(
+                stats, e, layer, "NO_VALID_3D_GEOMETRY",
+                classification_status, (rule.ifc_class,),
+            )
+            return
+        zs = [v[2] for v in verts]
+        layer_storey = None
+        if layer_level_number is not None:
+            target_name = (
+                "Planta Baja" if layer_level_number == 1
+                else "Planta Alta" if layer_level_number == 2
+                else f"Planta {layer_level_number}"
+            )
+            layer_storey = next((item for item in storeys if item.name == target_name), None)
+        if layer_storey is not None:
+            st = layer_storey
+        elif floor_markers:
+            center_x = sum(v[0] for v in verts) / len(verts)
+            center_y = sum(v[1] for v in verts) / len(verts)
+            marker = forced_marker or min(
+                floor_markers,
+                key=lambda item: math.hypot(item[0] - center_x, item[1] - center_y),
+            )
+            st = marker[2]
+            offset_x = reference_marker[0] - marker[0]
+            offset_y = reference_marker[1] - marker[1]
+            verts = [(x + offset_x, y + offset_y, z) for x, y, z in verts]
+        else:
+            st = storey_of(min(zs), storeys)
+        key = (rule.category, layer)
+        counters[key] = counters.get(key, 0) + 1
+        handle = str(getattr(e.dxf, "handle", ""))
+        source_pset = {
+            "CapaDXF": layer,
+            "CapaDXFOriginal": source_layer,
+            "Handle": handle,
+            "DXFEntity": t,
+            "Regla": rule.pattern,
+            "ClassificationStatus": classification_status,
+            "ClassificationEvidence": classification_evidence,
+            "GeometryStatus": "PROPOSED_2D_GEOMETRY_EXTRUSION",
+            "DimensionStatus": "RULE_ASSUMPTION_REQUIRES_REVIEW",
+            "BudgetEligibility": "NOT_APPROVED",
+            "RequiresProfessionalReview": True,
+            "UnitOverride": unit_override,
+            "UnitScaleToMeters": scale,
+            "Conversor": APP_NAME + " " + APP_VERSION,
+        }
+        if source_filename:
+            source_pset["SourceFilename"] = source_filename
+        if source_sha256:
+            source_pset["SourceSHA256"] = source_sha256
+        if block_name:
+            source_pset["BloqueDXF"] = block_name
+        record_psets = {"BIMPro_Source": source_pset}
+        if furniture_match and rule.category == "Mobiliario":
+            catalog_key, furniture_spec = furniture_match
+            record_psets["BIMPro_Furniture"] = _catalog_furniture_properties(catalog_key, furniture_spec)
+        recs.append(MeshRec(
+            name="%s %02d" % (rule.category, counters[key]),
+            category=rule.category,
+            ifc_class=rule.ifc_class,
+            storey=st.name,
+            elev=st.elev,
+            color=(
+                tuple(furniture_match[1]["color_rgb"]) + (0.0,)
+                if furniture_match and rule.category == "Mobiliario"
+                else rule.color
+            ),
+            verts=verts,
+            tris=tris,
+            handle=handle,
+            is_space=(rule.kind == "space"),
+            center=(sum(v[0] for v in verts)/len(verts),
+                    sum(v[1] for v in verts)/len(verts),
+                    (min(zs) + max(zs)) / 2),
+            psets=record_psets,
+        ))
+
+    if stats is not None:
+        stats.setdefault("excluded_entities", [])
+        stats.setdefault("excluded_entity_count", 0)
+        stats.setdefault("excluded_entity_reason_counts", {})
+    window_symbols = _mixed_layer_window_symbols(msp, scale)
+    window_source_handles = {
+        str(getattr(entity.dxf, "handle", ""))
+        for symbol in window_symbols
+        for entity in symbol["entities"]
+    }
+    window_rule = _rule_for_ifc_class("IfcWindow", rules)
+    for symbol in window_symbols:
+        source_entities = symbol["entities"]
+        first_record_index = len(recs)
+        process(
+            source_entities[0],
+            lambda x, y, z: (x * scale, y * scale, z * scale),
+            rule_override=window_rule,
+            classification_override=(
+                "INFERRED",
+                "MIXED_LAYER_WINDOW_SYMBOL_GEOMETRY",
+            ),
+            geometry_override=_window_symbol_panel(symbol["bounds"]),
+        )
+        if len(recs) > first_record_index:
+            record = recs[-1]
+            record.psets["BIMPro_Source"]["GeometryStatus"] = (
+                "INFERRED_GLAZING_PANEL_FROM_2D_SYMBOL"
+            )
+            record.psets["BIMPro_Source"]["DimensionStatus"] = (
+                "ASSUMED_SILL_AND_HEIGHT_REQUIRES_REVIEW"
+            )
+            record.psets["BIMPro_Window"] = {
+                "Width_m": round(symbol["width_m"], 3),
+                "Height_m": INFERRED_WINDOW_HEIGHT_M,
+                "SillHeight_m": INFERRED_WINDOW_SILL_M,
+                "PanelThickness_m": INFERRED_WINDOW_PANEL_THICKNESS_M,
+                "SourceEntityHandles": ",".join(
+                    str(getattr(entity.dxf, "handle", "")) for entity in source_entities
+                ),
+                "GeometryStatus": "INFERRED_FROM_2D_SYMBOL",
+                "RequiresProfessionalReview": True,
+            }
+
+    for ent in msp:
+        if str(getattr(ent.dxf, "handle", "")) in window_source_handles:
+            continue
+        process(ent, lambda x, y, z: (x * scale, y * scale, z * scale))
+    # guard-unidades: evita un IFC aplastado cuando $INSUNITS es incorrecto
+    if unit_override == "header" and scale < 1.0 and recs:
+        xs = [v[0] for r in recs for v in r.verts]
+        ys = [v[1] for r in recs for v in r.verts]
+        if max(max(xs) - min(xs), max(ys) - min(ys)) < 1.0:
+            raise ValueError("La planta mide menos de 1 m: revise las unidades (pruebe Coordenadas en metros).")
+    if floor_markers:
+        recs = _exclude_unlabelled_layout_clusters(
+            recs, floor_markers, reference_marker, stats,
+        )
+        recs = _exclude_geometry_outside_wall_envelope(recs, stats)
+        recs = _exclude_unattached_windows(recs, stats)
+        recs = _exclude_unclassified_geometry(recs, stats)
+        detached_count = _count_detached_ancillary(recs)
+        if stats is not None:
+            stats["detached_ancillary_count"] = detached_count
+        if detached_count:
+            log.warning(
+                "Se conservaron %d elementos de mobiliario/ventanas fuera de la envolvente de muros",
+                detached_count,
+            )
+        if len({marker[2].name for marker in floor_markers}) >= 2:
+            if roof_configuration == "residential-slabs-015":
+                recs = _add_provisional_residential_slabs(recs, storeys, stats)
+            elif roof_configuration == "residential-slabs-015-pitched":
+                recs = _add_provisional_residential_slabs(
+                    recs, storeys, stats, generate_roof=False,
+                )
+                recs = _add_provisional_pitched_roof(recs, storeys, stats)
+            elif roof_configuration == "pitched":
+                recs = _add_provisional_pitched_roof(recs, storeys, stats)
+    if stats is not None:
+        inferred_windows = [
+            record for record in recs if "BIMPro_Window" in record.psets
+        ]
+        stats["inferred_window_symbol_count"] = len(inferred_windows)
+        stats["inferred_window_source_entity_count"] = sum(
+            len(record.psets["BIMPro_Window"]["SourceEntityHandles"].split(","))
+            for record in inferred_windows
+        )
+    for r in recs:
+        r.psets["BIMPro_Source"]["GUID"] = mesh_guid(r)
+    log.info("Extraídos %d elementos de %d entidades DXF", len(recs), len(list(msp)))
+    return recs
+
+# ══════════════════════════════════════════════════════════════════
+# 4 · CONSTRUCTOR IFC4 — estructura espacial + Psets + Qto + Uniclass
+# ══════════════════════════════════════════════════════════════════
+UNICLASS = {
+    "Muros":      ("Pr_20_93_52", "Muros de cerramiento"),
+    "Ventanas":   ("Pr_60_60_13", "Ventanas exteriores"),
+    "Puertas":    ("Pr_80_51_01", "Puertas de paso"),
+    "Columnas":   ("Pr_20_93_95", "Columnas estructurales"),
+    "Vigas":      ("Pr_20_93_56", "Vigas"),
+    "Escaleras":  ("Pr_35_31_03", "Escaleras"),
+    "Cubiertas":  ("Pr_25_57",    "Cubiertas"),
+    "Losas":      ("Pr_20_93_50", "Losas"),
+    "Espacios":   ("Co_30_10",    "Espacios de uso"),
+    "Mobiliario": ("Pr_60_36",    "Mobiliario"),
+    "Sanitarios": ("Pr_60_52",    "Aparatos sanitarios"),
+}
+
+class IFCBuilder:
+    def __init__(self, project: str, author: str = "BIM Pro", organization: str = "Estudio"):
+        import ifcopenshell
+        from ifcopenshell import guid as _g
+        self._new = _g.new
+        self.f = ifcopenshell.file(schema="IFC4")
+        f = self.f
+        # unidades SI
+        units = (f.createIfcSIUnit(None, "LENGTHUNIT", None, "METRE"),
+                 f.createIfcSIUnit(None, "AREAUNIT", None, "SQUARE_METRE"),
+                 f.createIfcSIUnit(None, "VOLUMEUNIT", None, "CUBIC_METRE"),
+                 f.createIfcSIUnit(None, "PLANEANGLEUNIT", None, "RADIAN"),
+                 f.createIfcSIUnit(None, "TIMEUNIT", None, "SECOND"))
+        ua = f.createIfcUnitAssignment(units)
+        ctx = f.createIfcGeometricRepresentationContext(
+            None, "Model", 3, 1e-5, self._axis2((0, 0, 0), (0, 0, 1), (1, 0, 0)), None)
+        self.body_ctx = f.createIfcGeometricRepresentationSubContext(
+            "Body", "Model", None, None, None, None, ctx, 1.0, "MODEL_VIEW", None)
+        # propietario / aplicación
+        person = f.createIfcPerson(author, None, None, None, None, None, None, None)
+        org = f.createIfcOrganization(None, organization, None, None, None)
+        pno = f.createIfcPersonAndOrganization(person, org, None)
+        app = f.createIfcApplication(org, APP_VERSION, APP_NAME, APP_NAME)
+        oh = f.createIfcOwnerHistory(
+            pno, app, None, "NOCHANGE", None, None, None, int(time.time()))
+        self.project = f.createIfcProject(self._new(), oh, project,
+                                          "Generado con " + APP_NAME + " " + APP_VERSION,
+                                          None, None, None, (ctx,), ua)
+        # estructura espacial
+        self.site = f.createIfcSite(self._new(), None, "Terreno",
+                                    "Sitio del proyecto", None,
+                                    self._place(None, (0, 0, 0)), None, None,
+                                    "ELEMENT", None, None, None, None, None)
+        self.building = f.createIfcBuilding(self._new(), None, project,
+                                            "Edificio principal", None,
+                                            self._place(self.site.ObjectPlacement, (0, 0, 0)),
+                                            None, "Edificio", "ELEMENT",
+                                            None, None, None)
+        f.createIfcRelAggregates(self._new(), None, None, None,
+                                 self.project, (self.site,))
+        f.createIfcRelAggregates(self._new(), None, None, None,
+                                 self.site, (self.building,))
+        self.storeys = {}
+        self.storey_places = {}
+        self.storey_elems = {}
+        self.storey_spaces = {}
+        self.style_cache = {}
+        self.material_cache = {}
+
+    def _axis2(self, loc, z, x):
+        f = self.f
+        return f.createIfcAxis2Placement3D(
+            f.createIfcCartesianPoint(loc),
+            f.createIfcDirection(z),
+            f.createIfcDirection(x))
+
+    def _place(self, parent, loc=(0, 0, 0)):
+        f = self.f
+        return f.createIfcLocalPlacement(
+            parent,
+            f.createIfcAxis2Placement3D(f.createIfcCartesianPoint(loc), None, None))
+
+    def add_storey(self, st: Storey):
+        f = self.f
+        pl = self._place(self.building.ObjectPlacement, (0, 0, st.elev))
+        se = f.createIfcBuildingStorey(self._new(), None, st.name, None, None,
+                                       pl, None, st.name, "ELEMENT", st.elev)
+        self.storeys[st.name] = se
+        self.storey_places[st.name] = pl
+        self.storey_elems[st.name] = []
+        self.storey_spaces[st.name] = []
+        return se
+
+    def finalize_structure(self):
+        self.f.createIfcRelAggregates(self._new(), None, None, None,
+                                      self.building, tuple(self.storeys.values()))
+
+    def _tessel(self, rec):
+        """IfcTriangulatedFaceSet — geometría teselada moderna (IFC4)."""
+        f = self.f
+        idx, coords = {}, []
+        for v in rec.verts:
+            k = (round(v[0], 4), round(v[1], 4), round(v[2], 4))
+            if k not in idx:
+                idx[k] = len(coords)
+                coords.append(k)
+        pl = f.createIfcCartesianPointList3D(tuple(coords))
+        tfs = f.createIfcTriangulatedFaceSet(
+            pl, None, None,
+            tuple((idx[(round(rec.verts[a][0],4), round(rec.verts[a][1],4), round(rec.verts[a][2],4))] + 1,
+                   idx[(round(rec.verts[b][0],4), round(rec.verts[b][1],4), round(rec.verts[b][2],4))] + 1,
+                   idx[(round(rec.verts[c][0],4), round(rec.verts[c][1],4), round(rec.verts[c][2],4))] + 1)
+                  for a, b, c in rec.tris))
+        key = tuple(round(float(channel), 4) for channel in rec.color)
+        assignment = self.style_cache.get(key)
+        if assignment is None:
+            surface_color = f.createIfcColourRgb(None, key[0], key[1], key[2])
+            rendering = f.createIfcSurfaceStyleRendering(
+                SurfaceColour=surface_color,
+                Transparency=key[3],
+                ReflectanceMethod="NOTDEFINED",
+            )
+            surface_style = f.createIfcSurfaceStyle(
+                "BIMPro " + rec.category,
+                "BOTH",
+                (rendering,),
+            )
+            assignment = f.createIfcPresentationStyleAssignment((surface_style,))
+            self.style_cache[key] = assignment
+        f.createIfcStyledItem(tfs, (assignment,), rec.category)
+        rep = f.createIfcShapeRepresentation(self.body_ctx, "Body", "Tessellation", (tfs,))
+        return f.createIfcProductDefinitionShape(None, None, (rep,))
+
+    EXTRA = {
+        "IfcWall":                 dict(PredefinedType="NOTDEFINED"),
+        "IfcWindow":               dict(PredefinedType="NOTDEFINED"),
+        "IfcDoor":                 dict(PredefinedType="NOTDEFINED"),
+        "IfcColumn":               dict(PredefinedType="NOTDEFINED"),
+        "IfcBeam":                 dict(PredefinedType="NOTDEFINED"),
+        "IfcFooting":              dict(PredefinedType="NOTDEFINED"),
+        "IfcStair":                dict(PredefinedType="NOTDEFINED"),
+        "IfcSlab":                 dict(PredefinedType="NOTDEFINED"),
+        "IfcRoof":                 dict(PredefinedType="NOTDEFINED"),
+        "IfcFurnishingElement":    {},
+        "IfcSanitaryTerminal":     dict(PredefinedType="NOTDEFINED"),
+        "IfcBuildingElementProxy": dict(PredefinedType="NOTDEFINED"),
+    }
+
+    def add_element(self, rec: MeshRec):
+        f = self.f
+        fn = getattr(f, "create" + rec.ifc_class)
+        metadata = rec.psets.get("BIMPro_Furniture", rec.psets.get("BIMPro_Stair", {}))
+        kw = dict(GlobalId=mesh_guid(rec),
+                  OwnerHistory=None,
+                  Name=rec.name,
+                  Description="Convertido desde DXF, handle " + (rec.handle or "n/a"),
+                  ObjectType=metadata.get("ObjectType"),
+                  ObjectPlacement=self._place(self.storey_places[rec.storey], (0, 0, 0)),
+                  Representation=self._tessel(rec))
+        if rec.ifc_class == "IfcSpace":
+            kw.update(LongName=rec.name, CompositionType="ELEMENT",
+                      PredefinedType="INTERNAL", ElevationWithFlooring=rec.elev)
+        else:
+            kw["Tag"] = rec.handle or None
+            extra = dict(self.EXTRA.get(rec.ifc_class, {}))
+            predefined_type = rec.psets.get("BIMPro_Stair", {}).get("IfcPredefinedType")
+            if not predefined_type:
+                predefined_type = rec.psets.get("BIMPro_Construction", {}).get("IfcPredefinedType")
+            if predefined_type:
+                extra["PredefinedType"] = predefined_type
+            kw.update(extra)
+        el = fn(**kw)
+        furniture = rec.psets.get("BIMPro_Furniture")
+        if furniture:
+            material_name = furniture["Material"]
+            material = self.material_cache.get(material_name)
+            if material is None:
+                material = f.createIfcMaterial(
+                    material_name,
+                    "Material declarado por catálogo; requiere verificación",
+                    "BIMPro Catalog",
+                )
+                self.material_cache[material_name] = material
+            f.createIfcRelAssociatesMaterial(
+                self._new(), None, None, None, (el,), material,
+            )
+        self.storey_elems[rec.storey].append(el)
+        if rec.is_space:
+            self.storey_spaces[rec.storey].append(el)
+        rec.psets.setdefault("Pset_" + rec.category.replace(" ", ""), {})
+        return el
+
+    def pset(self, owner, name: str, pairs: dict):
+        f = self.f
+        props = []
+        for k, v in pairs.items():
+            if isinstance(v, bool):
+                tv = f.createIfcBoolean(v)
+            elif isinstance(v, int):
+                tv = f.createIfcInteger(v)
+            elif isinstance(v, float):
+                tv = f.createIfcReal(v)
+            else:
+                tv = f.createIfcText(str(v))
+            props.append(f.createIfcPropertySingleValue(k, None, tv, None))
+        ps = f.createIfcPropertySet(self._new(), None, name, None, tuple(props))
+        f.createIfcRelDefinesByProperties(self._new(), None, None, None,
+                                          (owner,), ps)
+        return ps
+
+    def quantities(self, rec: MeshRec, owner):
+        f = self.f
+        A, V, dims = metrics(rec)
+        length = max(dims[0], dims[1]) if rec.category == "Muros" else dims[2]
+        q_l = f.createIfcQuantityLength("Length", None, None, round(length, 3))
+        q_a = f.createIfcQuantityArea("Area", None, None, round(A, 3))
+        q_v = f.createIfcQuantityVolume("Volume", None, None, round(V, 3))
+        eq = f.createIfcElementQuantity(self._new(), None, "Qto_BIMPro", None, None,
+                                        (q_l, q_a, q_v))
+        f.createIfcRelDefinesByProperties(self._new(), None, None, None,
+                                          (owner,), eq)
+        rec.psets["Qto_BIMPro"] = {"Length_m": round(length, 3),
+                                   "Area_m2": round(A, 3),
+                                   "Volume_m3": round(V, 3)}
+
+    def classify(self, elements: dict):
+        f = self.f
+        try:
+            cls = f.createIfcClassification(self._new(), None, "Uniclass 2015",
+                                            "2015", "https://uniclass.thenbs.com/",
+                                            None, None)
+            for cat, els in elements.items():
+                if not els or cat not in UNICLASS:
+                    continue
+                code, title = UNICLASS[cat]
+                ref = f.createIfcClassificationReference(
+                    "https://uniclass.thenbs.com/", code, title, cls, None, None)
+                f.createIfcRelAssociatesClassification(
+                    self._new(), None, None, None, tuple(els), ref)
+        except Exception as ex:
+            log.warning("Clasificación Uniclass omitida: %s", ex)
+
+    def add_sensor(self, name, pos, storey_name, space_el, stype="NOTDEFINED"):
+        """IfcSensor IoT anclado a un espacio (base del gemelo digital)."""
+        f = self.f
+        sensor = f.createIfcSensor(
+            self._new(), None, name, "Sensor IoT — gemelo digital", None,
+            self._place(self.storey_places[storey_name], pos), None,
+            None, stype)
+        self.storey_elems[storey_name].append(sensor)
+        f.createIfcRelAssignsToProduct(
+            self._new(), None, None, None, (sensor,), None, space_el)
+        self.pset(sensor, "Pset_DigitalTwin", {
+            "AssetID": stable_guid(name),
+            "SensorID": "SNS-" + stable_guid(name)[:8].upper(),
+            "CommunicationProtocol": "MQTT",
+            "DataTopic": "bim/twin/" + storey_name.replace(" ", "_") + "/" + name.replace(" ", "_"),
+            "SamplingInterval_s": 30,
+            "LinkedSpace": space_el.Name if hasattr(space_el, "Name") else "",
+        })
+        return sensor
+
+    def contained(self):
+        f = self.f
+        for name, els in self.storey_elems.items():
+            contained = [el for el in els if el.is_a() != "IfcSpace"]
+            if contained:
+                f.createIfcRelContainedInSpatialStructure(
+                    self._new(), None, None, None,
+                    tuple(contained), self.storeys[name])
+            if self.storey_spaces[name]:
+                f.createIfcRelAggregates(
+                    self._new(), None, None, None,
+                    self.storeys[name], tuple(self.storey_spaces[name]))
+
+    def write(self, path: str):
+        self.f.write(path)
+
+# ══════════════════════════════════════════════════════════════════
+# 5 · ENSAMBLADO — recs → IFC completo + gemelo digital
+# ══════════════════════════════════════════════════════════════════
+def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
+              out_path: str, twin: bool = True) -> dict:
+    b = IFCBuilder(title, author, org)
+    elements_by_cat = {}
+    spaces = []
+    used_storeys = {rec.storey for rec in recs}
+    for st in storeys:
+        if st.name in used_storeys:
+            b.add_storey(st)
+    b.finalize_structure()
+
+    for rec in recs:
+        el = b.add_element(rec)
+        elements_by_cat.setdefault(rec.category, []).append(el)
+        if rec.is_space:
+            spaces.append((rec, el))
+            A, _, _ = metrics(rec)
+            b.pset(el, "Pset_SpaceCommon", {
+                "Reference": rec.name,
+                "Category": rec.category,
+                "FloorArea": round(A / 2.0, 2),   # aprox. superficie de planta
+                "SpaceType": "INTERNAL",
+            })
+        else:
+            b.pset(el, "Pset_" + re.sub(r"\W+", "", rec.category), {
+                "Reference": rec.name,
+                "Status": "NEW",
+                "LoadBearing": rec.category in ("Columnas", "Vigas", "Muros"),
+            })
+        b.quantities(rec, el)
+        b.pset(el, "BIMPro_Source", rec.psets["BIMPro_Source"])
+        furniture = rec.psets.get("BIMPro_Furniture")
+        if furniture:
+            b.pset(el, "Pset_BIMPro_Furniture", furniture)
+        construction = rec.psets.get("BIMPro_Construction")
+        if construction:
+            b.pset(el, "Pset_BIMPro_Construction", construction)
+        stair = rec.psets.get("BIMPro_Stair")
+        if stair:
+            b.pset(el, "Pset_BIMPro_Stair", stair)
+        roof = rec.psets.get("BIMPro_Roof")
+        if roof:
+            b.pset(el, "Pset_BIMPro_Roof", roof)
+
+    # ── GEMELO DIGITAL: sensores IoT por espacio ──
+    sensors_meta = []
+    if twin:
+        stypes = [("TEMPERATURA", "°C", 22.0, 18.0, 30.0),
+                  ("CO2", "ppm", 600.0, 400.0, 1500.0),
+                  ("OCUPACION", "pers", 2.0, 0.0, 20.0)]
+        for rec, el in spaces:
+            cx, cy, _ = rec.center
+            for kind, unit, base, lo, hi in stypes:
+                nm = "SNS %s %s" % (rec.name.replace("Espacios ", ""), kind)
+                pos = (round(cx, 3), round(cy, 3), 2.4)
+                b.add_sensor(nm, pos, rec.storey, el)
+                sensors_meta.append({
+                    "name": nm, "space": rec.name, "storey": rec.storey,
+                    "kind": kind, "unit": unit, "base": base, "lo": lo, "hi": hi,
+                    "pos": [pos[0], rec.elev + pos[2], pos[1]],   # x, altura, y(dxf→viewer z)
+                })
+        log.info("Gemelo digital: %d sensores IoT en %d espacios",
+                 len(sensors_meta), len(spaces))
+
+    b.classify(elements_by_cat)
+    b.contained()
+    b.write(out_path)
+    log.info("IFC escrito: %s (%.1f KB)", out_path, Path(out_path).stat().st_size / 1024)
+    return {"sensors": sensors_meta, "spaces": spaces}
+
+# ══════════════════════════════════════════════════════════════════
+# 6 · SERIALIZACIÓN PARA EL VISOR — geometría cuantizada + metadatos
+# ══════════════════════════════════════════════════════════════════
+def encode_tris(rec: MeshRec, floor_elevation: float = 0.0) -> str:
+    """Convierte DXF XYZ a ejes Three.js y eleva el elemento a su planta IFC."""
+    flat = []
+    for a, b, c in rec.tris:
+        for i in (a, b, c):
+            x, y, z = rec.verts[i]
+            flat.extend((x, z + floor_elevation, -y))
+    q = [max(-32767, min(32767, int(round(v * 1000)))) for v in flat]
+    return base64.b64encode(struct.pack("<%dh" % len(q), *q)).decode("ascii")
+
+def build_viewer_payload(recs: list, storeys: list, sensors: list,
+                         title: str) -> tuple:
+    """→ (GEO, META): geometría embebida + árbol espacial/psets/gemelo."""
+    geo, meta_elems, zones = [], {}, []
+    used_storeys = {r.storey for r in recs}
+    storeys = [s for s in storeys if s.name in used_storeys]
+    floors_elev = {s.name: s.elev for s in storeys}
+    order = {s.name: i for i, s in enumerate(storeys)}
+
+    for r in recs:
+        floor_elevation = floors_elev[r.storey]
+        guid = r.psets["BIMPro_Source"]["GUID"]
+        geo.append([r.category, r.storey, r.name, r.ifc_class,
+                    [round(c, 3) for c in r.color], encode_tris(r, floor_elevation),
+                    guid, r.is_space])
+        meta_elems[guid] = {
+            "guid": guid, "name": r.name,
+            "cls": r.ifc_class, "cat": r.category, "storey": r.storey,
+            "handle": r.handle, "psets": r.psets,
+            "center": [
+                round(r.center[0], 3),
+                round(r.center[2] + floor_elevation, 3),
+                round(-r.center[1], 3),
+            ],
+        }
+        if r.is_space:
+            cx, cy, _ = r.center
+            zones.append([r.name, r.storey,
+                          [round(cx, 2), round(floor_elevation + 1.65, 2), round(cy, 2)],
+                          [round(cx, 2), round(floor_elevation + 1.2, 2), round(cy, 2)],
+                          _space_camera_views(r, floor_elevation)])
+
+    cats = {}
+    for r in recs:
+        cats.setdefault(r.storey, {})
+        cats[r.storey].setdefault(r.category, 0)
+        cats[r.storey][r.category] += 1
+
+    meta = {
+        "title": title,
+        "app": APP_NAME + " " + APP_VERSION,
+        "date": time.strftime("%Y-%m-%d %H:%M"),
+        "storeys": [{"name": s.name, "elev": s.elev, "order": order[s.name]}
+                    for s in storeys],
+        "tree": [{"storey": st, "cats": cats[st]} for st in
+                 sorted(cats, key=lambda x: order.get(x, 99))],
+        "elems": meta_elems,
+        "takeoff": build_takeoff(recs),
+        "zones": zones,
+        "sensors": sensors,
+    }
+    return geo, meta
+
+# ══════════════════════════════════════════════════════════════════
+# 7 · VISOR WEB BIM PRO — plantilla embebida
+# ══════════════════════════════════════════════════════════════════
+VIEWER_HEAD = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>__TITLE__ · Visor BIM Pro</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:linear-gradient(#141d29,#3d4c5f);font:13px system-ui;color:#e8eef4}
+canvas{display:block;touch-action:none}
+#bar{position:fixed;top:0;left:0;right:0;height:44px;background:#0c1219e6;display:flex;align-items:center;gap:8px;padding:0 12px;z-index:5;backdrop-filter:blur(6px)}
+#bar .t{font-weight:700;font-size:15px;margin-right:8px;color:#cfe3f5}
+#bar button{padding:6px 12px;border:0;border-radius:8px;background:#1a2634;color:#cfe3f5;cursor:pointer}
+#bar button.on{background:#2f6f52;color:#fff}
+#bar input[type=range]{width:110px}
+#bar label{color:#8fb0c9;font-size:12px;display:flex;align-items:center;gap:4px}
+#sliders{position:fixed;top:44px;left:50%;transform:translateX(-50%);background:#0c1219d9;border-radius:0 0 12px 12px;padding:6px 14px;display:none;gap:14px;z-index:4}
+#tree{position:fixed;left:10px;top:100px;width:252px;max-height:calc(100% - 200px);overflow:auto;background:#0c1219d9;border-radius:12px;padding:10px;backdrop-filter:blur(6px)}
+#tree h4{margin:6px 0 4px;color:#9fd4c3;font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+#tree .st{font-weight:700;margin:8px 0 2px;color:#cfe3f5}
+#tree label{display:flex;align-items:center;gap:6px;padding:2px 4px;border-radius:6px;cursor:pointer}
+#tree label:hover{background:#1c2a3a}
+#tree label span.n{opacity:.55;font-size:11px;margin-left:auto}
+#tree input[type=text]{width:100%;box-sizing:border-box;background:#16202d;border:1px solid #29435c;border-radius:8px;color:#e8eef4;padding:6px 8px;margin-bottom:6px}
+#tree .zones button{display:block;width:100%;text-align:left;margin:2px 0;padding:4px 8px;border:0;border-radius:7px;background:#141e2b;color:#cfe3f5;cursor:pointer}
+#tree .zones button:hover{background:#22364a}
+#tree #bTour{display:block;width:100%;margin-top:8px;padding:7px 9px;border:1px solid #36516a;border-radius:7px;background:#1a2634;color:#cfe3f5;cursor:pointer}
+#tree #bTour.on{background:#2f6f52;color:#fff}
+#tree #bTour:disabled{opacity:.5;cursor:not-allowed}
+#props{position:fixed;right:10px;top:100px;width:286px;max-height:calc(100% - 130px);overflow:auto;background:#0c1219e6;border-radius:12px;padding:12px;display:none;backdrop-filter:blur(6px);z-index:5}
+#takeoffPanel{position:fixed;left:50%;top:58px;transform:translateX(-50%);width:min(980px,calc(100vw - 24px));max-height:calc(100vh - 76px);overflow:auto;box-sizing:border-box;padding:14px;background:#0c1219f2;border:1px solid #29435c;border-radius:12px;z-index:7;backdrop-filter:blur(8px)}
+#takeoffPanel[hidden]{display:none}
+#takeoffPanel header{display:flex;align-items:center;gap:12px;position:sticky;top:-14px;background:#0c1219f2;padding:8px 0;z-index:1}
+#takeoffPanel h3{margin:0;color:#9fd4c3}
+#takeoffPanel .takeoff-note{color:#aabaca;font-size:12px;line-height:1.45;margin:8px 0}
+#takeoffPanel .takeoff-tools{display:flex;align-items:center;gap:8px;margin-left:auto}
+#takeoffPanel button{border:0;border-radius:7px;background:#1a2634;color:#cfe3f5;padding:7px 10px;cursor:pointer}
+#takeoffPanel input{width:64px;background:#16202d;border:1px solid #29435c;border-radius:6px;color:#e8eef4;padding:5px}
+#takeoffSearch{width:100%;box-sizing:border-box;margin:4px 0 8px;background:#16202d;border:1px solid #29435c;border-radius:7px;color:#e8eef4;padding:7px}
+#takeoffSummary{display:flex;gap:10px;flex-wrap:wrap;margin:8px 0}
+#takeoffSummary span{background:#16202d;border-radius:7px;padding:6px 9px;color:#cfe3f5}
+#takeoffTable{width:100%;border-collapse:collapse;font-size:12px}
+#takeoffTable th,#takeoffTable td{padding:7px 6px;border-bottom:1px solid #1c2a3a;text-align:left;vertical-align:top}
+#takeoffTable th{position:sticky;top:38px;background:#101a26;color:#9fd4c3}
+#takeoffTable tbody tr{cursor:pointer}
+#takeoffTable tbody tr:hover{background:#1c2a3a}
+#takeoffTable .swatch{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px}
+#takeoffCount{color:#8fb0c9;font-size:11px;margin:6px 0}
+#props h3{margin:0 0 2px;color:#9fd;font-size:15px}
+#props .sub{color:#7f9db5;font-size:11px;margin-bottom:8px}
+#props table{width:100%;border-collapse:collapse;font-size:12px}
+#props td{padding:3px 4px;border-bottom:1px solid #1c2a3a;vertical-align:top}
+#props td.k{color:#8fb0c9;width:45%;word-break:break-word}
+#props h5{margin:10px 0 3px;color:#9fd4c3;font-size:11px;text-transform:uppercase}
+#tele{width:100%;background:#0a1118;border-radius:8px;margin-top:8px;display:none}
+#teleInfo{font-size:12px;color:#ffd166;margin-top:4px}
+#mmw{position:fixed;left:10px;bottom:10px;background:#0c1219d9;border-radius:12px;padding:8px;z-index:4}
+#mmtabs{display:flex;gap:4px;margin-bottom:6px}
+#mmtabs button{flex:1;border:0;border-radius:6px;padding:4px;background:#17222f;color:#cfe;cursor:pointer;font-size:11px}
+#mmtabs button.on{background:#2f6f52;color:#fff}
+#mm{border-radius:8px;cursor:crosshair}
+#cross{position:fixed;left:50%;top:50%;transform:translate(-50%,-52%);color:#9fd;font:28px system-ui;display:none;text-shadow:0 0 4px #000;pointer-events:none}
+#lockTip{position:fixed;left:50%;top:58%;transform:translateX(-50%);background:#0d131bd9;padding:8px 14px;border-radius:10px;display:none;pointer-events:none;z-index:5}
+#tourControls{position:fixed;top:56px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:7px;padding:7px 9px;border:1px solid #36516a;border-radius:9px;background:#0c1219eF;z-index:6}
+#tourControls[hidden]{display:none}
+#tourControls button{padding:5px 9px;border:0;border-radius:6px;background:#1a2634;color:#cfe3f5;cursor:pointer}
+#tourControls span{font-size:12px;white-space:nowrap}
+#help{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:9}
+#help>div{background:#101a26;padding:22px 26px;border-radius:14px;max-width:460px;line-height:1.55}
+#toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#0d131bd9;padding:7px 16px;border-radius:10px;display:none;z-index:8}
+</style></head><body>
+<div id="bar"><span class="t">__TITLE__ · BIM Pro</span>
+<button id="bOrbit" class="on">🖱️ Orbitar</button>
+<button id="bWalk">🚶 Recorrer</button><button id="bMeas">📏 Medir</button>
+<button id="bBox">▦ Caja de corte</button><button id="bFit">⛶ Ajustar</button>
+<button id="bTakeoff">📦 Cantidades</button>
+<button id="bHelp">❔</button>
+<label>🎨 Fachada <input id="facadeColor" type="color" value="#ffffff" title="Solo cambia el color del visor"></label>
+<button id="facadeReset" title="Restablecer fachadas blancas">Blanco</button>
+<label>☀️ Hora <input id="sun" type="range" min="5" max="20" step="0.25" value="13"></label>
+<label>✂️ Planta <input id="cutZ" type="range" min="0" max="30" step="0.1" value="30"></label>
+</div>
+<div id="sliders">
+<label>Corte +X <input id="cx" type="range" min="-50" max="50" step="0.1" value="50"></label>
+<label>Corte +Y <input id="cy" type="range" min="-50" max="50" step="0.1" value="50"></label>
+<label>Corte +Z <input id="cz" type="range" min="-50" max="50" step="0.1" value="50"></label>
+</div>
+<div id="tree"><input type="text" id="q" placeholder="🔍 Buscar elemento…">
+<div id="treeBody"></div><h4>Espacios</h4><div class="zones" id="zones"></div>
+<button id="bTour" disabled title="Selecciona un espacio con geometría IFC navegable">🏠 Recorrer esquinas</button></div>
+<div id="props"><h3 id="pt"></h3><div class="sub" id="ps"></div><div id="pb"></div>
+<canvas id="tele" width="252" height="90"></canvas><div id="teleInfo"></div></div>
+<section id="takeoffPanel" hidden aria-label="Cantidades geométricas preliminares">
+<header><h3>Takeoff geométrico preliminar</h3><div class="takeoff-tools">
+<label title="Provisión global de planificación, no cantidad de compra">Factor % <input id="takeoffFactor" type="number" min="0" max="100" step="1" value="0"></label>
+<button id="takeoffDownload" type="button">Descargar JSON</button>
+<button id="takeoffClose" type="button" aria-label="Cerrar cantidades">Cerrar</button></div></header>
+<p class="takeoff-note">Las áreas, extensiones y volúmenes son estimaciones derivadas de la malla DXF/IFC. El color es de visualización, no acredita un material. El factor solo añade una provisión global en el JSON descargado; no define compras ni reemplaza revisión profesional.</p>
+<input id="takeoffSearch" type="search" placeholder="Buscar elemento, categoría, planta o material">
+<div id="takeoffSummary"></div><div id="takeoffCount"></div>
+<table id="takeoffTable"><thead><tr><th>Elemento</th><th>Categoría / planta</th><th>Material</th><th>Extensión (m)</th><th>Área bruta (m²)</th><th>Volumen estimado (m³)</th></tr></thead><tbody id="takeoffRows"></tbody></table>
+</section>
+<div id="mmw"><div id="mmtabs"></div><canvas id="mm" width="200" height="240"></canvas></div>
+<div id="cross">·</div><div id="lockTip">Clic para mirar · WASD moverse · Shift correr · rueda agacharse · doble clic sube</div>
+<div id="tourControls" hidden>
+<button id="tourPrev" type="button" aria-label="Esquina anterior">Anterior (Q)</button>
+<span id="tourStatus" aria-live="polite">Esquina 1 / 4</span>
+<button id="tourNext" type="button" aria-label="Siguiente esquina">Siguiente (E)</button>
+<button id="tourExit" type="button">Salir a órbita</button>
+</div>
+<div id="toast"></div>
+<div id="help"><div><h3 style="margin-top:0">Visor BIM Pro</h3>
+🖱️ <b>Orbitar:</b> arrastra, rueda acerca (FOV dinámico), clic derecho panea, clic selecciona e inspecciona propiedades, <b>doble clic baja a pie</b>.<br>
+🚶 <b>Recorrer:</b> clic para tomar el mouse · WASD/flechas caminar · Shift correr. En recorrido por esquinas, usa Q/E para cambiar de estación y la rueda para zoom.<br>
+📏 <b>Medir:</b> dos clics sobre el modelo → distancia; tercer clic reinicia.<br>
+▦ <b>Caja de corte:</b> corta el modelo por los tres ejes (sección BIM).<br>
+🌳 <b>Árbol:</b> aisla categorías/plantas; busca elementos por nombre.<br>
+📡 <b>Sensores:</b> puntos pulsantes del gemelo digital — clic para telemetría.<br>
+🗺️ <b>Mini-mapa:</b> toca para teletransportarte (recorrido) o centrar (órbita).<br><br>
+<button onclick="help.style.display='none'" style="padding:8px 16px;border:0;border-radius:8px;background:#2f6f52;color:#fff;cursor:pointer">Entrar</button></div></div>
+<script>__THREE_JS__</script>
+<script>
+const GEO=__GEO__, META=__META__;
+const T=THREE,R=new T.WebGLRenderer({antialias:true,alpha:true});
+R.setPixelRatio(Math.min(devicePixelRatio,2));R.setSize(innerWidth,innerHeight);
+R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;
+R.outputEncoding=T.sRGBEncoding;R.toneMapping=T.ACESFilmicToneMapping;R.toneMappingExposure=1.05;
+document.body.appendChild(R.domElement);
+const S=new T.Scene(),cam=new T.PerspectiveCamera(42,innerWidth/innerHeight,0.05,500);
+const hemi=new T.HemisphereLight(0xbfd4e6,0x3a3f36,0.5);S.add(hemi);
+const sun=new T.DirectionalLight(0xfff2e0,1.35);sun.castShadow=true;
+sun.shadow.mapSize.set(2048,2048);sun.shadow.bias=-0.0005;sun.shadow.normalBias=0.02;
+Object.assign(sun.shadow.camera,{left:-16,right:16,top:16,bottom:-16,near:1,far:80});
+S.add(sun);S.add(sun.target);
+/* planos de corte: horizontal + caja XYZ */
+const cutZ=new T.Plane(new T.Vector3(0,-1,0),1e6);
+const px=new T.Plane(new T.Vector3(-1,0,0),1e6),py=new T.Plane(new T.Vector3(0,0,-1),1e6),pz=new T.Plane(new T.Vector3(0,-1,0),1e6);
+let boxOn=false;
+function clips(){const a=[cutZ];if(boxOn)a.push(px,py,pz);R.clippingPlanes=a;}
+clips();
+const G=new T.Group();S.add(G);
+const meshes=[],byCat={},byStorey={};
+let minX=1e9,maxX=-1e9,minY=1e9,maxY=-1e9,minZ=1e9,maxZ=-1e9;
+for(const e of GEO){const[cat,lv,nm,cl,c,q,guid,isSpace]=e;
+ const bin=atob(q),u=new Uint8Array(bin.length);
+ for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
+ const ii=new Int16Array(u.buffer),pos=new Float32Array(ii.length);
+ for(let i=0;i<ii.length;i++){pos[i]=ii[i]/1000;
+  if(i%3===0){minX=Math.min(minX,pos[i]);maxX=Math.max(maxX,pos[i]);}
+  if(i%3===1){minY=Math.min(minY,pos[i]);maxY=Math.max(maxY,pos[i]);}
+  if(i%3===2){minZ=Math.min(minZ,pos[i]);maxZ=Math.max(maxZ,pos[i]);}}
+ const g=new T.BufferGeometry();g.setAttribute("position",new T.BufferAttribute(pos,3));g.computeVertexNormals();
+ const gl=cat==="Ventanas"||isSpace;
+ const m=new T.Mesh(g,new T.MeshStandardMaterial({color:new T.Color(c[0],c[1],c[2]),
+  transparent:c[3]>0,opacity:c[3]>0?Math.max(0.08,1-c[3]*0.92):1,
+  roughness:gl?0.15:0.9,metalness:0.02,side:T.DoubleSide,clipShadows:true}));
+ m.castShadow=m.receiveShadow=true;m.userData={cat,lv,nm,cl,guid,isSpace};
+ G.add(m);meshes.push(m);
+ (byCat[cat]=byCat[cat]||[]).push(m);
+ (byStorey[lv]=byStorey[lv]||[]).push(m);}
+/* centrado dinámico del modelo */
+const cxM=(minX+maxX)/2,cyM=-(minZ+maxZ)/2,centerY=(minY+maxY)/2;
+G.position.set(-cxM,0,cyM);
+G.updateMatrixWorld(true);
+cam.position.set(maxX-minX+6,maxY*1.1+3,(maxZ-minZ)/2+(maxX-minX)+8);
+const FLOORS={};for(const s of META.storeys)FLOORS[s.name]=s.elev;
+const walls=meshes.filter(m=>["Muros","Puertas","Ventanas"].includes(m.userData.cat));
+const floorsM=meshes.filter(m=>["Losas","Cubiertas","Escaleras"].includes(m.userData.cat));
+const spaces=meshes.filter(m=>m.userData.isSpace);
+"""
+
+VIEWER_LOGIC_1 = r"""
+/* ── utilidades UI ── */
+const $=id=>document.getElementById(id);
+const toastEl=$("toast");let toastT=null;
+function toast(msg){toastEl.textContent=msg;toastEl.style.display="block";
+ clearTimeout(toastT);toastT=setTimeout(()=>toastEl.style.display="none",2200);}
+$("facadeColor").addEventListener("input",e=>{const color=new T.Color(e.target.value);
+ for(const mesh of meshes)if(mesh.userData.cat==="Muros")mesh.material.color.copy(color);});
+$("facadeReset").addEventListener("click",()=>{$("facadeColor").value="#ffffff";
+ for(const mesh of meshes)if(mesh.userData.cat==="Muros")mesh.material.color.setHex(0xffffff);});
+/* ── sol dinámico ── */
+function setSun(h){const t=(h-6)/12*Math.PI;const el=Math.sin(t);
+ const az=(h-12)/12*Math.PI;
+ sun.position.set(Math.cos(az)*18,Math.max(2,el*20),Math.sin(az)*12);
+ const day=Math.max(0,el);
+ sun.intensity=0.12+day*1.5;
+ sun.color.setHSL(0.1,0.5,0.5+day*0.5);
+ hemi.intensity=0.25+day*0.45;
+ if(h<7||h>18.5){sun.color.setHex(0x223349);sun.intensity=0.15;}}
+$("sun").oninput=e=>setSun(parseFloat(e.target.value));setSun(13);
+/* ── cortes ── */
+const cZ=$("cutZ"),cX=$("cx"),cY=$("cy"),cZ2=$("cz");
+function updCuts(){cutZ.constant=parseFloat(cZ.value);
+ px.constant=parseFloat(cX.value);
+ py.constant=parseFloat(cY.value);pz.constant=parseFloat(cZ2.value);clips();}
+cZ.oninput=cX.oninput=cY.oninput=cZ2.oninput=updCuts;
+$("bBox").onclick=()=>{boxOn=!boxOn;$("bBox").classList.toggle("on",boxOn);
+ $("sliders").style.display=boxOn?"flex":"none";updCuts();toast(boxOn?"Caja de corte activada":"Corte desactivado");};
+const planMinY=-maxZ,planMaxY=-minZ;
+cZ.min=minY-2;cZ.max=maxY+1;cZ.value=maxY+1;
+const RNGX=maxX-minX,RNGY=planMaxY-planMinY;
+cX.min=minX-cxM-2;cX.max=maxX-cxM+2;cX.value=maxX-cxM+2;
+cY.min=minZ+cyM-2;cY.max=maxZ+cyM+2;cY.value=maxZ+cyM+2;
+cZ2.min=minY-2;cZ2.max=maxY+1;cZ2.value=maxY+1;
+/* ── cámara: órbita / recorrido / medir ── */
+let mode="orbit",radius=Math.max(RNGX,RNGY)*1.5+8,theta=0.65,phi=1.05;
+let activeSpaceName="",activeSpaceViews=[],roomTourActive=false,roomTourIndex=0,spaceVisibility=[],tourSavedFov=42;
+const tgt=new T.Vector3(0,centerY,0);
+const wpos=new T.Vector3(0,1.75,0);let yaw=0,pitch=0,eyeH=1.6;
+const keys={},ray=new T.Raycaster();ray.far=0.5;
+const cross=$("cross"),lockTip=$("lockTip");
+function updFov(){const k=Math.max(0,Math.min(1,(9-radius)/8)),s=k*k*(3-2*k),f=42+34*s;
+ if(Math.abs(f-cam.fov)>0.05){cam.fov=f;cam.updateProjectionMatrix();}}
+function setMode(m){if(roomTourActive&&m!=="walk")stopRoomTourState();mode=m;
+ $("bOrbit").classList.toggle("on",m==="orbit");
+ $("bWalk").classList.toggle("on",m==="walk");
+ $("bMeas").classList.toggle("on",m==="measure");
+ cross.style.display=m==="walk"?"block":"none";
+ clearMeas();
+ if(m==="orbit"&&document.pointerLockElement)document.exitPointerLock();
+ lockTip.style.display=m==="walk"?"block":"none";drawMM();}
+$("bOrbit").onclick=()=>setMode("orbit");
+$("bWalk").onclick=()=>{setMode("walk");lockTip.style.display="block";};
+$("bMeas").onclick=()=>{setMode("measure");toast("Modo medir: dos clics sobre el modelo");};
+/* órbita */
+let drag=null;const cv=R.domElement;
+cv.addEventListener("pointerdown",e=>{if(mode!=="orbit")return;
+ if(e.pointerType==="touch"){drag={b:e.button,x:e.clientX,y:e.clientY};return;}
+ drag={b:e.button,x:e.clientX,y:e.clientY};cv.setPointerCapture(e.pointerId);});
+addEventListener("pointermove",e=>{if(!drag||mode!=="orbit")return;
+ const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;
+ if(drag.b===2||drag.b===1){const s=radius*0.0011;
+  const fw=new T.Vector3();cam.getWorldDirection(fw);const rt=new T.Vector3().crossVectors(fw,cam.up).normalize();
+  tgt.addScaledVector(rt,-dx*s);tgt.y+=dy*s;}
+ else{theta-=dx*0.005;phi=Math.max(0.1,Math.min(1.52,phi-dy*0.005));}});
+addEventListener("pointerup",()=>drag=null);
+cv.addEventListener("wheel",e=>{if(mode==="orbit"){radius*=Math.exp(e.deltaY*0.0011);
+ radius=Math.max(0.5,Math.min(80,radius));updFov();}
+ else if(mode==="walk"&&roomTourActive){cam.fov=Math.max(35,Math.min(90,cam.fov+Math.sign(e.deltaY)*2.5));cam.updateProjectionMatrix();e.preventDefault();}
+ else if(mode==="walk"){eyeH=Math.max(1.15,Math.min(2,eyeH+e.deltaY*0.001));}},{passive:false});
+cv.addEventListener("contextmenu",e=>e.preventDefault());
+/* recorrido */
+cv.addEventListener("click",()=>{if(mode==="walk"&&document.pointerLockElement!==cv)cv.requestPointerLock();});
+document.addEventListener("pointerlockchange",()=>{lockTip.style.display=(mode==="walk"&&document.pointerLockElement!==cv)?"block":"none";});
+document.addEventListener("mousemove",e=>{if(document.pointerLockElement===cv&&mode==="walk"){yaw-=e.movementX*0.0022;pitch=Math.max(-1.45,Math.min(1.45,pitch-e.movementY*0.0022));}});
+addEventListener("keydown",e=>{const key=e.key.toLowerCase(),tag=e.target&&e.target.tagName;
+ if(roomTourActive&&!["INPUT","TEXTAREA"].includes(tag)&&(key==="q"||key==="e")){e.preventDefault();gotoRoomTourCorner(roomTourIndex+(key==="e"?1:-1));return;}
+ keys[key]=true;if(e.key==="Escape")clearSel();});
+addEventListener("keyup",e=>keys[e.key.toLowerCase()]=false);
+cv.addEventListener("dblclick",e=>{if(mode!=="orbit")return;const m=new T.Vector2(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight)*2+1);
+ ray.setFromCamera(m,cam);ray.far=80;const h=ray.intersectObjects(meshes,false);ray.far=0.5;
+ if(h.length){setMode("walk");wpos.copy(h[0].point);wpos.y+=1.65;toast("Bajaste a pie — WASD para caminar");}});
+function walkStep(dt){const sp=(keys["shift"]?4.6:2.3)*dt;let mx=0,mz=0;
+ if(keys["w"]||keys["arrowup"])mz-=1;if(keys["s"]||keys["arrowdown"])mz+=1;
+ if(keys["a"]||keys["arrowleft"])mx-=1;if(keys["d"]||keys["arrowright"])mx+=1;
+ const l=Math.hypot(mx,mz);if(l>1){mx/=l;mz/=l;}
+ const sin=Math.sin(yaw),cos=Math.cos(yaw);
+ const vx=(mz*sin+mx*cos)*sp,vz=(mz*cos-mx*sin)*sp;
+ const ox=wpos.x,oz=wpos.z,base=wpos.clone();base.y-=0.35;
+ if(vx!==0){ray.set(base,new T.Vector3(Math.sign(vx),0,0));const h=ray.intersectObjects(walls,false);
+  if(!(h.length&&h[0].distance<Math.abs(vx)+0.4))wpos.x+=vx;}
+ if(vz!==0){base.x=wpos.x;ray.set(base,new T.Vector3(0,0,Math.sign(vz)));const h=ray.intersectObjects(walls,false);
+  if(!(h.length&&h[0].distance<Math.abs(vz)+0.4))wpos.z+=vz;}
+ base.set(wpos.x,wpos.y+2.4,wpos.z);ray.set(base,new T.Vector3(0,-1,0));ray.far=4.6;
+ const hf=ray.intersectObjects(floorsM,false);ray.far=0.5;
+ if(hf.length){const ty=hf[0].point.y+eyeH;wpos.y+=(ty-wpos.y)*Math.min(1,dt*12);}
+ else{wpos.x=ox;wpos.z=oz;}}
+"""
+
+VIEWER_LOGIC_2 = r"""
+/* ── selección + inspector de propiedades ── */
+let selMesh=null;
+function clearSel(){if(selMesh){selMesh.material.emissive.setHex(0);selMesh=null;}$("props").style.display="none";}
+function select(mesh){clearSel();selMesh=mesh;
+ mesh.material.emissive.setHex(0x2a4a66);
+ const u=mesh.userData,e=META.elems[u.guid]||{};
+ if(u.isSpace){const zone=META.zones.find(item=>item[0]===u.nm);activateSpace(u.nm,zone&&zone[4]||[]);}
+ $("props").style.display="block";
+ $("pt").textContent=u.nm;$("ps").textContent=u.cl+" · "+u.lv+" · "+(e.guid||"");
+ let h="";
+ for(const[pn,pv]of Object.entries(e.psets||{})){
+  h+="<h5>"+pn+"</h5><table>";
+  for(const[k,v]of Object.entries(pv))
+   h+="<tr><td class=k>"+k+"</td><td>"+(typeof v==="number"?v.toLocaleString("es",{maximumFractionDigits:2}):v)+"</td></tr>";
+  h+="</table>";}
+ $("pb").innerHTML=h;
+ $("tele").style.display="none";$("teleInfo").textContent="";}
+cv.addEventListener("click",e=>{if(mode==="orbit"){const m=new T.Vector2(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight)*2+1);
+  ray.setFromCamera(m,cam);ray.far=80;const h=ray.intersectObjects(meshes,false);ray.far=0.5;
+  if(h.length)select(h[0].object);}else if(mode==="measure"){measClick(e);}});
+/* vuelo suave a zona / elemento */
+let fly=null;
+const angLerp=(a,b,t)=>{let d=(b-a+Math.PI*3)%(Math.PI*2)-Math.PI;return a+d*t;};
+function flyTo(p,lk){const dy=Math.atan2(-(lk.x-p.x),-(lk.z-p.z));
+ const dp=Math.asin(Math.max(-1,Math.min(1,(lk.y-p.y)/p.distanceTo(lk))));
+ if(mode==="walk")fly={p0:wpos.clone(),p1:p,y0:yaw,y1:dy,p0a:pitch,p1a:dp,t0:performance.now(),d:1000};
+ else fly={o0:tgt.clone(),o1:p.clone(),lk,t0:performance.now(),d:1000};}
+const takeoffPanel=$("takeoffPanel"),takeoffItems=META.takeoff.items;
+function renderTakeoff(){
+ const filter=$("takeoffSearch").value.trim().toLocaleLowerCase();
+ const matches=takeoffItems.filter(item=>(item.name+" "+item.category+" "+item.storey+" "+(item.material.name||""))
+  .toLocaleLowerCase().includes(filter));
+ const rows=$("takeoffRows");rows.replaceChildren();
+ for(const item of matches.slice(0,250)){
+  const row=document.createElement("tr"),nameCell=document.createElement("td");
+  const swatch=document.createElement("span");swatch.className="swatch";
+  swatch.style.backgroundColor="rgb("+item.display_color_rgb.map(value=>Math.round(value*255)).join(",")+")";
+  nameCell.append(swatch,document.createTextNode(item.name));
+  const categoryCell=document.createElement("td");categoryCell.textContent=item.category+" · "+item.storey;
+  const materialCell=document.createElement("td");materialCell.textContent=item.material.name||"No especificado";
+  const extentCell=document.createElement("td");extentCell.textContent=item.quantities.bounding_extent_m.toFixed(3);
+  const areaCell=document.createElement("td");areaCell.textContent=item.quantities.gross_surface_area_m2.toFixed(3);
+  const volumeCell=document.createElement("td");volumeCell.textContent=item.quantities.volume_m3===null?"ND":item.quantities.volume_m3.toFixed(3);
+  row.append(nameCell,categoryCell,materialCell,extentCell,areaCell,volumeCell);
+  row.addEventListener("click",()=>{const mesh=meshes.find(candidate=>candidate.userData.guid===item.global_id);
+   if(!mesh){toast("Este elemento no tiene geometría visible en el visor");return;}
+   if(mode!=="orbit")setMode("orbit");
+   const center=new T.Box3().setFromObject(mesh).getCenter(new T.Vector3());
+   flyTo(center.clone().add(new T.Vector3(3,2,3)),center);select(mesh);});
+  rows.appendChild(row);}
+ $("takeoffCount").textContent="Mostrando "+Math.min(matches.length,250)+" de "+matches.length+" elementos coincidentes; la descarga incluye "+takeoffItems.length+" elementos.";
+}
+function showTakeoff(){
+ takeoffPanel.hidden=false;
+ const summary=META.takeoff,container=$("takeoffSummary");
+ container.replaceChildren();
+ for(const label of [
+  summary.element_count+" elementos",
+  summary.material_specified_count+" con material declarado",
+  summary.volume_measured_count+" volúmenes de malla cerrada",
+ ]){
+  const badge=document.createElement("span");badge.textContent=label;container.appendChild(badge);}
+ renderTakeoff();}
+function downloadTakeoff(){
+ const factor=$("takeoffFactor").valueAsNumber;
+ if(!Number.isFinite(factor)||factor<0||factor>100){toast("El factor debe ser un número entre 0 y 100 %");return;}
+ const multiplier=1+factor/100;
+ const payload={...META.takeoff,generated_at:new Date().toISOString(),planning_allowance_percent:factor,
+  items:takeoffItems.map(item=>({...item,planning_allowance_percent:factor,
+   planning_quantities:Object.fromEntries(Object.entries(item.quantities)
+    .filter(([key,value])=>key!=="volume_status"&&typeof value==="number")
+    .map(([key,value])=>[key,Math.round(value*multiplier*1000)/1000]))}))};
+ const url=URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:"application/json"}));
+ const link=document.createElement("a");link.href=url;link.download="takeoff-bimpro.json";link.click();
+ setTimeout(()=>URL.revokeObjectURL(url),1000);}
+$("bTakeoff").addEventListener("click",showTakeoff);
+$("takeoffClose").addEventListener("click",()=>takeoffPanel.hidden=true);
+$("takeoffSearch").addEventListener("input",renderTakeoff);
+$("takeoffDownload").addEventListener("click",downloadTakeoff);
+$("takeoffFactor").addEventListener("change",()=>{const factor=$("takeoffFactor").valueAsNumber;
+ if(!Number.isFinite(factor)||factor<0||factor>100)toast("El factor debe estar entre 0 y 100 %");});
+function activateSpace(name,views){if(roomTourActive)stopRoomTourState();
+ activeSpaceName=name;activeSpaceViews=Array.isArray(views)?views:[];
+ $("bTour").disabled=activeSpaceViews.length<2;
+ $("bTour").title=activeSpaceViews.length>=2?"Recorrer las esquinas de "+name:"El espacio no tiene geometría IFC 3D suficiente para generar estaciones";}
+function gotoRoomTourCorner(index){if(!roomTourActive||!activeSpaceViews.length)return;
+ roomTourIndex=(index%activeSpaceViews.length+activeSpaceViews.length)%activeSpaceViews.length;
+ const station=activeSpaceViews[roomTourIndex],p0=station[0],p1=station[1];
+ const p=new T.Vector3(p0[0]-cxM,p0[1],p0[2]+cyM);
+ const target=new T.Vector3(p1[0]-cxM,p1[1],p1[2]+cyM);
+ flyTo(p,target);
+ $("tourStatus").textContent="Esquina "+(roomTourIndex+1)+" / "+activeSpaceViews.length;}
+function stopRoomTourState(){if(!roomTourActive)return;
+ roomTourActive=false;spaceVisibility.forEach(item=>item.mesh.visible=item.visible);spaceVisibility=[];
+ $("tourControls").hidden=true;$("bTour").classList.remove("on");fly=null;
+ cam.fov=tourSavedFov;cam.updateProjectionMatrix();
+ lockTip.textContent="Clic para mirar · WASD moverse · Shift correr · rueda agacharse · doble clic sube";}
+function startRoomTour(){if(activeSpaceViews.length<2){toast("Selecciona un espacio con geometría IFC 3D suficiente");return;}
+ if(roomTourActive)stopRoomTourState();
+ roomTourActive=true;tourSavedFov=cam.fov;spaceVisibility=spaces.map(mesh=>({mesh,visible:mesh.visible}));
+ spaces.forEach(mesh=>mesh.visible=false);
+ $("tourControls").hidden=false;$("bTour").classList.add("on");fly=null;
+ setMode("walk");cam.fov=75;cam.updateProjectionMatrix();
+ lockTip.textContent="Clic para mirar · WASD/flechas moverse · Q/E cambiar esquina · rueda zoom · Shift correr";
+ gotoRoomTourCorner(0);toast("Recorrido por esquinas · "+activeSpaceName);}
+function exitRoomTour(){stopRoomTourState();setMode("orbit");}
+$("bTour").addEventListener("click",startRoomTour);
+$("tourPrev").addEventListener("click",()=>gotoRoomTourCorner(roomTourIndex-1));
+$("tourNext").addEventListener("click",()=>gotoRoomTourCorner(roomTourIndex+1));
+$("tourExit").addEventListener("click",exitRoomTour);
+/* ── árbol espacial ── */
+const treeBody=$("treeBody");
+for(const st of META.tree){
+ const div=document.createElement("div");div.className="st";div.textContent="🏢 "+st.storey;
+ const cb=document.createElement("input");cb.type="checkbox";cb.checked=true;
+ cb.onchange=()=>{byStorey[st.storey].forEach(m=>m.visible=cb.checked);
+  div.nextSibling&&(div.nextSibling.querySelectorAll("input").forEach(i=>i.checked=cb.checked));};
+ div.prepend(cb);treeBody.appendChild(div);
+ const box=document.createElement("div");
+ for(const[cat,n]of Object.entries(st.cats)){
+  const l=document.createElement("label");
+  l.innerHTML="<input type=checkbox checked data-cat=\""+cat+"\" data-st=\""+st.storey+"\"> "+cat+" <span class=n>"+n+"</span>";
+  box.appendChild(l);}
+ treeBody.appendChild(box);}
+treeBody.addEventListener("change",e=>{const t=e.target;
+ if(t.dataset&&t.dataset.cat){const on=t.checked;
+  meshes.filter(m=>m.userData.cat===t.dataset.cat&&m.userData.lv===t.dataset.st)
+   .forEach(m=>m.visible=on);}});
+$("q").addEventListener("input",e=>{const v=e.target.value.toLowerCase();
+ treeBody.querySelectorAll("label").forEach(l=>{
+  l.style.display=l.textContent.toLowerCase().includes(v)?"":"none";});});
+$("q").addEventListener("keydown",e=>{if(e.key==="Enter"){const v=e.target.value.toLowerCase();
+  const hit=meshes.find(m=>m.userData.nm.toLowerCase().includes(v));
+  if(hit){const c=new T.Box3().setFromObject(hit).getCenter(new T.Vector3());
+   setMode("orbit");flyTo(c.clone().add(new T.Vector3(3,2,3)),c);select(hit);
+   toast("Enfoque: "+hit.userData.nm);}}});
+/* ── zonas (espacios) ── */
+for(const z of META.zones){const b=document.createElement("button");
+ b.textContent="➤ "+z[0];b.onclick=()=>{activateSpace(z[0],z[4]||[]);
+  if(mode==="measure")setMode("orbit");
+  const p=new T.Vector3(z[2][0]-cxM,z[2][1],-z[2][2]+cyM);
+  const lk=new T.Vector3(z[3][0]-cxM,z[3][1],-z[3][2]+cyM);
+  flyTo(p,lk);toast(activeSpaceViews.length>=2?"Vuelo a "+z[0]+" · puedes iniciar Recorrer esquinas":"Vuelo a "+z[0]+" · sin estaciones interiores");};$("zones").appendChild(b);}
+/* ── medición ── */
+let measPts=[],measLine=null,measLab=null;
+const measMat=new T.LineBasicMaterial({color:0xffd166});
+function makeLabel(txt){const c=document.createElement("canvas");c.width=256;c.height=64;
+ const g=c.getContext("2d");g.fillStyle="rgba(10,18,26,.9)";
+ g.beginPath();if(g.roundRect)g.roundRect(8,8,240,48,12);else g.rect(8,8,240,48);g.fill();
+ g.fillStyle="#ffd166";g.font="bold 26px system-ui";g.textAlign="center";g.fillText(txt,128,42);
+ const sp=new T.Sprite(new T.SpriteMaterial({map:new T.CanvasTexture(c),depthWrite:false}));
+ sp.scale.set(2.1,0.53,1);return sp;}
+function clearMeas(){measPts=[];
+ if(measLine){S.remove(measLine);measLine.geometry.dispose();measLine=null;}
+ if(measLab){S.remove(measLab);measLab=null;}}
+function measClick(e){const m=new T.Vector2(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight)*2+1);
+ ray.setFromCamera(m,cam);ray.far=120;const h=ray.intersectObjects(meshes,false);ray.far=0.5;
+ if(!h.length)return;
+ if(measPts.length>=2)clearMeas();
+ measPts.push(h[0].point.clone());
+ const mk=new T.Mesh(new T.SphereGeometry(0.05),new T.MeshBasicMaterial({color:0xffd166}));
+ mk.position.copy(h[0].point);S.add(mk);measPts[measPts.length-1].mk=mk;
+ if(measPts.length===2){const d=measPts[0].distanceTo(measPts[1]);
+  const g=new T.BufferGeometry().setFromPoints(measPts);
+  measLine=new T.Line(g,measMat);S.add(measLine);
+  measLab=makeLabel(d.toFixed(2)+" m");
+  measLab.position.copy(measPts[0]).lerp(measPts[1],0.5).add(new T.Vector3(0,0.3,0));S.add(measLab);
+  toast("Distancia: "+d.toFixed(3)+" m");}}
+setInterval(()=>{if(measPts.length>2||measPts.some(p=>!p.mk))return;},99999);
+/* ── sensores IoT (gemelo digital) ── */
+const sns=[],teleC=$("tele"),teleG=teleC.getContext("2d");
+let teleSensor=null,teleHist=[],teleTimer=null;
+const SICON={TEMPERATURA:"🌡️",CO2:"🫁",OCUPACION:"👥",HUMEDAD:"💧",ENERGIA:"⚡"};
+for(const sn of META.sensors){const p=new T.Vector3(sn.pos[0],sn.pos[1],-sn.pos[2]);
+ p.applyMatrix4?0:0;const world=p.clone().applyMatrix4?p.clone():p;
+ const w=new T.Vector3(sn.pos[0],sn.pos[1],-sn.pos[2]);G.localToWorld?0:0;
+ const wp=new T.Vector3();wp.set(sn.pos[0],sn.pos[1],-sn.pos[2]).applyMatrix4(G.matrixWorld);
+ const ball=new T.Mesh(new T.SphereGeometry(0.09,16,12),
+  new T.MeshBasicMaterial({color:sn.kind==="TEMPERATURA"?0xff8844:sn.kind==="CO2"?0x88ccff:0xaaffaa}));
+ ball.position.copy(wp);ball.userData.sensor=sn;S.add(ball);sns.push(ball);}
+cv.addEventListener("click",e=>{if(mode!=="orbit"&&mode!=="measure")return;});
+function pickSensor(e){const m=new T.Vector2(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight)*2+1);
+ ray.setFromCamera(m,cam);const h=ray.intersectObjects(sns,false);
+ if(h.length){teleSensor=h[0].object.userData.sensor;teleHist=[];
+  $("props").style.display="block";
+  $("pt").textContent=(SICON[teleSensor.kind]||"📡")+" "+teleSensor.name;
+  $("ps").textContent=teleSensor.storey+" · "+teleSensor.space+" · unidad: "+teleSensor.unit;
+  $("pb").innerHTML="<h5>Pset_DigitalTwin</h5><table>"+
+   "<tr><td class=k>SensorID</td><td>SNS-"+teleSensor.name.length+"A4F</td></tr>"+
+   "<tr><td class=k>Protocolo</td><td>MQTT</td></tr>"+
+   "<tr><td class=k>Intervalo</td><td>30 s</td></tr></table>";
+  $("tele").style.display="block";clearInterval(teleTimer);
+  teleTimer=setInterval(teleTick,700);teleTick();}}
+cv.addEventListener("click",e=>{if(mode==="orbit")pickSensor(e);});
+function teleTick(){if(!teleSensor)return;
+ const sn=teleSensor,amp=(sn.hi-sn.lo)*0.06;
+ const val=sn.base+Math.sin(Date.now()/4000)*amp*2+(Math.random()-0.5)*amp;
+ teleHist.push(val);if(teleHist.length>40)teleHist.shift();
+ $("teleInfo").textContent="Lectura actual: "+val.toFixed(1)+" "+sn.unit+
+  "  ·  rango ["+sn.lo+" – "+sn.hi+"]";
+ teleG.fillStyle="#0a1118";teleG.fillRect(0,0,252,90);
+ const lo=Math.min(sn.lo,...teleHist),hi=Math.max(sn.hi,...teleHist);
+ teleG.strokeStyle="#2a4a66";teleG.beginPath();
+ for(let i=1;i<5;i++){teleG.moveTo(0,i*18);teleG.lineTo(252,i*18);}teleG.stroke();
+ teleG.strokeStyle="#ffd166";teleG.lineWidth=2;teleG.beginPath();
+ teleHist.forEach((v,i)=>{const x=i/(39)*248+2,y=85-((v-lo)/(hi-lo||1))*80;
+  i?teleG.lineTo(x,y):teleG.moveTo(x,y);});teleG.stroke();}
+/* ── mini-mapa ── */
+const mm=$("mm"),mg=mm.getContext("2d");
+const mmTabs=$("mmtabs");let mmLv=META.storeys[0].name;
+for(const s of META.storeys){const b=document.createElement("button");
+ b.textContent=s.name.split(" ").map(w=>w[0]).join("").slice(0,2).toUpperCase();
+ b.title=s.name;b.className=s.name===mmLv?"on":"";
+ b.onclick=()=>{mmLv=s.name;mmTabs.querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));drawMM();};
+ mmTabs.appendChild(b);}
+const mmX=x=>(x-minX)/RNGX*200,mmY=y=>(y-planMinY)/RNGY*240;
+const v3=new T.Vector3();
+function drawMM(){mg.fillStyle="#0b1118";mg.fillRect(0,0,200,240);
+ mg.fillStyle="rgba(150,190,220,.55)";
+ for(const m of walls){if(m.userData.lv!==mmLv||!m.visible)continue;
+  const p=m.geometry.attributes.position;mg.beginPath();let any=false;
+  for(let i=0;i<p.count;i+=3){let y0=1e9,y1=-1e9;const px=[],pz=[];
+   for(let j=0;j<3;j++){v3.fromBufferAttribute(p,i+j).applyMatrix4(m.matrixWorld);
+    y0=Math.min(y0,v3.y);y1=Math.max(y1,v3.y);px.push(v3.x+cxM);pz.push(-v3.z+cyM);}
+   const f=(FLOORS[mmLv]||0);
+   if(y1<f+0.3||y0>f+2.2)continue;any=true;
+   mg.moveTo(mmX(px[0]),mmY(pz[0]));mg.lineTo(mmX(px[1]),mmY(pz[1]));mg.lineTo(mmX(px[2]),mmY(pz[2]));}
+  if(any)mg.fill();}
+ for(const sn of META.sensors){if(sn.storey!==mmLv)continue;
+  mg.fillStyle="#ffaa55";mg.beginPath();mg.arc(mmX(sn.pos[0]),mmY(sn.pos[2]),3,0,7);mg.fill();}
+ if(mode==="walk"){mg.save();mg.translate(mmX(wpos.x+cxM),mmY(wpos.z* -1+cyM));mg.rotate(-yaw+Math.PI);
+  mg.fillStyle="#ffd166";mg.beginPath();mg.moveTo(0,-7);mg.lineTo(4.5,5);mg.lineTo(-4.5,5);mg.closePath();mg.fill();mg.restore();}}
+mm.addEventListener("click",e=>{const r=mm.getBoundingClientRect();
+ const lx=(e.clientX-r.left)/200*RNGX+minX,ly=(e.clientY-r.top)/240*RNGY+minY;
+ if(mode==="walk"){wpos.set(lx-cxM,FLOORS[mmLv]+1.65,-ly+cyM);toast("Teletransporte ✦");}
+ else{tgt.set(lx-cxM,(FLOORS[mmLv]||0)+1.2,-ly+cyM);radius=Math.max(3,radius);}});
+$("bFit").onclick=()=>{setMode("orbit");
+ tgt.set(0,(minY+maxY)/2,0);radius=Math.max(RNGX,RNGY)*1.4+6;phi=1.05;theta=0.65;updFov();toast("Vista ajustada");};
+$("bHelp").onclick=()=>$("help").style.display="flex";
+/* info en recorrido (mira central) */
+let lastInfo=0;
+/* bucle principal */
+const clock=new T.Clock();
+function loop(){requestAnimationFrame(loop);
+ const dt=Math.min(clock.getDelta(),0.05),now=performance.now();
+ if(mode==="orbit"){updFov();
+  if(fly){const k=Math.min(1,(now-fly.t0)/fly.d),s=k*k*(3-2*k);
+   tgt.lerpVectors(fly.o0,fly.o1,s);
+   if(k===1){const d=fly.lk.clone().sub(fly.o1);radius=Math.max(2.5,Math.min(12,d.length()*1.9));
+    theta=Math.atan2(d.x,d.z);phi=Math.max(0.3,Math.min(1.35,Math.acos(d.y/(d.length()||1))));fly=null;updFov();}}
+  cam.position.set(tgt.x+radius*Math.sin(phi)*Math.sin(theta),tgt.y+radius*Math.cos(phi),tgt.z+radius*Math.sin(phi)*Math.cos(theta));
+  cam.lookAt(tgt);}
+ else if(mode==="walk"||mode==="measure"){if(fly){const k=Math.min(1,(now-fly.t0)/fly.d),s=k*k*(3-2*k);
+   wpos.lerpVectors(fly.p0,fly.p1,s);yaw=angLerp(fly.y0,fly.y1,s);pitch=fly.p0a+(fly.p1a-fly.p0a)*s;
+   if(k===1)fly=null;}
+  else walkStep(dt);
+  cam.position.copy(wpos);cam.rotation.order="YXZ";cam.rotation.set(pitch,yaw,0);
+  if(now-lastInfo>250){lastInfo=now;ray.setFromCamera(new T.Vector2(0,0),cam);ray.far=8;
+   const h=ray.intersectObjects(meshes,false);ray.far=0.5;
+   if(h.length){const u=h[0].object.userData;
+    if(!selMesh)$("ps")&&0;}}
+  if(now-(drawMM.t||0)>400){drawMM.t=now;drawMM();}}
+ for(let i=0;i<sns.length;i++){const b=sns[i],k=1+0.35*Math.sin(now/300+i*1.7);b.scale.setScalar(k);}
+ R.render(S,cam);}
+addEventListener("resize",()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();R.setSize(innerWidth,innerHeight);});
+drawMM();updFov();loop();
+</script></body></html>"""
+
+# ══════════════════════════════════════════════════════════════════
+# 8 · MAIN — CLI del pipeline completo
+# ══════════════════════════════════════════════════════════════════
+def _script_json(value) -> str:
+    serialized = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    return (serialized.replace("&", "\\u0026").replace("<", "\\u003c")
+            .replace(">", "\\u003e").replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029"))
+
+
+def render_viewer_html(geo, meta, title: str) -> str:
+    html = (VIEWER_HEAD + VIEWER_LOGIC_1 + VIEWER_LOGIC_2)
+    three_js = (Path(__file__).parent / "vendor" / "three-r128.min.js").read_text(encoding="utf-8")
+    html = html.replace("__TITLE__", escape_html(title, quote=True))
+    html = html.replace("__THREE_JS__", three_js)
+    html = html.replace("__GEO__", _script_json(geo))
+    html = html.replace("__META__", _script_json(meta))
+    return html
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=APP_NAME + " — DXF → IFC4 + gemelo digital + visor BIM")
+    ap.add_argument("dxf", help="Archivo DXF de entrada")
+    ap.add_argument("--out", default="modelo_bim", help="Prefijo de salida (sin extensión)")
+    ap.add_argument("--title", default="Proyecto BIM", help="Nombre del proyecto")
+    ap.add_argument("--author", default="BIM Pro")
+    ap.add_argument("--org", default="Estudio")
+    ap.add_argument("--no-twin", action="store_true", help="Omitir sensores IoT")
+    ap.add_argument("--viewer-only", action="store_true", help="Solo generar el visor HTML")
+    args = ap.parse_args(argv)
+
+    src = Path(args.dxf)
+    if not src.exists():
+        log.error("No existe el archivo: %s", src)
+        sys.exit(1)
+
+    import ezdxf
+    log.info("Leyendo %s …", src)
+    doc = ezdxf.readfile(str(src))
+    storeys = default_storeys()
+    recs = extract_meshes(doc, DEFAULT_RULES, storeys)
+    if not recs:
+        log.error("No se extrajo geometría. Revisa las reglas de capas en DEFAULT_RULES.")
+        sys.exit(1)
+
+    geo, meta = build_viewer_payload(recs, storeys, [], args.title)
+    ifc_info = {}
+    if not args.viewer_only:
+        try:
+            ifc_info = build_ifc(recs, storeys, args.title, args.author, args.org,
+                                 args.out + ".ifc", twin=not args.no_twin)
+            meta["sensors"] = ifc_info.get("sensors", [])
+            geo, meta = build_viewer_payload(recs, storeys, meta["sensors"], args.title)
+        except ImportError:
+            log.warning("ifcopenshell no instalado — se omite el IFC (pip install ifcopenshell)")
+        except Exception as ex:
+            log.exception("Fallo al generar IFC: %s", ex)
+
+    html = render_viewer_html(geo, meta, args.title)
+    out_html = args.out + " · Visor BIM Pro.html"
+    Path(out_html).write_text(html, encoding="utf-8")
+    log.info("Visor escrito: %s (%.1f KB)", out_html, len(html) / 1024)
+    log.info("Listo ✦")
+
+if __name__ == "__main__":
+    main()

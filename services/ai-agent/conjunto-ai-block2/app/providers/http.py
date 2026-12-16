@@ -117,7 +117,14 @@ class AnthropicMessagesProvider(HTTPProvider):
 class OllamaProvider(HTTPProvider):
     name = "ollama"
 
-    def __init__(self, *, base_url: str, model: str, timeout: float = 20.0) -> None:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        timeout: float = 20.0,
+        num_predict: int = 64,
+    ) -> None:
         super().__init__(
             name=self.name,
             api_key="local",
@@ -125,6 +132,7 @@ class OllamaProvider(HTTPProvider):
             timeout=timeout,
             base_url=base_url,
         )
+        self.num_predict = num_predict
 
     async def generate(
         self, *, system: str, user: str, context: dict[str, Any] | None = None
@@ -137,7 +145,13 @@ class OllamaProvider(HTTPProvider):
             )
         data = await self._post(
             f"{self.base_url}/api/generate",
-            {"model": self.model, "system": system, "prompt": prompt, "stream": False},
+            {
+                "model": self.model,
+                "system": system,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"num_predict": self.num_predict},
+            },
             {"Content-Type": "application/json"},
         )
         text = data.get("response")

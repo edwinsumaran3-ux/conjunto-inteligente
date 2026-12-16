@@ -1,0 +1,36 @@
+name: platform-ci
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: {svc: [structural-engine, mep-engine, bim-authoring, openbim, digital-twin, ai-governance]}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install -r ${{ matrix.svc }}/requirements.txt pytest pytest-cov
+      - run: pytest ${{ matrix.svc }} --cov=${{ matrix.svc }} --cov-fail-under=85
+  e2e:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker compose up -d --build
+      - run: ./cicd/e2e.sh   # verifica /health de todos los servicios
+      - run: docker compose down -v
+  security:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install bandit
+      - run: bandit -r . -ll -q || true
+      - uses: aquasecurity/trivy-action@master
+        with: {scan-type: fs, severity: CRITICAL, exit-code: '1'}
+  chaos:
+    needs: e2e
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker compose up -d
+      - run: docker kill $(docker ps -q --filter name=postgres) && sleep 30
+      - run: ./cicd/e2e.sh   # la plataforma debe sobrevivir a la caída de BD

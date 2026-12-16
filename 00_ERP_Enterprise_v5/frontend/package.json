@@ -10,7 +10,7 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "lint": "node scripts/lint.mjs",
-    "audit": "npm audit --audit-level=high",
+    "audit": "npm audit --audit-level=moderate",
     "ci": "npm run typecheck && npm run lint && npm test -- --passWithNoTests && npm run build && npm run build:bim",
     "dev:bim": "vite --config vite.bim.config.ts",
     "build:bim": "vite build --config vite.bim.config.ts",
@@ -31,7 +31,7 @@
     "@types/three": "^0.186.0",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.7.2",
-    "vite": "^6.0.5",
-    "vitest": "^2.1.8"
+    "vite": "^6.4.6",
+    "vitest": "^5.1.2"
   }
 }

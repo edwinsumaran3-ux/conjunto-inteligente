@@ -1,0 +1,102 @@
+import base64
+import io
+import json
+import zipfile
+from unittest.mock import patch
+
+from backend.app.modules.digital_twin.api import dxf_to_ifc
+
+
+class FakeResponse:
+    status = 200
+    headers = {
+        "X-Conversion-Report": base64.b64encode(
+            json.dumps({"status": "DRAFT", "quality": "REVIEW_REQUIRED"}).encode()
+        ).decode()
+    }
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, _limit):
+        return b"ISO-10303-21;DATA;ENDSEC;END-ISO-10303-21;"
+
+
+def test_post_to_converter_returns_ifc_and_report():
+    with patch.object(dxf_to_ifc, "urlopen", return_value=FakeResponse()):
+        output, report = dxf_to_ifc._post_to_converter(
+            "http://cad-converter:8080/convert-ifc",
+            "worker-secret",
+            b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n",
+        )
+
+    assert output.startswith(b"ISO-10303-21;")
+    assert report == {"status": "DRAFT", "quality": "REVIEW_REQUIRED"}
+
+
+def test_safe_stem_removes_paths_and_unsafe_characters():
+    assert dxf_to_ifc._safe_stem(r"..\plans\Torre central!.dxf") == "Torre_central"
+
+
+def test_model_version_is_scoped_to_converter_revision():
+    source_sha256 = "a" * 64
+
+    assert dxf_to_ifc._model_version(source_sha256, True) == (
+        "dxf-aaaaaaaaaaaa-bimpro-2.6.7-rnone-uh-sm"
+    )
+    assert dxf_to_ifc._model_version(source_sha256, True, "m") == (
+        "dxf-aaaaaaaaaaaa-bimpro-2.6.7-rnone-um-sm"
+    )
+    assert dxf_to_ifc._model_version(
+        source_sha256, True, "header", "residential-slabs-015"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.7-rrs015-uh-sm"
+    assert dxf_to_ifc._model_version(
+        source_sha256, True, "m", "residential-slabs-015-pitched", "manual"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.7-rrs015p-um-sm"
+    assert dxf_to_ifc._model_version(
+        source_sha256, True, "m", "none", "automatic"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.7-rnone-um-sa"
+    assert len(
+        dxf_to_ifc._model_version(
+            source_sha256, True, "m", "residential-slabs-015-pitched", "manual"
+        )
+    ) <= 80
+    assert dxf_to_ifc._model_version(source_sha256, False) == "dxf-aaaaaaaaaaaa-standard"
+    assert "residential-slabs-015-pitched" in dxf_to_ifc.ROOF_CONFIGURATIONS
+
+
+def test_post_to_converter_pro_returns_ifc_viewer_and_report():
+    report = {
+        "status": "DRAFT",
+        "quality": "REVIEW_REQUIRED",
+        "details": "x" * 70_000,
+    }
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr("model.ifc", b"ISO-10303-21;DATA;ENDSEC;END-ISO-10303-21;")
+        bundle.writestr("viewer.html", b"<!doctype html><title>BIM Pro</title>")
+        bundle.writestr("report.json", json.dumps(report))
+    response = FakeResponse()
+    response.headers = {}
+    response.read = lambda _limit: archive.getvalue()
+
+    with patch.object(dxf_to_ifc, "urlopen", return_value=response) as urlopen_mock:
+        output, viewer, report = dxf_to_ifc._post_to_converter_pro(
+            "http://cad-converter:8080/convert-ifc-pro",
+            "worker-secret",
+            b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n",
+            unit_override="m",
+            roof_configuration="residential-slabs-015",
+            unit_selection_mode="automatic",
+        )
+
+    assert output.startswith(b"ISO-10303-21;")
+    assert b"BIM Pro" in viewer
+    assert report["quality"] == "REVIEW_REQUIRED"
+    assert len(report["details"]) == 70_000
+    assert urlopen_mock.call_args.args[0].get_header("X-unit-override") == "m"
+    assert urlopen_mock.call_args.args[0].get_header("X-roof-configuration") == "residential-slabs-015"
+    assert urlopen_mock.call_args.args[0].get_header("X-unit-selection-mode") == "automatic"

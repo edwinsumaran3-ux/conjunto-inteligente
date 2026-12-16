@@ -8,6 +8,7 @@ app/agents/procurement.py
 app/agents/reception.py
 app/agents/specialized.py
 app/api/__init__.py
+app/api/cad_bim.py
 app/api/diagnostic.py
 app/api/health.py
 app/api/neural.py
@@ -66,9 +67,11 @@ conjunto_ai.egg-info/SOURCES.txt
 conjunto_ai.egg-info/dependency_links.txt
 conjunto_ai.egg-info/requires.txt
 conjunto_ai.egg-info/top_level.txt
+tests/test_cad_bim_api.py
 tests/test_core_client.py
 tests/test_llm_orchestrator.py
 tests/test_policy.py
 tests/test_provider_permissions.py
 tests/test_registry.py
 tests/test_schemas.py
+tests/test_specialized_api.py

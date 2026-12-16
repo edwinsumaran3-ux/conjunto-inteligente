@@ -105,6 +105,19 @@ def test_full_twin_flow(client):
     real = (ROOT/"frontend"/"bim"/"public"/"torre_demo.ifc").read_text()
     demo = post("/bim/ifc/import", {"content":real,"model_key":"torre","version":"1","materialize_nodes":True,"filename":"torre_demo.ifc"})
     dmv = demo.get("model_version_id") or demo.get("id")
+    takeoff_body = {
+        "model_version_id": dmv,
+        "cde_document_id": demo["cde_document_id"],
+        "ruleset_version": "ifc-qto-geometry-v1",
+    }
+    takeoff_headers = {**ha, "Idempotency-Key": "test-platform-demo-takeoff-01"}
+    takeoff = client.post(P+"/takeoffs/runs", json=takeoff_body, headers=takeoff_headers)
+    assert takeoff.status_code == 202, takeoff.text
+    replay = client.post(P+"/takeoffs/runs", json=takeoff_body, headers=takeoff_headers)
+    assert replay.status_code == 202 and replay.json()["run_id"] == takeoff.json()["run_id"]
+    assert client.get(P+f"/takeoffs/runs/{takeoff.json()['run_id']}", headers=hb).status_code == 404
+    assert client.get(P+f"/takeoffs/runs/{takeoff.json()['run_id']}/quantities", headers=ha).status_code == 409
+    assert client.get(P+f"/takeoffs/runs/{takeoff.json()['run_id']}/comparisons", headers=ha).status_code == 409
     f = client.get(f"{P}/model-versions/{dmv}/file", headers=ha); assert f.status_code == 200 and f.content.decode() == real
     assert client.get(f"{P}/model-versions/{dmv}/file", headers=hb).status_code == 404       # aislamiento
     mvs = client.get(P+"/model-versions", headers=ha).json(); assert any(m["has_file"] and m["entity_count"] >= 30 for m in mvs)

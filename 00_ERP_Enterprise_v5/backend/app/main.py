@@ -11,11 +11,16 @@ from backend.app.db.session import get_session_factory, dispose_engine
 from backend.app.modules.auth.api import router as auth_router
 from backend.app.modules.clinical.api.router import router as clinical_router
 from backend.app.modules.inventory.api.router import router as inventory_router
+from backend.app.modules.construction_catalog.api import router as construction_catalog_router
 from backend.app.modules.billing.api.router import router as billing_router
 from backend.app.modules.sales.api.router import router as sales_router
 from backend.app.modules.finance.api.router import router as finance_router
 from backend.app.modules.digital_twin.api.router import router as digital_twin_router
+from backend.app.modules.digital_twin.api.takeoff_router import router as digital_twin_takeoff_router
 from backend.app.modules.digital_twin.api.bim_router import router as digital_twin_bim_router
+from backend.app.modules.digital_twin.api.cad_agent import router as digital_twin_cad_agent_router
+from backend.app.modules.digital_twin.api.dwg_conversion import router as digital_twin_dwg_conversion_router
+from backend.app.modules.digital_twin.api.dxf_to_ifc import router as digital_twin_dxf_to_ifc_router
 from backend.app.modules.estate.api.router import router as estate_router
 from backend.app.modules.interaction.api.router import router as realtime_router
 from backend.app.modules.sst_compliance.api.router import router as sst_router
@@ -37,6 +42,11 @@ from backend.app.modules.mfa.api import router as mfa_router
 from backend.app.modules.sst_compliance.api.master_router import router as sst_master_router
 from backend.app.modules.maintenance.api import router as maintenance_router
 from backend.app.modules.tenants.api import router as tenants_router
+from backend.app.modules.reporting.api import router as reporting_router
+from backend.app.modules.structural_engine.api import router as structural_engine_router
+from backend.app.modules.structural_design_v2.api import router as structural_design_v2_router
+from backend.app.modules.enterprise.api import router as enterprise_router
+from backend.app.modules.digital_twin.api.bim_twin_v2 import router as bim_twin_v2_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -54,17 +64,21 @@ async def lifespan(app: FastAPI):
 app=FastAPI(title="Conjunto Inteligente ERP API", version="12.0.0", lifespan=lifespan)
 from backend.app.api.error_handlers import install as _install_error_handlers
 _install_error_handlers(app)
-for router in (auth_router, clinical_router, inventory_router, billing_router, sales_router,
-               finance_router, digital_twin_router, digital_twin_bim_router, estate_router, realtime_router, sst_router,
+for router in (auth_router, clinical_router, inventory_router, construction_catalog_router, billing_router, sales_router,
+               finance_router, digital_twin_router, digital_twin_takeoff_router, digital_twin_bim_router, digital_twin_cad_agent_router,
+               digital_twin_dwg_conversion_router, digital_twin_dxf_to_ifc_router,
+               estate_router, realtime_router, sst_router,
                accounting_router, agent_control_router, edge_fleet_router, edge_transport_router, edge_trust_router,
                physical_edge_router, agent_execution_router, agent_memory_router, intelligence_router, ml_lifecycle_router,
                neural_router, model_ops_router, config_admin_router, users_router, sst_master_router, mfa_router,
-               maintenance_router, tenants_router):
+               maintenance_router, tenants_router, reporting_router, structural_engine_router, structural_design_v2_router,
+               enterprise_router, bim_twin_v2_router):
     app.include_router(router, prefix="/api/v1")
 
 _origins=[o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS","").split(",") if o.strip()]
 if _origins:  # sin comodín: el visor BIM servido desde otro origen debe declararse explícitamente
-    app.add_middleware(CORSMiddleware, allow_origins=_origins, allow_methods=["GET","POST","PUT","PATCH","DELETE","OPTIONS"], allow_headers=["Authorization","Content-Type"], max_age=600)
+    app.add_middleware(CORSMiddleware, allow_origins=_origins, allow_methods=["GET","POST","PUT","PATCH","DELETE","OPTIONS"],
+                       allow_headers=["Authorization","Content-Type","X-Filename"], expose_headers=["X-Conversion-Engine","X-Conversion-Status","X-Conversion-Warnings"], max_age=600)
 
 @app.middleware("http")
 async def prevent_api_response_caching(request, call_next):
@@ -87,7 +101,7 @@ async def readyz():
     required_tables = ("tenants", "users", "idempotency_records", "audit_log", "realtime_events",
                        "user_totp_credentials", "outbox_events", "edge_telemetry_ingest_limits",
                        "maintenance_residents", "maintenance_vendors", "maintenance_orders",
-                       "maintenance_order_events")
+                       "maintenance_order_events", "structural_design_v2_records")
     try:
         factory=get_session_factory()
         async with factory() as session:
@@ -104,7 +118,8 @@ async def readyz():
                 to_regclass('public.maintenance_residents') IS NOT NULL AND
                 to_regclass('public.maintenance_vendors') IS NOT NULL AND
                 to_regclass('public.maintenance_orders') IS NOT NULL AND
-                to_regclass('public.maintenance_order_events') IS NOT NULL"""))
+                to_regclass('public.maintenance_order_events') IS NOT NULL AND
+                to_regclass('public.structural_design_v2_records') IS NOT NULL"""))
             schema_ready = bool(checks.scalar_one())
     except Exception as exc:
         raise HTTPException(status_code=503,detail="Database is not ready") from exc

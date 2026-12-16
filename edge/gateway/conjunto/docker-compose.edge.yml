@@ -1,16 +1,20 @@
 # Fragmento para fusionar en el docker-compose.yml de la raíz.
-# Requiere que exista el servicio `ai` (Bloque 2).
+# Requiere el servicio `ai`, credenciales MQTT y PKI bajo secrets/mosquitto/.
 services:
   mosquitto:
-    image: eclipse-mosquitto:2.0
+    image: eclipse-mosquitto@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9
     ports:
-      - "1883:1883"
-      - "9001:9001"
+      - "127.0.0.1:8883:8883"
+    environment:
+      EDGE_MQTT_USERNAME: ${EDGE_MQTT_USERNAME:?required}
+      EDGE_MQTT_PASSWORD: ${EDGE_MQTT_PASSWORD:?required}
     volumes:
       - ./infra/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./infra/mosquitto/acl:/mosquitto/config/acl:ro
+      - ./secrets/mosquitto:/mosquitto/config/secrets:ro
       - mosquitto-data:/mosquitto/data
     healthcheck:
-      test: ["CMD", "mosquitto_sub", "-t", "$$SYS/broker/uptime", "-C", "1", "-W", "2"]
+      test: ["CMD-SHELL", "mosquitto_sub -h 127.0.0.1 -p 8883 --cafile /mosquitto/config/secrets/ca.crt -u $$EDGE_MQTT_USERNAME -P $$EDGE_MQTT_PASSWORD -t '$$SYS/broker/uptime' -C 1 -W 2"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -21,8 +25,12 @@ services:
       dockerfile: Dockerfile
     environment:
       EDGE__MQTT_HOST: mosquitto
-      EDGE__MQTT_PORT: "1883"
+      EDGE__MQTT_PORT: "8883"
       EDGE__MQTT_TOPIC: "conjunto/+/events"
+      EDGE__MQTT_USERNAME: ${EDGE_MQTT_USERNAME:?required}
+      EDGE__MQTT_PASSWORD: ${EDGE_MQTT_PASSWORD:?required}
+      EDGE__MQTT_USE_TLS: "true"
+      EDGE__MQTT_CA_FILE: /run/secrets/ca.crt
       EDGE__FORWARD_URL: "http://ai:8000/analyze/reception"
       EDGE__BUFFER_PATH: "/data/edge-events.db"
       EDGE__HEALTH_PORT: "8080"
@@ -36,6 +44,7 @@ services:
         condition: service_started
     volumes:
       - edge-data:/data
+      - ./secrets/mosquitto/ca.crt:/run/secrets/ca.crt:ro
 
 volumes:
   mosquitto-data:

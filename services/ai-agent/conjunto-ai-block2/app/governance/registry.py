@@ -107,6 +107,34 @@ CONTRACTS = {
         frozenset({"create_incident", "dispatch_drone"}),
         frozenset({"execute", "send", "close"}),
     ),
+    AgentName.CAD_DRAWING_ANALYST: AgentContract(
+        AgentName.CAD_DRAWING_ANALYST,
+        "inventariar evidencia del archivo CAD sin alterar el original",
+        frozenset(),
+        frozenset(),
+        frozenset({"create_draft", "export_ifc"}),
+    ),
+    AgentName.BIM_ARCH_STRUCTURE: AgentContract(
+        AgentName.BIM_ARCH_STRUCTURE,
+        "proponer candidatos arquitectónicos y estructurales con trazabilidad",
+        frozenset(),
+        frozenset(),
+        frozenset({"create_draft", "export_ifc"}),
+    ),
+    AgentName.BIM_MEP: AgentContract(
+        AgentName.BIM_MEP,
+        "identificar evidencia MEP y sus vacíos sin dimensionar ni diseñar redes",
+        frozenset(),
+        frozenset(),
+        frozenset({"create_draft", "export_ifc"}),
+    ),
+    AgentName.BIM_SITE: AgentContract(
+        AgentName.BIM_SITE,
+        "identificar evidencia de sitio y amenidades sin inventar geometría",
+        frozenset(),
+        frozenset(),
+        frozenset({"create_draft", "export_ifc"}),
+    ),
 }
 
 

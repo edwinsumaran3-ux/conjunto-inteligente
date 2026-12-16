@@ -20,6 +20,10 @@ class AgentName(StrEnum):
     REPORTING = "reporting"
     COMPLIANCE = "compliance"
     SURVEILLANCE_ADVISOR = "surveillance_advisor"
+    CAD_DRAWING_ANALYST = "cad_drawing_analyst"
+    BIM_ARCH_STRUCTURE = "bim_arch_structure"
+    BIM_MEP = "bim_mep"
+    BIM_SITE = "bim_site"
 
 
 class MemoryRecord(BaseModel):
@@ -46,6 +50,11 @@ class AgentExecution(BaseModel):
     input_hash: str = Field(min_length=64, max_length=64)
     status: str = Field(pattern="^(accepted|completed|rejected|failed|awaiting_human)$")
     requires_human_review: bool
+    professional_validation_required: bool = True
+    professional_validation_status: str = Field(
+        default="PENDING_PROFESSIONAL_VALIDATION",
+        pattern="^(DRAFT|PENDING_PROFESSIONAL_VALIDATION|UNDER_PROFESSIONAL_REVIEW|VALIDATED|VALIDATED_WITH_CONDITIONS|REJECTED|SUPERSEDED)$",
+    )
     policy_reason: str = Field(min_length=1, max_length=1000)
     tool_calls: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

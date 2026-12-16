@@ -5,13 +5,14 @@ import { PlatformModule, WorkspaceView } from './PlatformModules';
 import './styles/dashboard.css';
 
 type DashboardData = { overview: TwinOverview; anomalies: TwinAnomaly[] };
-const workspaceNavigation: { id: WorkspaceView; label: string; icon: 'home' | 'building' | 'bell' | 'grid' | 'spark' }[] = [
+const workspaceNavigation: { id: WorkspaceView; label: string; icon: 'home' | 'building' | 'bell' | 'grid' | 'spark' | 'chart' }[] = [
   { id: 'overview', label: 'Centro de mando', icon: 'home' },
   { id: 'assets', label: 'Activos y espacios', icon: 'building' },
   { id: 'signals', label: 'Sensores y señales', icon: 'grid' },
   { id: 'models', label: 'Modelos IFC', icon: 'building' },
   { id: 'maintenance', label: 'Mantenimiento', icon: 'bell' },
   { id: 'intelligence', label: 'Diagnóstico', icon: 'spark' },
+  { id: 'reports', label: 'Informes de proyecto', icon: 'chart' },
 ];
 const workspaceTitles: Record<WorkspaceView, string> = {
   overview: 'Centro de mando',
@@ -20,6 +21,7 @@ const workspaceTitles: Record<WorkspaceView, string> = {
   models: 'Modelos IFC',
   maintenance: 'Mantenimiento',
   intelligence: 'Diagnóstico',
+  reports: 'Informes de proyecto',
 };
 
 const numberFormat = new Intl.NumberFormat('es-MX');
@@ -56,7 +58,7 @@ function errorText(error: unknown): string {
   return 'Ocurrió un error inesperado al cargar el centro de mando.';
 }
 
-function Icon({ name }: { name: 'home' | 'building' | 'bell' | 'grid' | 'arrow' | 'refresh' | 'logout' | 'check' | 'spark' }) {
+function Icon({ name }: { name: 'home' | 'building' | 'bell' | 'grid' | 'arrow' | 'refresh' | 'logout' | 'check' | 'spark' | 'chart' }) {
   const common = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const };
   const paths: Record<typeof name, ReactNode> = {
     home: <><path {...common} d="m3 10 9-7 9 7" /><path {...common} d="M5 9v11h14V9M9 20v-6h6v6" /></>,
@@ -68,6 +70,7 @@ function Icon({ name }: { name: 'home' | 'building' | 'bell' | 'grid' | 'arrow' 
     logout: <><path {...common} d="M10 17l5-5-5-5M15 12H3" /><path {...common} d="M12 3h7a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-7" /></>,
     check: <><path {...common} d="m5 12 4 4L19 6" /></>,
     spark: <><path {...common} d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3Z" /><path {...common} d="m19 14 .9 2.1L22 17l-2.1.9L19 20l-.9-2.1L16 17l2.1-.9L19 14Z" /></>,
+    chart: <><path {...common} d="M4 20V4m0 16h17" /><path {...common} d="M8 16v-5m5 5V7m5 9v-8" /></>,
   };
 
   return <svg aria-hidden="true" viewBox="0 0 24 24" className="icon">{paths[name]}</svg>;

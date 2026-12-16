@@ -37,11 +37,15 @@ class AgentGovernance:
             agent=contract.name,
             action=action,
             input_hash=hashlib.sha256(normalized).hexdigest(),
-            status="awaiting_human"
-            if action in contract.human_required_actions
-            else "accepted",
-            requires_human_review=action in contract.human_required_actions,
-            policy_reason="Agent-specific contract + global tool policy evaluated; consequential actions remain human-gated.",
+            status="awaiting_human",
+            requires_human_review=True,
+            professional_validation_required=True,
+            professional_validation_status="PENDING_PROFESSIONAL_VALIDATION",
+            policy_reason=(
+                "Agent-specific contract and global professional-validation policy evaluated. "
+                "The deliverable remains pending until a competent professional validates "
+                "its exact version and documented scope."
+            ),
         )
 
     def authorize_tool(

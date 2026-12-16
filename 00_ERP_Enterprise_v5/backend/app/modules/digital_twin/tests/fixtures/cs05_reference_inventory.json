@@ -1,0 +1,33 @@
+{
+  "status": "diagnostic_only",
+  "contractual_golden_accepted": false,
+  "note": "The user confirmed the CS-05 IFC and workbook are incomplete. These hashes and counts identify test inputs only; they are not quantity references, a complete scope, or professional acceptance.",
+  "source_ifc": {
+    "filename": "Casa_CS05.ifc",
+    "sha256": "1d7086f035f29c1c93455c5b6e5640f455b23b8ecf040dbe1a386296b1fc4267",
+    "schema": "IFC4",
+    "products_with_representation": 137,
+    "products_with_qto": 0,
+    "takeoff_products_in_scope": 120,
+    "geometry_fallback_products": 115,
+    "geometry_warning_count": 26
+  },
+  "source_workbook": {
+    "filename": "Presupuesto_Casa_CS05.xlsx",
+    "sha256": "ab31ac65d44e6301ebd0b4a698f36be053399d9101532714ff733006ff2b41ca",
+    "status": "incomplete_user_supplied_input"
+  },
+  "platform_generated_ifc": {
+    "filename": "cs_05-bim-pro-integrated.ifc",
+    "sha256": "bce294240d2a72fa5be19552aa6e27c22c96840f6e247b25883f44a829d722f2",
+    "schema": "IFC4",
+    "products_in_scope": 543,
+    "products_with_representation": 534,
+    "products_with_qto": 534,
+    "quantity_records": 1596,
+    "duplicate_global_id_values": 119,
+    "products_with_duplicate_global_id": 238,
+    "converter_version": "DXF→BIM Pro 2.0.0",
+    "provenance": "Historical BIM Pro output supplied in the local CS-05 revision folder; diagnostic smoke test only, not the current converter build"
+  }
+}

@@ -41,6 +41,10 @@ def register(req: Register):
 @router.post("/predict")
 def predict(req: Predict):
     try:
-        return runtime.predict(model_key=req.model_key, inputs=req.inputs)
+        result = runtime.predict(model_key=req.model_key, inputs=req.inputs)
+        result["professional_validation_required"] = True
+        result["professional_validation_status"] = "PENDING_PROFESSIONAL_VALIDATION"
+        result["result_state"] = "DRAFT"
+        return result
     except NeuralRuntimeError as e:
         raise HTTPException(409, detail=str(e))

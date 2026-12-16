@@ -1,6 +1,6 @@
 services:
   mosquitto:
-    image: eclipse-mosquitto:2.0
+    image: eclipse-mosquitto@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9
     restart: unless-stopped
     ports:
       - "8883:8883"
@@ -9,6 +9,7 @@ services:
       EDGE_MQTT_PASSWORD: ${EDGE_MQTT_PASSWORD:?required}
     volumes:
       - ./infra/mosquitto/mosquitto.prod.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./infra/mosquitto/acl:/mosquitto/config/acl:ro
       - ./secrets/mosquitto:/mosquitto/config/secrets:ro
       - mosquitto-data:/mosquitto/data
     healthcheck:

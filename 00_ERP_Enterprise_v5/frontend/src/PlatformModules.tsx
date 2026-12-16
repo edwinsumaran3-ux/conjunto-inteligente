@@ -18,9 +18,10 @@ import {
   TwinPoint,
   VendorWrite,
 } from './api';
+import { ConstructionReportsModule } from './ConstructionReports';
 import './styles/platformModules.css';
 
-export type WorkspaceView = 'overview' | 'assets' | 'signals' | 'models' | 'maintenance' | 'intelligence';
+export type WorkspaceView = 'overview' | 'assets' | 'signals' | 'models' | 'maintenance' | 'intelligence' | 'reports';
 
 const numberFormat = new Intl.NumberFormat('es-MX');
 const dateFormat = new Intl.DateTimeFormat('es-MX', { dateStyle: 'medium', timeStyle: 'short' });
@@ -31,6 +32,7 @@ const pages: Record<Exclude<WorkspaceView, 'overview'>, { eyebrow: string; title
   models: { eyebrow: 'OPENBIM · CDE', title: 'Modelos y documentos IFC', description: 'Consulta las versiones importadas y continúa la carga o revisión desde el visor BIM existente.' },
   maintenance: { eyebrow: 'OPERACIÓN Y MANTENIMIENTO', title: 'Órdenes e incidencias', description: 'Registra solicitudes y consulta órdenes operativas; las aprobaciones y transiciones se validan en el ERP.' },
   intelligence: { eyebrow: 'DIAGNÓSTICO ASISTIDO', title: 'Análisis y dependencias', description: 'Explora el contexto de diagnóstico disponible sin confundir correlaciones con causas demostradas.' },
+  reports: { eyebrow: 'INFORMES DE PROYECTO', title: 'Informe de proyecto y avance', description: 'Genera informes actuales a partir de los datos registrados y revisa la cobertura de información.' },
 };
 
 function messageFrom(error: unknown): string {
@@ -946,6 +948,7 @@ function IntelligenceModule({ bimHref }: { bimHref: string }) {
 }
 
 export function PlatformModule({ view, api, bimHref, pendingRequests }: { view: Exclude<WorkspaceView, 'overview'>; api: DashboardApi; bimHref: string; pendingRequests: number }) {
+  if (view === 'reports') return <ConstructionReportsModule api={api} />;
   if (view === 'assets') return <AssetsModule api={api} bimHref={bimHref} />;
   if (view === 'signals') return <SignalsModule api={api} bimHref={bimHref} />;
   if (view === 'models') return <ModelsModule api={api} bimHref={bimHref} />;

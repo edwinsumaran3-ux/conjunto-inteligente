@@ -88,3 +88,45 @@ def build_hypotheses(features: Sequence[dict]) -> tuple[DiagnosticHypothesis, ..
     add("ELECTRICAL_THERMAL_STRESS",("power","temperature"),("Inspect electrical loading and cooling path.","Verify protection settings and thermal rise."))
     add("ENVIRONMENTAL_CONTROL_DRIFT",("humidity","temperature"),("Inspect HVAC/control loop response.","Verify sensor calibration before control intervention."))
     return tuple(sorted(out,key=lambda h:h.confidence,reverse=True)[:8])
+
+
+def lagged_causality_evidence(
+    cause: Sequence[float],
+    effect: Sequence[float],
+    max_lag: int = 3,
+) -> dict:
+    """Measure temporal association only; this is not proof of physical causality."""
+    if len(cause) != len(effect) or len(cause) < 8:
+        raise ValueError("CAUSAL_SERIES_REQUIRES_EQUAL_SERIES")
+    if max_lag < 1 or max_lag >= len(cause) - 2:
+        raise ValueError("INVALID_MAX_LAG")
+
+    def correlation(a: Sequence[float], b: Sequence[float]) -> float:
+        if len(a) != len(b) or len(a) < 2:
+            return 0.0
+        am = sum(a) / len(a)
+        bm = sum(b) / len(b)
+        da = [v - am for v in a]
+        db = [v - bm for v in b]
+        denominator = (sum(v * v for v in da) * sum(v * v for v in db)) ** 0.5
+        if denominator == 0:
+            return 0.0
+        return sum(x * y for x, y in zip(da, db)) / denominator
+
+    candidates = []
+    for lag in range(1, max_lag + 1):
+        score = correlation(cause[:-lag], effect[lag:])
+        candidates.append((abs(score), lag, score))
+
+    absolute, lag, signed = max(candidates, key=lambda item: item[0])
+    sample_count = len(cause) - lag
+    evidence_strength = min(1.0, absolute * (sample_count ** 0.5 / 10.0))
+    return {
+        "claim_level": "temporal_association_only",
+        "best_lag_samples": lag,
+        "correlation": round(signed, 6),
+        "absolute_correlation": round(absolute, 6),
+        "evidence_strength": round(evidence_strength, 6),
+        "sample_count": sample_count,
+        "causal_certainty": False,
+    }

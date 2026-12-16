@@ -1,0 +1,14 @@
+services:
+  bim:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      BIM_DB_URL: sqlite+aiosqlite:////data/bim.db
+      BIM_OUTPUT_DIR: /data/dxf
+      BIM_JWT_SECRET: ${BIM_JWT_SECRET:?definir}
+      BIM_ED25519_PRIVATE_KEY_PATH: /data/keys/ed25519.key
+      BIM_ED25519_PUBLIC_KEY_PATH: /data/keys/ed25519.pub
+    volumes:
+      - bim-data:/data
+volumes:
+  bim-data:

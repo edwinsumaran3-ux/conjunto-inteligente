@@ -50,7 +50,7 @@ services:
   # =======================================================
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: conjunto-postgres
     restart: unless-stopped
     environment:
@@ -75,7 +75,7 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   redis:
-    image: redis:7-alpine
+    image: redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: conjunto-redis
     restart: unless-stopped
     command: >
@@ -101,7 +101,7 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   rabbitmq:
-    image: rabbitmq:3.13-management-alpine
+    image: rabbitmq@sha256:606d8c0d6b3c18d1da9afc53bc7cdb2a8d5486df91b5a9830e9e07626c9ae281
     container_name: conjunto-rabbitmq
     restart: unless-stopped
     environment:
@@ -126,7 +126,7 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   minio:
-    image: minio/minio:latest
+    image: ${MINIO_IMAGE:?Set MINIO_IMAGE to a verified immutable image digest}
     container_name: conjunto-minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
@@ -154,18 +154,23 @@ services:
   # =======================================================
 
   mosquitto:
-    image: eclipse-mosquitto:2.0
+    image: eclipse-mosquitto@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9
     container_name: conjunto-mosquitto
     restart: unless-stopped
     ports:
-      - "${MQTT_PORT}:1883"
-      - "${MQTT_WS_PORT}:9001"
+      - "127.0.0.1:${MQTT_PORT}:8883"
+    environment:
+      MQTT_USER: ${MQTT_USER:?required}
+      MQTT_PASSWORD: ${MQTT_PASSWORD:?required}
     volumes:
       - ./infra/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ${MQTT_PASSWORD_FILE:?required}:/mosquitto/config/passwd:ro
+      - ${MQTT_ACL_FILE:?required}:/mosquitto/config/acl:ro
+      - ${MQTT_TLS_DIR:?required}:/mosquitto/config/tls:ro
       - mosquitto-data:/mosquitto/data
     networks: [edge, core]
     healthcheck:
-      test: ["CMD-SHELL", "mosquitto_sub -h localhost -t '$$SYS/broker/uptime' -C 1 -W 2 || exit 1"]
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 8883 --cafile /mosquitto/config/tls/ca.crt -u $$MQTT_USER -P $$MQTT_PASSWORD -t '$$SYS/broker/uptime' -C 1 -W 2 || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 6
@@ -178,14 +183,17 @@ services:
     build:
       context: ./edge
       dockerfile: Dockerfile
-    image: conjunto/edge-gateway:latest
     container_name: conjunto-edge
     restart: unless-stopped
     environment:
       EDGE__MQTT_HOST: mosquitto
-      EDGE__MQTT_PORT: "1883"
+      EDGE__MQTT_PORT: "8883"
       EDGE__MQTT_TOPIC: "conjunto/+/events"
       EDGE__MQTT_QOS: "1"
+      EDGE__MQTT_USERNAME: ${MQTT_USER:?required}
+      EDGE__MQTT_PASSWORD: ${MQTT_PASSWORD:?required}
+      EDGE__MQTT_USE_TLS: "true"
+      EDGE__MQTT_CA_FILE: /etc/mqtt/tls/ca.crt
       EDGE__MQTT_CLIENT_ID: "edge-gateway-01"
       EDGE__FORWARD_URL: "http://ai:8000/analyze/reception"
       EDGE__BUFFER_PATH: "/data/edge-events.db"
@@ -199,6 +207,7 @@ services:
       - "${EDGE_HEALTH_PORT}:8080"
     volumes:
       - edge-data:/data
+      - ${MQTT_TLS_DIR:?required}:/etc/mqtt/tls:ro
     networks: [edge, core]
     depends_on:
       mosquitto:
@@ -223,7 +232,6 @@ services:
     build:
       context: .
       dockerfile: src/Api/ConjuntoInteligente.Api/Dockerfile
-    image: conjunto/api:latest
     container_name: conjunto-api
     restart: unless-stopped
     environment:
@@ -269,7 +277,6 @@ services:
     build:
       context: ./ai
       dockerfile: Dockerfile
-    image: conjunto/ai:latest
     container_name: conjunto-ai
     restart: unless-stopped
     environment:
@@ -307,7 +314,6 @@ services:
     build:
       context: ./legacy/powerbuilder-admin/bridge
       dockerfile: Dockerfile
-    image: conjunto/pb-bridge:latest
     container_name: conjunto-pb-bridge
     restart: unless-stopped
     environment:
@@ -338,7 +344,6 @@ services:
     build:
       context: ./frontend/web-admin
       dockerfile: Dockerfile
-    image: conjunto/web-admin:latest
     container_name: conjunto-web-admin
     restart: unless-stopped
     environment:
@@ -364,7 +369,7 @@ services:
   # =======================================================
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.108.0
+    image: otel/opentelemetry-collector-contrib@sha256:923eb1cfae32fe09676cfd74762b2b237349f2273888529594f6c6ffe1fb3d7e
     container_name: conjunto-otel
     restart: unless-stopped
     command: ["--config=/etc/otelcol/config.yaml"]
@@ -389,7 +394,7 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   prometheus:
-    image: prom/prometheus:v2.54.1
+    image: prom/prometheus@sha256:f6639335d34a77d9d9db382b92eeb7fc00934be8eae81dbc03b31cfe90411a94
     container_name: conjunto-prometheus
     restart: unless-stopped
     command:
@@ -416,7 +421,7 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   loki:
-    image: grafana/loki:3.1.1
+    image: grafana/loki@sha256:e689cc634841c937de4d7ea6157f17e29cf257d6a320f1c293ab18d46cfea986
     container_name: conjunto-loki
     restart: unless-stopped
     command: ["-config.file=/etc/loki/loki-config.yaml"]
@@ -437,7 +442,7 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   tempo:
-    image: grafana/tempo:2.6.1
+    image: grafana/tempo@sha256:ef4384fce6e8ad22b95b243d8fc165628cda655376fd50e7850536ad89d71d50
     container_name: conjunto-tempo
     restart: unless-stopped
     command: ["-config.file=/etc/tempo/tempo.yaml"]
@@ -460,7 +465,7 @@ services:
       options: { max-size: "10m", max-file: "3" }
 
   grafana:
-    image: grafana/grafana:11.2.2
+    image: grafana/grafana@sha256:d5133220d770aba5cb655147b619fa8770b90f41d8489a821d33b1cd34d16f89
     container_name: conjunto-grafana
     restart: unless-stopped
     environment:
@@ -499,7 +504,7 @@ services:
   # =======================================================
 
   adminer:
-    image: adminer:4.8.1
+    image: adminer@sha256:34d37131366c5aa84e1693dbed48593ed6f95fb450b576c1a7a59d3a9c9e8802
     container_name: conjunto-adminer
     restart: unless-stopped
     profiles: [tools]
@@ -511,7 +516,7 @@ services:
         condition: service_healthy
 
   mailhog:
-    image: mailhog/mailhog:v1.0.1
+    image: mailhog/mailhog@sha256:8d76a3d4ffa32a3661311944007a415332c4bb855657f4f6c57996405c009bea
     container_name: conjunto-mailhog
     restart: unless-stopped
     profiles: [tools]

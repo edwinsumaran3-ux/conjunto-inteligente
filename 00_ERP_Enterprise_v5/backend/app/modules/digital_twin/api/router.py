@@ -229,6 +229,17 @@ class TelemetryBatchIn(BaseModel):
     samples: list[TelemetrySampleIn] = Field(min_length=1,max_length=500)
 
 
+class ProtocolTelemetryNormalizeIn(BaseModel):
+    protocol: str = Field(min_length=1,max_length=32)
+    value: float = Field(allow_inf_nan=False)
+    unit: str|None = Field(default=None,max_length=40)
+    observed_at: datetime
+    source: str = Field(min_length=1,max_length=160)
+    source_message_id: str|None = Field(default=None,max_length=240)
+    source_quality: str = Field(default='GOOD',max_length=32)
+    metadata: dict = Field(default_factory=dict)
+
+
 class SimulatedDeviceIn(BaseModel):
     node_id: UUID
     profile_id: str = Field(min_length=1,max_length=80)
@@ -477,6 +488,25 @@ async def create_point(body:PointIn,auth:AuthContext=Depends(get_auth_context),s
         raise HTTPException(409,'point code already exists or violates a graph constraint') from exc
     await session.commit()
     return {'id':str(row),'status':'created'}
+
+@router.post('/telemetry/protocol/normalize')
+async def normalize_protocol_telemetry(body:ProtocolTelemetryNormalizeIn,auth:AuthContext=Depends(get_auth_context)):
+    from backend.app.modules.digital_twin.domain.protocol_adapters import normalize_protocol_sample
+    try:
+        normalized=normalize_protocol_sample(
+            protocol=body.protocol,
+            value=body.value,
+            unit=body.unit,
+            observed_at=body.observed_at,
+            source=body.source,
+            source_message_id=body.source_message_id,
+            source_quality=body.source_quality,
+            metadata=body.metadata,
+        )
+        normalized['observed_at']=normalized['observed_at'].isoformat()
+        return normalized
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
 
 @router.post('/telemetry/samples',status_code=201)
 async def ingest_operational_sample(body:TelemetrySampleIn,auth:AuthContext=Depends(get_auth_context),session:AsyncSession=Depends(get_tenant_session)):

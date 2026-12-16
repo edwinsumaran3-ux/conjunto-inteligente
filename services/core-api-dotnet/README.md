@@ -1,4 +1,4 @@
-# API central .NET 8
+# API central .NET 10
 
 Gateway HTTP para centralizar el acceso de clientes a la API ERP FastAPI existente.
 No mantiene un segundo modelo de datos: PostgreSQL, JWT, permisos, tenant y RLS

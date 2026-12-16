@@ -11,6 +11,10 @@
 **/*.p12
 **/*.pfx
 **/*.jks
+**/mosquitto/passwords
+**/mosquitto/passwd
+**/mosquitto/tls/
+**/secrets/mosquitto/
 
 # Local Python environments and caches
 .venv/
@@ -52,4 +56,5 @@ obj/
 # Editor and operating-system files
 .DS_Store
 Thumbs.db
-.vscode/
+.vscode/*
+!.vscode/settings.json

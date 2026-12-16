@@ -1,0 +1,6 @@
+global: {scrape_interval: 15s}
+scrape_configs:
+  - job_name: platform
+    static_configs:
+      - targets: [structural:8000, mep:8000, bim-authoring:8000, openbim:8000,
+                  digital-twin:8000, ai-governance:8000, otel-collector:8889]

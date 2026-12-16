@@ -1,7 +1,7 @@
 // @vitest-environment node
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { createEquipmentProxyMeshes, fitCameraPose } from "./scene3d";
+import { createEquipmentProxyMeshes, fitCameraPose, ifcDisplayColor, ifcFacadeColor, interiorCameraViews } from "./scene3d";
 
 const identity = { globalId: "pump-guid", expressID: 7, name: "Bomba B1", ifcType: "IFCPUMP" };
 
@@ -16,6 +16,14 @@ function unionBounds(meshes: THREE.Mesh[]) {
 }
 
 describe("representación 3D paramétrica de activos IFC", () => {
+  it("mantiene la fachada IFC blanca y permite cambiar su color sin alterar otras clases", () => {
+    const white = new THREE.Color(0xffffff);
+    expect(ifcDisplayColor("IFCWALL", white).getHex()).toBe(0xffffff);
+    expect(ifcFacadeColor("IFCWALLSTANDARDCASE", white, 0xf0d0b0).getHex()).toBe(0xf0d0b0);
+    expect(ifcFacadeColor("IFCFURNISHINGELEMENT", white, 0xf0d0b0).getHex()).not.toBe(0xf0d0b0);
+    expect(ifcDisplayColor("IFCFURNISHINGELEMENT", new THREE.Color(0xfafafa)).getHex()).toBe(0xfafafa);
+  });
+
   it("mantiene una distancia de encuadre válida al enfocar un activo", () => {
     const pose = fitCameraPose(new THREE.Vector3(18, 14, 18), new THREE.Vector3(5, 4.5, -4), bounds(2, 1, 1));
     expect(pose.target.toArray()).toEqual([1, 0.5, 0.5]);
@@ -56,5 +64,37 @@ describe("representación 3D paramétrica de activos IFC", () => {
 
   it("no genera proxies para otras clases IFC", () => {
     expect(createEquipmentProxyMeshes({ ...identity, ifcType: "IFCWALL" }, bounds(2, 1, 1))).toEqual([]);
+  });
+});
+
+describe("cámaras interiores a partir de geometría IfcSpace", () => {
+  it("propone vistas en las esquinas interiores de un espacio con volumen válido", () => {
+    const space = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 3), new THREE.MeshBasicMaterial());
+    space.position.set(1, 0, 2);
+    space.userData = { ifcType: "IFCSPACE", expressID: 22 };
+
+    const views = interiorCameraViews([space]);
+
+    expect(views).toHaveLength(4);
+    for (const view of views) {
+      expect(view.position.y).toBeCloseTo(0.1);
+      expect(view.position.x).toBeGreaterThan(-1);
+      expect(view.position.x).toBeLessThan(3);
+      expect(view.position.z).toBeGreaterThan(0.5);
+      expect(view.position.z).toBeLessThan(3.5);
+      expect(view.target.x).toBeCloseTo(1);
+      expect(view.target.y).toBeCloseTo(0.1);
+      expect(view.target.z).toBeCloseTo(2);
+    }
+  });
+
+  it("no ofrece cámaras para clases distintas ni espacios sin altura navegable", () => {
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 3), new THREE.MeshBasicMaterial());
+    wall.userData = { ifcType: "IFCWALL", expressID: 23 };
+    const shallowSpace = new THREE.Mesh(new THREE.BoxGeometry(4, 1.8, 3), new THREE.MeshBasicMaterial());
+    shallowSpace.userData = { ifcType: "IFCSPACE", expressID: 24 };
+
+    expect(interiorCameraViews([wall])).toEqual([]);
+    expect(interiorCameraViews([shallowSpace])).toEqual([]);
   });
 });

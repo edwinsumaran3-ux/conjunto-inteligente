@@ -13,11 +13,4 @@ def require_operator(x_operator_token: str | None = Header(default=None)) -> str
 
 
 def read_guard(x_operator_token: str | None = Header(default=None)) -> str:
-    """Protege los GET sensibles (aprobaciones, journal, registro de equipo) cuando REQUIRE_AUTH_FOR_READS=true.
-
-    Por defecto está desactivado para no romper el dashboard actual, que consulta sin token.
-    En producción debe activarse (y el dashboard enviar X-Operator-Token).
-    """
-    if os.getenv('REQUIRE_AUTH_FOR_READS', 'false').lower() not in ('1', 'true', 'yes'):
-        return 'anonymous'
     return require_operator(x_operator_token)

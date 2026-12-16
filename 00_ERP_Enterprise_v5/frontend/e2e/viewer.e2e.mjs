@@ -28,14 +28,23 @@ try {
   ok((await page.evaluate(() => document.getElementById("pill-critical").textContent)).includes("—"), "sin sesión no inventa cifras de alertas");
   await shot("01_sin_sesion");
 
-  console.log("2) Inicio de sesión real desde la interfaz");
+  console.log("2) Sesión compartida desde el Centro de Mando");
+  const sharedToken = await api("POST", "/auth/login", null, { email: EMAIL, password: PWD, tenant_id: TENANT }).then((r) => r.access_token);
+  await page.goto(`${BASE}/`, { waitUntil: "networkidle0" });
+  await page.evaluate((session) => sessionStorage.setItem("ci.auth-session", JSON.stringify(session)), { token: sharedToken, tenantId: TENANT, email: EMAIL });
+  await page.goto(`${BASE}/bim/?e2e=1`, { waitUntil: "networkidle0" }); await page.evaluate(() => window.__bim.ready);
+  await waitFor(() => window.__bim.stats().connected, "validación automática de la sesión compartida");
+  ok((await page.evaluate(() => document.getElementById("conn-label").textContent)) === "Conectado", "el visor reconoce la sesión compartida");
+  await shot("02_sesion_compartida");
+
+  console.log("3) Inicio de sesión real desde la interfaz");
   await page.click("#conn-toggle"); await page.type("#tenant", TENANT); await page.type("#email", EMAIL); await page.type("#pwd", PWD); await page.click("#login");
   await waitFor(() => document.getElementById("n-critical").textContent !== "—" && window.__bim.stats().health > 0, "KPIs y mapa de salud tras el login");
   await idle(); ok((await page.evaluate(() => document.getElementById("conn-label").textContent)) === "Conectado", "estado «Conectado»"); ok((await page.evaluate(() => document.getElementById("pwd").value)) === "", "la contraseña no queda en el DOM");
   const pills = await page.evaluate(() => [...document.querySelectorAll(".status-pill b")].map((e) => e.textContent)); ok(Number(pills[0]) >= 2 && Number(pills[1]) + Number(pills[2]) >= 1, `pastillas reales (sensores/alertas/críticas) = ${pills.join("/")}`);
   const tint = await page.evaluate(([p, t]) => ({ pump: window.__bim.viewer.byGlobal.get(p)[0].userData.tint, tank: window.__bim.viewer.byGlobal.get(t)[0].userData.tint }), [PUMP, TANK]);
   ok(tint.pump === 0xe5484d, "la bomba (anomalía alta) se tiñe de ROJO por su salud real"); ok(tint.tank === 0x2fbf71, "el tanque (sano) se tiñe de VERDE");
-  await shot("02_conectado");
+  await shot("03_conectado");
 
   console.log("3) Rayos X + clic sobre la bomba en el 3D");
   await page.click('[data-act="xray"]'); ok((await stats()).xray === true, "modo rayos X activo");

@@ -31,3 +31,5 @@ def test_consequential_actions_require_human():
         payload={"amount": 100},
     )
     assert execution.requires_human_review is True
+    assert execution.professional_validation_required is True
+    assert execution.professional_validation_status == "PENDING_PROFESSIONAL_VALIDATION"

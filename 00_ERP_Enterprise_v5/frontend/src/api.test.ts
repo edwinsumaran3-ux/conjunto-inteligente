@@ -221,6 +221,51 @@ describe('DashboardApi', () => {
     expect(new Headers(fetchMock.mock.calls[7][1]?.headers).get('Authorization')).toBe('Bearer session-token');
   });
 
+  it('loads a tenant or model-scoped construction report without caching', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ scope: 'modelo_bim', models: [] }), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const api = new DashboardApi('', 'session-token');
+
+    await expect(api.constructionReport('model-1')).resolves.toMatchObject({ scope: 'modelo_bim' });
+    const [url, options] = fetchMock.mock.calls[0];
+    const requestUrl = new URL(String(url), 'http://localhost');
+    expect(requestUrl.pathname).toBe('/api/v1/reports/construction');
+    expect(requestUrl.searchParams.get('model_version_id')).toBe('model-1');
+    expect(options?.cache).toBe('no-store');
+    expect(new Headers(options?.headers).get('Authorization')).toBe('Bearer session-token');
+  });
+
+  it('downloads fresh proposal, detail, and Excel reports as authenticated blobs', async () => {
+    const html = '<!doctype html><title>Reporte</title>';
+    const details = '<!doctype html><title>Detalle</title>';
+    const xlsx = new Uint8Array([80, 75, 3, 4]);
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(html, { status: 200 }))
+      .mockResolvedValueOnce(new Response(details, { status: 200 }))
+      .mockResolvedValueOnce(new Response(xlsx, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const api = new DashboardApi('', 'session-token');
+
+    await expect((await api.downloadConstructionReport('html')).text()).resolves.toContain('Reporte');
+    await expect((await api.downloadConstructionReport('details')).text()).resolves.toContain('Detalle');
+    const downloadedXlsx = await api.downloadConstructionReport('xlsx', 'model-1');
+    expect((await downloadedXlsx.arrayBuffer()).byteLength).toBe(4);
+    const requests = fetchMock.mock.calls.map(([url, options]) => ({
+      url: new URL(String(url), 'http://localhost'),
+      options,
+    }));
+    expect(requests.map(({ url }) => url.pathname)).toEqual([
+      '/api/v1/reports/construction/download.html',
+      '/api/v1/reports/construction/download-details.html',
+      '/api/v1/reports/construction/download.xlsx',
+    ]);
+    expect(requests[2].url.searchParams.get('model_version_id')).toBe('model-1');
+    expect(requests.every(({ options }) => options?.cache === 'no-store')).toBe(true);
+    expect(requests.every(({ options }) => new Headers(options?.headers).get('Authorization') === 'Bearer session-token')).toBe(true);
+  });
+
   it('shows a safe message when the API fails', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify({ error: { code: 'INTERNAL_ERROR', message: 'database password exposed' } }), { status: 500 }),

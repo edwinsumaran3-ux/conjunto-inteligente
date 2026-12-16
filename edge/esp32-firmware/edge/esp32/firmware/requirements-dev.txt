@@ -1,1 +1,2 @@
-platformio==6.1.18
+platformio==6.2.0
+pip-audit==2.10.1
