@@ -12,6 +12,8 @@ concurrency:
 jobs:
   erp-python:
     runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: backend
     defaults:
       run:
         working-directory: 00_ERP_Enterprise_v5
@@ -25,7 +27,7 @@ jobs:
       - run: python -m pip install --require-hashes -r requirements-ci.lock
       - run: pip-audit --local
       - run: python -m compileall -q backend agents
-      - run: pytest -q
+      - run: pytest -q --import-mode=importlib
 
   erp-postgres-integration:
     runs-on: ubuntu-latest
