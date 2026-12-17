@@ -25,6 +25,29 @@ def _number(value: Any) -> Decimal | None:
     return Decimal(str(value)) if value is not None else None
 
 
+def _scope_coverage_rows(coverage: dict[str, Any] | None) -> list[tuple[str, str, int, int, int, str]]:
+    if not coverage:
+        return []
+    rows = []
+    for opening in (coverage.get("openings") or {}).values():
+        rows.append((
+            str(opening.get("label") or "Abertura"),
+            str(opening.get("status") or "UNKNOWN"),
+            int(opening.get("element_count") or 0),
+            0, 0, "No aplica",
+        ))
+    for system in (coverage.get("systems") or {}).values():
+        rows.append((
+            str(system.get("label") or "Sistema"),
+            str(system.get("status") or "UNKNOWN"),
+            int(system.get("system_count") or 0),
+            int(system.get("conceptual_system_count") or 0),
+            int(system.get("component_count") or 0),
+            "No" if not system.get("control_ready") else "Sí",
+        ))
+    return rows
+
+
 def build_takeoff_workbook(
     run: dict[str, Any],
     quantities: list[dict[str, Any]],
@@ -32,7 +55,9 @@ def build_takeoff_workbook(
     budget_lines: list[dict[str, Any]] | None = None,
     cs05_inventory: dict[str, Any] | None = None,
 ) -> bytes:
-    if budget_lines is not None:
+    budget_summary = (run.get("summary") or {}).get("budget") or {}
+    is_generic_budget = budget_summary.get("proposal_type") == "IFC_QUANTITY_CATALOG_MATCH"
+    if budget_lines is not None and not is_generic_budget:
         if cs05_inventory is None:
             raise ValueError("CS-05 budget reports require the source IFC inventory")
         return _build_cs05_template_workbook(
@@ -641,6 +666,7 @@ def _populate_cs05_alerts(
     run_id = str(run.get("id") or "")
     input_hash = str(run.get("input_sha256") or "")
     scope_gaps = ", ".join(budget_summary.get("scope_gaps") or []) or "ninguna registrada"
+    coverage = budget_summary.get("scope_coverage") or {}
     alerts: list[tuple[str, str, str]] = [
         (
             "OK", "Trazabilidad IFC",
@@ -675,6 +701,13 @@ def _populate_cs05_alerts(
             "Este presupuesto es preliminar y no sustituye el diseño, la revisión ni la aprobación del ingeniero responsable.",
         ),
     ]
+    for label, status, count, conceptual, components, control in _scope_coverage_rows(coverage):
+        alerts.append((
+            "ATENCIÓN" if status not in {"MODELED", "MODELED_REQUIRES_REVIEW"} else "OK",
+            f"Cobertura IFC · {label}",
+            f"Estado: {status} · elementos/sistemas: {count} · conceptuales: {conceptual} · "
+            f"componentes: {components} · control operativo: {control}.",
+        ))
     if spaces_without_geometry:
         alerts.append((
             "ATENCIÓN",
@@ -709,10 +742,15 @@ def _add_budget_sheets(workbook: Any, budget_lines: list[dict[str, Any]], run: d
 
     budget = workbook.create_sheet("Presupuesto")
     budget_summary = (run.get("summary") or {}).get("budget") or {}
+    is_generic_budget = budget_summary.get("proposal_type") == "IFC_QUANTITY_CATALOG_MATCH"
     rates = budget_summary.get("aiu_rates") or {}
+    default_rate = "0" if is_generic_budget else "0.08"
     scope_complete = budget_summary.get("scope_complete")
     scope_gaps = ", ".join(budget_summary.get("scope_gaps") or []) or "ninguna registrada"
-    budget.append(["PRESUPUESTO DIAGNÓSTICO CS-05 — trazable por run"])
+    budget.append([
+        "PRESUPUESTO PRELIMINAR IFC — costos directos"
+        if is_generic_budget else "PRESUPUESTO DIAGNÓSTICO CS-05 — trazable por run",
+    ])
     budget.merge_cells("A1:AA1")
     budget["A1"].font = Font(bold=True, size=16, color="FFFFFF")
     budget["A1"].fill = PatternFill("solid", fgColor="17365D")
@@ -845,13 +883,16 @@ def _add_budget_sheets(workbook: Any, budget_lines: list[dict[str, Any]], run: d
     budget.sheet_view.showGridLines = False
 
     assumptions = workbook.create_sheet("Supuestos")
-    assumptions.append(["Supuestos de costos e impuestos — reglas propuestas"])
-    assumptions.append(["Administración", float(rates.get("administration", "0.08"))])
-    assumptions.append(["Imprevistos", float(rates.get("contingency", "0.03"))])
-    assumptions.append(["Utilidad", float(rates.get("profit", "0.05"))])
     assumptions.append([
-        budget_summary.get("tax_label", "IVA sobre utilidad"),
-        float(rates.get("iva", "0.19")),
+        "Costos directos IFC; impuestos e indirectos no incluidos"
+        if is_generic_budget else "Supuestos de costos e impuestos — reglas propuestas",
+    ])
+    assumptions.append(["Administración", float(rates.get("administration", default_rate))])
+    assumptions.append(["Imprevistos", float(rates.get("contingency", "0" if is_generic_budget else "0.03"))])
+    assumptions.append(["Utilidad", float(rates.get("profit", "0" if is_generic_budget else "0.05"))])
+    assumptions.append([
+        budget_summary.get("tax_label", "Impuestos no incluidos" if is_generic_budget else "IVA sobre utilidad"),
+        float(rates.get("iva", "0" if is_generic_budget else "0.19")),
     ])
     assumptions.append(["Sello", "VALIDACIÓN PENDIENTE — reglas no aprobadas"])
     assumptions.append(["Precios de catálogo", "Incluyen impuesto cuando la fuente indica INCLUDED; consultar columna de tratamiento fiscal"])
@@ -870,6 +911,35 @@ def _add_budget_sheets(workbook: Any, budget_lines: list[dict[str, Any]], run: d
         for row in sheet.iter_rows():
             for cell in row:
                 cell.alignment = Alignment(vertical="top", wrap_text=cell.column in {2, 3, 5, 20, 21, 22, 25, 26, 27})
+    coverage = budget_summary.get("scope_coverage") or {}
+    coverage_rows = _scope_coverage_rows(coverage)
+    if coverage_rows:
+        coverage_sheet = workbook.create_sheet("Cobertura IFC")
+        coverage_sheet.append([
+            f"Cobertura requerida · perfil {coverage.get('profile', 'IFC_MODEL_SCOPE')}",
+        ])
+        coverage_sheet.append([
+            "Disciplina / alcance", "Estado", "Elementos / sistemas",
+            "Sistemas conceptuales", "Componentes IFC", "Control operativo",
+        ])
+        for row in coverage_rows:
+            coverage_sheet.append(row)
+        coverage_sheet.append([
+            "Nota", "Una propuesta conceptual no representa una red física ni habilita telemetría o control.",
+            None, None, None, None,
+        ])
+        for cell in coverage_sheet[2]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="17365D")
+        coverage_sheet.freeze_panes = "A3"
+        coverage_sheet.auto_filter.ref = f"A2:F{2 + len(coverage_rows)}"
+        coverage_sheet.column_dimensions["A"].width = 34
+        coverage_sheet.column_dimensions["B"].width = 32
+        for column in ("C", "D", "E", "F"):
+            coverage_sheet.column_dimensions[column].width = 24
+        for row in coverage_sheet.iter_rows():
+            for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
 
 
 def build_takeoff_html(
@@ -911,11 +981,20 @@ def build_takeoff_html(
     budget_sections = ""
     if budget_lines is not None:
         budget_summary = (run.get("summary") or {}).get("budget") or {}
+        is_generic_budget = budget_summary.get("proposal_type") == "IFC_QUANTITY_CATALOG_MATCH"
         currency = escape(str(budget_summary.get("currency", "COP")))
         country_code = str(budget_summary.get("country_code", "CO"))
-        scenario_label = escape(str(budget_summary.get("cost_summary_label", "Costo preliminar con AIU")))
-        tax_label = escape(str(budget_summary.get("tax_label", "IVA sobre utilidad")))
+        scenario_label = escape(str(budget_summary.get(
+            "cost_summary_label",
+            "Costo directo (impuestos e indirectos no incluidos)"
+            if is_generic_budget else "Costo preliminar con AIU",
+        )))
+        tax_label = escape(str(budget_summary.get(
+            "tax_label", "Impuestos no incluidos" if is_generic_budget else "IVA sobre utilidad",
+        )))
         budget_title = (
+            "Presupuesto preliminar IFC por cantidades — costos directos"
+            if is_generic_budget else
             "Presupuesto diagnóstico CS-05 — no contractual"
             if country_code == "CO"
             else "Presupuesto preliminar Perú — recetas paramétricas no normativas"
@@ -993,12 +1072,58 @@ def build_takeoff_html(
                 ))
                 + "</tr>"
             )
-        average_scenario = (budget_summary.get("scenarios") or {}).get("average") or {}
+        if is_generic_budget:
+            scenario_values = (
+                ("Mínimo", budget_summary.get("priced_subtotal_min")),
+                ("Promedio", budget_summary.get("priced_subtotal_average")),
+                ("Máximo", budget_summary.get("priced_subtotal_max")),
+            )
+            scenario_table = (
+                f"<h3>{scenario_label} — {currency}</h3><div class=\"scroll\"><table>"
+                "<thead><tr><th>Escenario</th><th>Costo directo tasado</th><th>Moneda</th></tr></thead><tbody>"
+                + "".join(
+                    "<tr>" + "".join(
+                        f"<td>{escape(str(value if value is not None else ''))}</td>"
+                        for value in (label, amount, currency)
+                    ) + "</tr>"
+                    for label, amount in scenario_values
+                )
+                + "</tbody></table></div>"
+            )
+            average_total = budget_summary.get("priced_subtotal_average")
+            average_per_m2 = None
+        else:
+            scenario_table = f"""
+<h3>Escenarios {scenario_label} — {currency}</h3><div class="scroll"><table><thead><tr>
+<th>Escenario</th><th>Directo</th><th>Administración</th><th>Imprevistos</th>
+<th>Utilidad</th><th>{tax_label}</th><th>Total</th><th>Total/m²</th><th>Moneda</th>
+</tr></thead><tbody>{''.join(scenario_rows)}</tbody></table></div>"""
+            average_scenario = (budget_summary.get("scenarios") or {}).get("average") or {}
+            average_total = average_scenario.get("total")
+            average_per_m2 = average_scenario.get("total_per_m2")
         catalog_share = budget_summary.get("catalog_share_percent", "0")
         estimated_share = budget_summary.get("estimated_share_percent", "0")
         built_area = budget_summary.get("built_area_m2")
         scope_complete = budget_summary.get("scope_complete")
         scope_gaps = ", ".join(budget_summary.get("scope_gaps") or []) or "ninguna registrada"
+        coverage_rows = _scope_coverage_rows(budget_summary.get("scope_coverage"))
+        coverage_table = ""
+        if coverage_rows:
+            coverage_table = (
+                "<h3>Cobertura BIM, puertas, ventanas y disciplinas</h3>"
+                "<div class=\"scroll\"><table><thead><tr>"
+                "<th>Disciplina / alcance</th><th>Estado</th><th>Elementos / sistemas</th>"
+                "<th>Conceptuales</th><th>Componentes IFC</th><th>Control operativo</th>"
+                "</tr></thead><tbody>"
+                + "".join(
+                    "<tr>" + "".join(
+                        f"<td>{escape(str(value))}</td>" for value in row
+                    ) + "</tr>"
+                    for row in coverage_rows
+                )
+                + "</tbody></table></div>"
+                "<p>Una propuesta conceptual no representa una red física ni habilita telemetría o control.</p>"
+            )
         budget_sections = f"""
 <section><h2>{escape(budget_title)}</h2>
 <div class="banner">Ruleset propuesto: {escape(str(budget_summary.get('ruleset_status', 'proposed')))}.
@@ -1011,13 +1136,11 @@ Un presupuesto con precios asociados no significa que el modelo tenga todas las 
 estimado {escape(str(estimated_share))}%. Valores de catálogo usan el rango conservado de la observación;
 tratamiento fiscal se identifica por línea.</p>
 <p>Área construida usada: {escape(str(built_area or 'no disponible'))} m² ·
-costo promedio ({scenario_label}): {escape(str(average_scenario.get('total') or 'no disponible'))} {currency} ·
-costo promedio por m²: {escape(str(average_scenario.get('total_per_m2') or 'no disponible'))} {currency}/m².</p>
+costo promedio ({scenario_label}): {escape(str(average_total or 'no disponible'))} {currency} ·
+costo promedio por m²: {escape(str(average_per_m2 or 'no disponible'))} {currency}/m².</p>
 <div class="scroll">{svg}</div>
-<h3>Escenarios {scenario_label} — {currency}</h3><div class="scroll"><table><thead><tr>
-<th>Escenario</th><th>Directo</th><th>Administración</th><th>Imprevistos</th>
-<th>Utilidad</th><th>{tax_label}</th><th>Total</th><th>Total/m²</th><th>Moneda</th>
-</tr></thead><tbody>{''.join(scenario_rows)}</tbody></table></div>
+{coverage_table}
+{scenario_table}
 <h3>Partidas, precios y trazabilidad</h3><div class="scroll"><table><thead><tr>
 <th>Ítem</th><th>Capítulo</th><th>Partida</th><th>Código</th><th>Producto</th>
 <th>Fuente precio</th><th>Tipo</th><th>Unidad</th><th>Cant. obra</th><th>Desperdicio</th>

@@ -1,6 +1,15 @@
 /** Cliente tipado del API del gemelo digital. Sin dependencias; errores explícitos (nunca se tragan). */
 import { uncachedUrl } from "../../src/httpCache";
 
+export type ConversionCapabilityReason = "not_configured" | "unavailable" | "dwg_disabled" | "gpl_review_required" | null;
+
+export interface ConversionCapabilities {
+  converter_available: boolean;
+  dxf_to_ifc_enabled: boolean;
+  dwg_to_dxf_enabled: boolean;
+  reason: ConversionCapabilityReason;
+}
+
 export interface CadAgentReport {
   agent: string;
   label: string;
@@ -514,6 +523,9 @@ export class Api {
   importIfc(content: string, filename: string): Promise<IfcImportResult> {
     const key = filename.replace(/\.ifc$/i, "").slice(0, 60) || "modelo";
     return this.postJson<IfcImportResult>("/bim/ifc/import", { content, model_key: key, version: new Date().toISOString().slice(0, 19), materialize_nodes: true, filename });
+  }
+  conversionCapabilities(): Promise<ConversionCapabilities> {
+    return this.json<ConversionCapabilities>("/bim/conversion/capabilities");
   }
   convertDwg(file: File) {
     return this.req("/bim/dwg/convert", {

@@ -33,6 +33,15 @@ def _download_filename(filename: str) -> str:
     return f"{safe_stem or 'plano'}.dxf"
 
 
+def _converter_is_healthy(url: str) -> bool:
+    try:
+        with urlopen(f"{url}/health", timeout=2) as response:
+            return response.status == 200 and response.read(16).strip() == b"ok"
+    except (TimeoutError, URLError, OSError, ValueError) as exc:
+        logger.warning("CAD converter health check failed: %s", type(exc).__name__)
+        return False
+
+
 async def _read_limited_body(request: Request) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length:
@@ -70,6 +79,43 @@ def _post_to_converter(url: str, token: str, content: bytes) -> tuple[bytes, int
             raise ValueError("El DXF convertido supera el límite de 100 MiB.")
         warning_count = int(response.headers.get("X-Conversion-Warnings", "0"))
         return dxf, warning_count
+
+
+@router.get("/conversion/capabilities", dependencies=[Depends(get_auth_context)])
+async def conversion_capabilities() -> dict[str, bool | str | None]:
+    converter_url = os.getenv("DWG_CONVERTER_URL", "").rstrip("/")
+    converter_token = os.getenv("DWG_CONVERTER_TOKEN", "")
+    if not converter_url or not converter_token:
+        return {
+            "converter_available": False,
+            "dxf_to_ifc_enabled": False,
+            "dwg_to_dxf_enabled": False,
+            "reason": "not_configured",
+        }
+
+    converter_available = await asyncio.to_thread(_converter_is_healthy, converter_url)
+    if not converter_available:
+        return {
+            "converter_available": False,
+            "dxf_to_ifc_enabled": False,
+            "dwg_to_dxf_enabled": False,
+            "reason": "unavailable",
+        }
+
+    dwg_enabled = _enabled(os.getenv("DWG_CONVERSION_ENABLED"))
+    gpl_reviewed = _enabled(os.getenv("DWG_CONVERSION_GPL_REVIEWED"))
+    reason = None
+    if not dwg_enabled:
+        reason = "dwg_disabled"
+    elif not gpl_reviewed:
+        reason = "gpl_review_required"
+
+    return {
+        "converter_available": True,
+        "dxf_to_ifc_enabled": True,
+        "dwg_to_dxf_enabled": dwg_enabled and gpl_reviewed,
+        "reason": reason,
+    }
 
 
 @router.post("/dwg/convert", dependencies=[Depends(get_auth_context)])

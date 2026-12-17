@@ -13,6 +13,8 @@ from typing import Any
 
 import yaml
 
+from .ifc_scope_coverage import build_ifc_scope_coverage
+
 _RULESET_DIR = Path(__file__).resolve().parents[1] / "rulesets"
 _RULESET_PATH = _RULESET_DIR / "cs05-diagnostic-v1.yml"
 _COMPLEMENTS_PATH = _RULESET_DIR / "cs05-complementary-prices-v1.csv"
@@ -829,6 +831,12 @@ def calculate_cs05_budget(
 
     add("13 Remate", "Aseo y limpieza final", "REF-LIMPIEZA", built_area, "Área construida = Firme PB + entrepisos", source_rows=ground_floor + intermediate)
 
+    scope_model = None
+    if Path(ifc_path).is_file():
+        import ifcopenshell
+
+        scope_model = ifcopenshell.open(str(ifc_path))
+    scope_coverage = build_ifc_scope_coverage(scope_model, features)
     scope_gaps = []
     if not columns:
         scope_gaps.append("STRUCTURAL_COLUMNS_NOT_MODELLED")
@@ -860,6 +868,13 @@ def calculate_cs05_budget(
             "code": "roof_system_unspecified",
             "detail": "La geometría de cubierta no contiene material, fijaciones, soporte ni drenaje; la partida queda sin precio.",
         })
+    for gap in scope_coverage["gaps"]:
+        scope_gaps.append(gap)
+        builder.alerts.append({
+            "code": f"ifc_scope_{gap.lower()}",
+            "detail": f"Brecha de alcance IFC: {gap}.",
+        })
+    scope_gaps = list(dict.fromkeys(scope_gaps))
     summary = _budget_summary(builder.lines, builder.alerts, ruleset, built_area)
     summary["lot_area_m2"] = lot_area
     summary["lot_area_source"] = (
@@ -873,6 +888,7 @@ def calculate_cs05_budget(
     }
     summary["scope_complete"] = not scope_gaps
     summary["scope_gaps"] = scope_gaps
+    summary["scope_coverage"] = scope_coverage
     if summary["estimated_share_percent"] > Decimal("50"):
         builder.alerts.append({
             "code": "estimated_cost_share_over_50_percent",

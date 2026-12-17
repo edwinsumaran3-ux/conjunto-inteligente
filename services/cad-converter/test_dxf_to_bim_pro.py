@@ -7,6 +7,7 @@ from pathlib import Path
 
 import ezdxf
 import ifcopenshell
+import ifcopenshell.util.element
 from ifcopenshell.validate import json_logger, validate, validate_guid
 
 from dxf_to_bim_pro import (
@@ -818,6 +819,14 @@ class DxfToBimProTests(unittest.TestCase):
             self.assertGreater(len(model.by_type("IfcSpace")), 0)
             self.assertGreater(len(model.by_type("IfcSensor")), 0)
             self.assertEqual(len(result["sensors"]), len(result["spaces"]) * 3)
+            mep_systems = model.by_type("IfcDistributionSystem")
+            self.assertEqual(len(mep_systems), 5)
+            self.assertEqual(len(result["mep_system_proposals"]), 5)
+            for system in mep_systems:
+                proposal = ifcopenshell.util.element.get_psets(system)["Pset_BIMPro_ConceptualSystem"]
+                self.assertEqual(proposal["Status"], "CONCEPTUAL_PENDING_REVIEW")
+                self.assertFalse(proposal["ControlReady"])
+                self.assertFalse(system.IsGroupedBy)
             wall = model.by_type("IfcWall")[0]
             body_item = wall.Representation.Representations[0].Items[0]
             style_item = next(item for item in model.by_type("IfcStyledItem") if item.Item == body_item)

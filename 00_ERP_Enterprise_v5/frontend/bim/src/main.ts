@@ -3,7 +3,8 @@ import * as THREE from "three";
 import { IfcAPI } from "web-ifc";
 import { openIfc } from "./ifcGeometry";
 import { MEP_DISCIPLINES, MEP_LAYER_COLORS, MepLayer, MepNetwork, summarizeMepLayers } from "./mep";
-import { Api, ApiError, CadAgentAnalysis, ConstructionMaterial, DxfPreflightReport, DxfRoofConfiguration, DxfToIfcConversion, DxfUnitOverride, DxfUnitSelection, DxfUnitSelectionMode, IfcImportResult, MaterialSelection, StructuralDesignDraft, StructuralDesignRequest, StructuralDesignSummary, StructuralReadinessReport } from "./api";
+import { Api, ApiError, CadAgentAnalysis, ConstructionMaterial, ConversionCapabilities, DxfPreflightReport, DxfRoofConfiguration, DxfToIfcConversion, DxfUnitOverride, DxfUnitSelection, DxfUnitSelectionMode, IfcImportResult, MaterialSelection, StructuralDesignDraft, StructuralDesignRequest, StructuralDesignSummary, StructuralReadinessReport } from "./api";
+import { cadConversionAvailability } from "./conversionAvailability";
 import { renderSanitationReportHtml } from "./sanitationReport";
 import { Viewer, PickInfo } from "./scene3d";
 import { buildSpatialTree, readPsets, TreeNode, countElements, Pset } from "./spatial";
@@ -30,6 +31,8 @@ let poller: LivePoller | null = null;
 let authFailureNotified = false;
 let loginPending = false;
 let sessionValidated = false;
+let conversionCapabilities: ConversionCapabilities | null = null;
+let conversionCapabilitiesError: string | null = null;
 let activeTakeoff: { modelVersionId: string; runId: string } | null = null;
 let activeStructuralDesign: StructuralDesignDraft | null = null;
 const authAttempts = new AuthAttemptGate();
@@ -44,6 +47,8 @@ function fail(e: unknown) {
     clearAuthSession(failedToken || undefined);
     api.token = "";
     sessionValidated = false;
+    conversionCapabilities = null;
+    conversionCapabilitiesError = null;
     $<HTMLInputElement>("tok").value = "";
     setSessionUi();
     $("conn-panel").hidden = false;
@@ -86,6 +91,24 @@ let selectedDxfUnitOverride: DxfUnitSelection = "auto";
 let selectedDxfRoofConfiguration: DxfRoofConfiguration = "none";
 let autoCadProcessingAttemptedFor: File | null = null;
 let cadProcessingInProgress = false;
+function cadAvailability(file: File) {
+  return cadConversionAvailability(file.name, connected(), conversionCapabilities, conversionCapabilitiesError);
+}
+async function refreshConversionCapabilities(isCurrent: () => boolean = () => true) {
+  conversionCapabilities = null;
+  conversionCapabilitiesError = null;
+  try {
+    const result = await api.conversionCapabilities();
+    if (!isCurrent()) return;
+    conversionCapabilities = result;
+  } catch (error) {
+    if (!isCurrent()) return;
+    conversionCapabilitiesError = error instanceof Error ? error.message : String(error);
+    console.error(error);
+  }
+  updateCadConversionButton();
+  if (selectedCadFile) renderSelectedCadAvailability(selectedCadFile);
+}
 function readDxfUnitOverride(): DxfUnitSelection {
   const value = $<HTMLSelectElement>("cad-units").value;
   if (value === "auto" || value === "header" || value === "m" || value === "mm") return value;
@@ -105,11 +128,16 @@ function updateCadConversionButton() {
   const button = $<HTMLButtonElement>("convert-dwg");
   if (!button) return;
   button.hidden = !selectedCadFile;
-  button.disabled = !connected() || cadProcessingInProgress;
+  const availability = selectedCadFile ? cadAvailability(selectedCadFile) : null;
+  button.disabled = !availability?.enabled || cadProcessingInProgress;
   button.textContent = cadProcessingInProgress
     ? "Procesando CAD…"
-    : /\.dwg$/i.test(selectedCadFile?.name ?? "") ? "Reintentar DWG → análisis" : "Reintentar análisis DXF";
-  button.title = connected() ? "Reintenta el procesamiento local del archivo CAD." : "Inicia sesión para procesar el archivo CAD.";
+    : availability?.enabled
+      ? /\.dwg$/i.test(selectedCadFile?.name ?? "") ? "Reintentar DWG → análisis" : "Reintentar análisis DXF"
+      : "Conversión no disponible";
+  button.title = availability?.enabled
+    ? "Reintenta el procesamiento CAD."
+    : availability?.message ?? "Selecciona un archivo CAD.";
 }
 function setSessionUi() {
   const demo = $<HTMLSelectElement>("mv").value === "community";
@@ -150,6 +178,8 @@ async function connect(candidateToken = $<HTMLInputElement>("tok").value.trim(),
     await kpis();
     if (!isCurrent()) return;
     sessionValidated = true;
+    await refreshConversionCapabilities(isCurrent);
+    if (!isCurrent()) return;
     const previous = readAuthSession();
     saveAuthSession({
       token: candidateToken,
@@ -254,6 +284,42 @@ function showCommunityDemo() {
   setMsg("DEMO local: conjunto residencial paramétrico. Personas, vehículos, cámaras y señales son simulados.");
 }
 
+function renderSelectedCadAvailability(cadFile: File) {
+  const isDwg = /\.dwg$/i.test(cadFile.name);
+  const availability = cadAvailability(cadFile);
+  $("import-title").textContent = availability.enabled
+    ? isDwg ? "DWG seleccionado · conversión y análisis automáticos" : "DXF seleccionado · análisis automático"
+    : isDwg
+      ? `DWG seleccionado · ${connected() ? "conversión no disponible" : "disponibilidad por verificar"}`
+      : `DXF seleccionado · ${connected() ? "conversión no disponible" : "disponibilidad por verificar"}`;
+  $("import-description").textContent = availability.enabled
+    ? isDwg
+      ? "El DWG pasa a DXF y después a un borrador IFC4 3D. El resultado requiere revisión humana."
+      : "El DXF se convierte en un borrador IFC4 3D y se abre en el visor. El resultado requiere revisión humana."
+    : availability.message;
+  $("cad-file-label").textContent = `Archivo seleccionado: ${cadFile.name}`;
+  $("cad-conversion-notice").textContent = availability.enabled
+    ? isDwg
+      ? "El DWG se convierte a DXF, se genera IFC4 3D y se registra como borrador."
+      : "El DXF se convierte a IFC4 3D y se abre en el visor."
+    : availability.message;
+  if (availability.enabled) {
+    if (selectedDxfUnitOverride === "auto") {
+      $("cad-conversion-notice").textContent += " Las unidades se evaluarán con cotas y evidencia del DXF; solo se inferirán automáticamente si la evidencia es fuerte.";
+    } else if (selectedDxfUnitOverride !== "header") {
+      $("cad-conversion-notice").textContent += ` Escala manual para este archivo: 1 unidad = 1 ${selectedDxfUnitOverride}.`;
+    }
+    if (selectedDxfRoofConfiguration === "residential-slabs-015" || selectedDxfRoofConfiguration === "residential-slabs-015-pitched") {
+      $("cad-conversion-notice").textContent += selectedDxfRoofConfiguration === "residential-slabs-015-pitched"
+        ? " Se proponen losas entre niveles de 0,15 m y cubierta a dos aguas; sistema, dimensiones y refuerzo requieren validación."
+        : " Se generarán losas provisionales de 0,15 m; diseño, especificaciones y refuerzo quedan pendientes.";
+    } else if (selectedDxfRoofConfiguration === "none") {
+      $("cad-conversion-notice").textContent += " No se inferirán losas ni cubierta.";
+    }
+  }
+  return availability;
+}
+
 function showImportStart(cadFile?: File) {
   selectedCadFile = cadFile ?? null;
   selectedDxfUnitOverride = cadFile ? readDxfUnitOverride() : "auto";
@@ -269,39 +335,14 @@ function showImportStart(cadFile?: File) {
   $("cad-preflight-results").hidden = true;
   if (cadFile) {
     const isDwg = /\.dwg$/i.test(cadFile.name);
-    $("import-title").textContent = isDwg ? "DWG seleccionado · conversión y análisis automáticos" : "DXF seleccionado · análisis automático";
-    $("import-description").textContent = isDwg
-      ? "Con sesión iniciada, el DWG pasa a DXF y después a un borrador IFC4 3D. El resultado requiere revisión humana."
-      : "Con sesión iniciada, el DXF se convierte en un borrador IFC4 3D y se abre automáticamente. El resultado requiere revisión humana.";
-    $("cad-file-label").textContent = `Archivo seleccionado: ${cadFile.name}`;
-    $("cad-conversion-notice").textContent = isDwg
-      ? connected()
-        ? "El DWG se convierte a DXF, se genera IFC4 3D y se registra como borrador."
-        : "Al iniciar sesión, el DWG se convertirá a DXF y se generará un IFC4 3D."
-      : connected()
-        ? "El DXF se convierte a IFC4 3D y se abre en el visor."
-        : "Al iniciar sesión, el DXF se convertirá a IFC4 3D y se abrirá en el visor.";
-    if (selectedDxfUnitOverride === "auto") {
-      $("cad-conversion-notice").textContent += " Las unidades se evaluarán con cotas y evidencia del DXF; solo se inferirán automáticamente si la evidencia es fuerte.";
-    } else if (selectedDxfUnitOverride !== "header") {
-      $("cad-conversion-notice").textContent += ` Escala manual para este archivo: 1 unidad = 1 ${selectedDxfUnitOverride}.`;
-    }
-    if (selectedDxfRoofConfiguration === "residential-slabs-015" || selectedDxfRoofConfiguration === "residential-slabs-015-pitched") {
-      $("cad-conversion-notice").textContent += selectedDxfRoofConfiguration === "residential-slabs-015-pitched"
-        ? " Se proponen losas entre niveles de 0,15 m y cubierta a dos aguas; sistema, dimensiones y refuerzo requieren validación."
-        : " Se generarán losas provisionales de 0,15 m; diseño, especificaciones y refuerzo quedan pendientes.";
-    } else if (selectedDxfRoofConfiguration === "none") {
-      $("cad-conversion-notice").textContent += " No se inferirán losas ni cubierta.";
-    }
+    const availability = renderSelectedCadAvailability(cadFile);
     $("convert-dwg-status").textContent = "";
     updateCadConversionButton();
-    setMsg(connected()
-      ? `${isDwg ? "DWG" : "DXF"} recibido. Iniciando procesamiento automático…`
-      : `${isDwg ? "DWG" : "DXF"} recibido. Inicia sesión para iniciar el procesamiento automático.`);
+    setMsg(availability.enabled ? `${isDwg ? "DWG" : "DXF"} disponible. Iniciando procesamiento…` : availability.message);
     void autoProcessSelectedCad();
   } else {
     $("import-title").textContent = "Primero, selecciona tu archivo CAD";
-    $("import-description").textContent = "Inicia con un DWG o DXF. Con sesión iniciada, se crea un borrador IFC4 3D y se abre en el visor.";
+    $("import-description").textContent = "Selecciona un DXF o DWG para comprobar si la conversión está habilitada en este entorno.";
     setMsg("Carga un DWG/DXF para iniciar el flujo CAD→BIM, o selecciona un IFC si ya tienes el modelo.");
   }
 }
@@ -309,6 +350,12 @@ function showImportStart(cadFile?: File) {
 async function autoProcessSelectedCad() {
   const file = selectedCadFile;
   if (!file || !connected() || autoCadProcessingAttemptedFor === file) return;
+  const availability = cadAvailability(file);
+  if (!availability.enabled) {
+    $("convert-dwg-status").textContent = availability.message;
+    setMsg(availability.message);
+    return;
+  }
   autoCadProcessingAttemptedFor = file;
   await processSelectedCad();
 }
@@ -613,6 +660,13 @@ async function startImportedCs05DiagnosticTakeoff(
 async function processSelectedCad(force = false) {
   const file = selectedCadFile;
   if (!file || !connected() || cadProcessingInProgress || (!force && autoCadProcessingAttemptedFor !== file)) return;
+  const availability = cadAvailability(file);
+  if (!availability.enabled) {
+    $("convert-dwg-status").textContent = availability.message;
+    setMsg(availability.message);
+    updateCadConversionButton();
+    return;
+  }
   cadProcessingInProgress = true;
   updateCadConversionButton();
   const isDwg = /\.dwg$/i.test(file.name);
@@ -839,10 +893,24 @@ function renderMepLayers(network: MepNetwork) {
   layers.innerHTML = `<div class="mep-heading"><strong>Redes MEP</strong><span>${summary.systems} sistema(s) IFC</span></div>` +
     `<div class="mep-layer-list">${MEP_DISCIPLINES.map((layer) => {
       const count = summary.counts[layer], active = viewer.isMepLayerVisible(layer);
+        const systemCount = summary.systemCounts[layer];
+        const systems = network.systems.filter((system) => system.discipline === layer);
+        const conceptual = systems.some((system) => system.conceptual);
         const available = count > 0, pressed = available && active;
-        return `<button type="button" class="mep-toggle${pressed ? " active" : ""}" data-mep-layer="${layer}" aria-pressed="${pressed}" title="${names[layer]} · ${count} componente(s) asignado(s)" ${available ? "" : "disabled"}><i style="--mep-color:${color(MEP_LAYER_COLORS[layer])}"></i>${names[layer]}<small>${count}</small></button>`;
+        const status = count > 0
+          ? `${count} componente(s) · ${systemCount} sistema(s)`
+          : conceptual
+            ? `${systemCount} propuesta(s) · sin rutas`
+            : systemCount > 0
+              ? `${systemCount} sistema(s) · sin componentes`
+              : "Sin modelo IFC";
+        return `<button type="button" class="mep-toggle${pressed ? " active" : ""}" data-mep-layer="${layer}" aria-pressed="${pressed}" title="${names[layer]} · ${status}" ${available ? "" : "disabled"}><i style="--mep-color:${color(MEP_LAYER_COLORS[layer])}"></i>${names[layer]}<small>${status}</small></button>`;
     }).join("")}</div>` +
-    `<div class="mep-summary">${summary.systems ? `${summary.connections} conexión(es) IFC verificadas` : "El IFC no contiene sistemas MEP agrupados"}${summary.unclassified ? ` · ${summary.unclassified} equipo(s) sin sistema` : ""}</div>`;
+    `<div class="mep-summary">${summary.conceptualSystems
+      ? `${summary.conceptualSystems} propuesta(s) conceptual(es), sin geometría ni conexiones; no habilitan control.`
+      : summary.systems
+        ? `${summary.connections} conexión(es) IFC verificadas`
+        : "El IFC no contiene sistemas MEP agrupados"}${summary.unclassified ? ` · ${summary.unclassified} equipo(s) sin sistema` : ""}</div>`;
 }
 
 function renderStructuralReadiness(report: StructuralReadinessReport) {

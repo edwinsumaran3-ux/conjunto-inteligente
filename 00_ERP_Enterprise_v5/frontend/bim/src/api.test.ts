@@ -6,6 +6,23 @@ const mockFetch = (status: number, body: unknown) => vi.fn(async (_u: string, _i
 afterEach(() => vi.unstubAllGlobals());
 
 describe("cliente del API del gemelo", () => {
+  it("consulta las capacidades CAD del entorno con autenticación", async () => {
+    const f = mockFetch(200, {
+      converter_available: false,
+      dxf_to_ifc_enabled: false,
+      dwg_to_dxf_enabled: false,
+      reason: "not_configured",
+    });
+    vi.stubGlobal("fetch", f);
+
+    const result = await new Api("http://x", "tok").conversionCapabilities();
+
+    expect(new URL(f.mock.calls[0][0] as string).pathname).toBe("/api/v1/digital-twin/bim/conversion/capabilities");
+    expect(new Headers(f.mock.calls[0][1]?.headers).get("Authorization")).toBe("Bearer tok");
+    expect(result.reason).toBe("not_configured");
+    expect(result.dxf_to_ifc_enabled).toBe(false);
+  });
+
   it("envía el DWG en bruto al conversor experimental y conserva la respuesta DXF", async () => {
     const file = new File(["dwg-content"], "torre.dwg");
     const response = new Response("dxf-content", { status: 200, headers: { "X-Conversion-Warnings": "2" } });

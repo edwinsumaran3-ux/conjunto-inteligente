@@ -29,7 +29,7 @@
     <button id="report-html" class="btn ghost" title="Genera y descarga el informe detallado del modelo IFC seleccionado">Informe HTML</button>
     <button id="report-xlsx" class="btn ghost" title="Genera y descarga el Excel del modelo IFC seleccionado">Excel</button>
     <button id="up" class="btn primary" title="Cargar un IFC: se muestra y, con sesión, se importa al gemelo"><span data-ic="upload"></span>Cargar IFC</button>
-    <button id="up-cad" class="btn ghost" title="Seleccionar un DWG o DXF para iniciar el flujo CAD→BIM">Seleccionar CAD</button>
+    <button id="up-cad" class="btn ghost" title="Seleccionar DWG o DXF; la disponibilidad de conversión se verifica antes de enviar el archivo">Seleccionar CAD</button>
     <div class="conn">
       <button id="conn-toggle" class="btn ghost" aria-expanded="false" aria-controls="conn-panel"><span data-ic="plug"></span><span id="conn-label">Conexión</span></button>
       <div id="conn-panel" class="popover" hidden>
@@ -180,7 +180,7 @@
           </ul>
           <p class="agent-run-hint">Los agentes entregan análisis y propuestas trazables; no certifican ni inventan decisiones estructurales o MEP ausentes.</p>
         </section>
-        <p class="import-footnote">El conversor DWG→DXF requiere que el servicio privado esté activo y que hayas iniciado sesión. El conjunto de demostración está disponible en el selector superior.</p>
+        <p class="import-footnote">La disponibilidad DWG/DXF se verifica con el API y el servicio privado. Si no está habilitada, el archivo no se envía. El conjunto de demostración está disponible en el selector superior.</p>
         <button id="start-demo" class="import-demo" type="button">Ver conjunto residencial DEMO</button>
         <a class="import-demo" href="./casa-cs05-pro.html" target="_blank" rel="noopener">Abrir visor Pro Casa CS-05</a>
       </div>

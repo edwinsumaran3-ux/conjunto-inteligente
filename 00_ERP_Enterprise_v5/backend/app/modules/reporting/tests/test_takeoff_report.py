@@ -130,6 +130,56 @@ def test_peru_report_labels_currency_tax_and_direct_cost_scope():
     assert "IVA incluido" not in content
 
 
+def test_generic_budget_exports_detailed_ifc_scope_coverage():
+    run, quantities, comparisons = _sample()
+    run["summary"] = {
+        "budget": {
+            "proposal_type": "IFC_QUANTITY_CATALOG_MATCH",
+            "priced_subtotal_min": "80",
+            "priced_subtotal_average": "100",
+            "priced_subtotal_max": "120",
+            "scope_complete": False,
+            "scope_gaps": ["WINDOWS_NOT_MODELED", "GAS_SYSTEM_NOT_MODELED"],
+            "scope_coverage": {
+                "profile": "IFC_MODEL_SCOPE",
+                "openings": {
+                    "windows": {
+                        "label": "Ventanas",
+                        "status": "NOT_MODELED",
+                        "element_count": 0,
+                    },
+                },
+                "systems": {
+                    "gas": {
+                        "label": "Gas",
+                        "status": "NOT_MODELED",
+                        "system_count": 0,
+                        "conceptual_system_count": 0,
+                        "component_count": 0,
+                        "control_ready": False,
+                    },
+                },
+            },
+        },
+    }
+
+    workbook = load_workbook(BytesIO(build_takeoff_workbook(
+        run, quantities, comparisons, budget_lines=[],
+    )))
+
+    assert "Cobertura IFC" in workbook.sheetnames
+    assert workbook["Presupuesto"]["A1"].value == "PRESUPUESTO PRELIMINAR IFC — costos directos"
+    assert workbook["Supuestos"]["B2"].value == 0
+    coverage = workbook["Cobertura IFC"]
+    assert coverage["A3"].value == "Ventanas"
+    assert coverage["B4"].value == "NOT_MODELED"
+    assert coverage["F4"].value == "No"
+    html = build_takeoff_html(run, quantities, comparisons, budget_lines=[]).decode("utf-8")
+    assert "Presupuesto preliminar IFC por cantidades" in html
+    assert "Costo directo tasado" in html
+    assert "100" in html
+
+
 def test_cs05_budget_report_contains_live_cost_formulas_and_provenance():
     run, quantities, comparisons = _sample()
     run["costing_status"] = "DIAGNOSTIC_PROPOSED"
@@ -161,6 +211,23 @@ def test_cs05_budget_report_contains_live_cost_formulas_and_provenance():
                     "profit": "5",
                     "iva_on_profit": "0.95",
                     "total": "116.95",
+                },
+            },
+            "scope_coverage": {
+                "profile": "RESIDENTIAL_COLOMBIA_CONCEPTUAL",
+                "openings": {
+                    "doors": {"label": "Puertas", "status": "NOT_MODELED", "element_count": 0},
+                    "windows": {"label": "Ventanas", "status": "MODELED", "element_count": 1},
+                },
+                "systems": {
+                    "water": {
+                        "label": "Agua potable y sanitaria",
+                        "status": "CONCEPTUAL_ONLY",
+                        "system_count": 1,
+                        "conceptual_system_count": 1,
+                        "component_count": 0,
+                        "control_ready": False,
+                    },
                 },
             },
         },
@@ -288,6 +355,11 @@ def test_cs05_budget_report_contains_live_cost_formulas_and_provenance():
         for row in workbook["Alertas"].iter_rows()
     )
     assert workbook["Catalogo_usado"]["A5"].value == "CO-295"
+    assert any(
+        row[1].value == "Cobertura IFC · Agua potable y sanitaria"
+        and "CONCEPTUAL_ONLY" in row[2].value
+        for row in workbook["Alertas"].iter_rows()
+    )
     assert workbook["Catalogo_usado"]["A6"].value is None
     assert workbook["Excluidos"]["B5"].value == "Silla"
     assert not any(
@@ -318,3 +390,5 @@ def test_cs05_budget_report_contains_live_cost_formulas_and_provenance():
     assert "VALIDACIÓN PENDIENTE" in html
     assert "guid-1" in html
     assert "Costo promedio por capítulo" in html
+    assert "Cobertura BIM, puertas, ventanas y disciplinas" in html
+    assert "CONCEPTUAL_ONLY" in html

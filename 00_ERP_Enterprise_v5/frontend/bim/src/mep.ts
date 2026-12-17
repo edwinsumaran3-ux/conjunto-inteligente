@@ -14,10 +14,10 @@ export type MepLayer = (typeof MEP_DISCIPLINES)[number];
 export const MEP_LAYER_COLORS: Record<MepLayer, number> = { water: 0x47a9ff, gas: 0xffa15b, electrical: 0xffd166, hvac: 0x9b93ff, fire: 0xff646f };
 export interface MepMeshIdentity { expressID: number; globalId: string | null; ifcType: string; name: string | null; }
 export interface MepComponent extends MepMeshIdentity { discipline: MepDiscipline; systemExpressIDs: number[]; }
-export interface MepSystem { expressID: number; globalId: string | null; name: string; discipline: MepDiscipline; componentExpressIDs: number[]; }
+export interface MepSystem { expressID: number; globalId: string | null; name: string; discipline: MepDiscipline; componentExpressIDs: number[]; conceptual: boolean; }
 export interface MepConnection { fromExpressID: number; toExpressID: number; relation: "connects-elements" | "connects-ports"; }
 export interface MepNetwork { systems: MepSystem[]; components: MepComponent[]; connections: MepConnection[]; }
-export interface MepLayerSummary { counts: Record<MepLayer, number>; systems: number; connections: number; unclassified: number; }
+export interface MepLayerSummary { counts: Record<MepLayer, number>; systemCounts: Record<MepLayer, number>; systems: number; conceptualSystems: number; connections: number; unclassified: number; }
 
 interface IfcReader {
   GetLine(modelID: number, expressID: number): any;
@@ -47,22 +47,33 @@ const relationIDs = (api: IfcReader, modelID: number, type: number, includeInher
 export function classifyMepDiscipline(ifcType: string, descriptors: string[] = []): MepDiscipline {
   const type = ifcType.toUpperCase(), label = descriptors.join(" ").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   if (/\b(gas|fuel|combustible|naturalgas|lpg)\b/.test(label)) return "gas";
-  if (/\b(fire|sprinkler|fireprotection)\b/.test(label)) return "fire";
-  if (/\b(electric|electrical|power|lighting|cable|wire|communication|data|control)\b/.test(label) || /^IFC(CABLE|ELECTRIC|LIGHTING)/.test(type)) return "electrical";
-  if (/\b(hvac|ventilation|air|cooling|heating|refrigeration|duct)\b/.test(label) || /^IFC(DUCT|FAN|AIRTERMINAL)/.test(type)) return "hvac";
-  if (/\b(water|potable|domestic|plumbing|drain|wastewater|sewage|sanitary|hydronic)\b/.test(label)) return "water";
+  if (/\b(fire|sprinkler|fireprotection|incendio|incendios|proteccion|rociador)\b/.test(label)) return "fire";
+  if (/\b(electric|electrical|electricidad|electrico|power|lighting|iluminacion|cable|wire|communication|data|control)\b/.test(label) || /^IFC(CABLE|ELECTRIC|LIGHTING)/.test(type)) return "electrical";
+  if (/\b(hvac|ventilation|ventilacion|air|cooling|heating|refrigeration|duct|climatizacion)\b/.test(label) || /^IFC(DUCT|FAN|AIRTERMINAL)/.test(type)) return "hvac";
+  if (/\b(water|agua|potable|domestic|plumbing|plomeria|drain|desague|wastewater|sewage|sanitary|sanitario|hidrosanitario|hydronic)\b/.test(label)) return "water";
   if (/^IFCSANITARY/.test(type)) return "water";
   return "unknown";
 }
 
 export function summarizeMepLayers(network: MepNetwork): MepLayerSummary {
   const counts: Record<MepLayer, number> = { water: 0, gas: 0, electrical: 0, hvac: 0, fire: 0 };
+  const systemCounts: Record<MepLayer, number> = { water: 0, gas: 0, electrical: 0, hvac: 0, fire: 0 };
+  for (const system of network.systems) {
+    if (system.discipline !== "unknown") systemCounts[system.discipline]++;
+  }
   let unclassified = 0;
   for (const component of network.components) {
     if (component.discipline === "unknown" || component.systemExpressIDs.length === 0) { unclassified++; continue; }
     counts[component.discipline]++;
   }
-  return { counts, systems: network.systems.length, connections: network.connections.length, unclassified };
+  return {
+    counts,
+    systemCounts,
+    systems: network.systems.length,
+    conceptualSystems: network.systems.filter((system) => system.conceptual).length,
+    connections: network.connections.length,
+    unclassified,
+  };
 }
 
 export function extractMepNetwork(api: IfcAPI, modelID: number, meshes: readonly MepMeshIdentity[]): MepNetwork {
@@ -84,7 +95,8 @@ export function extractMepNetwork(api: IfcAPI, modelID: number, meshes: readonly
     if (!/^IFCDISTRIBUTION(SYSTEM|CIRCUIT)$/.test(type)) continue;
     const name = text(line?.LongName) || text(line?.Name) || text(line?.ObjectType) || type;
     const descriptors = [name, line?.Description, line?.ObjectType, line?.PredefinedType].map(text);
-    systems.set(systemID, { expressID: systemID, globalId: text(line?.GlobalId) || null, name, discipline: classifyMepDiscipline(type, descriptors), componentExpressIDs: [] });
+    const conceptual = descriptors.some((value) => /conceptual_pending_review|propuesta conceptual|conceptual only/i.test(value));
+    systems.set(systemID, { expressID: systemID, globalId: text(line?.GlobalId) || null, name, discipline: classifyMepDiscipline(type, descriptors), componentExpressIDs: [], conceptual });
   }
 
   for (const relationID of relationIDs(reader, modelID, IFCRELASSIGNSTOGROUP)) {
@@ -99,7 +111,7 @@ export function extractMepNetwork(api: IfcAPI, modelID: number, meshes: readonly
   for (const component of components.values()) {
     const disciplines = new Set(component.systemExpressIDs.map((id) => systems.get(id)?.discipline).filter((discipline): discipline is MepDiscipline => !!discipline && discipline !== "unknown"));
     if (disciplines.size === 1) component.discipline = [...disciplines][0];
-    else if (disciplines.size > 1) component.discipline = "unknown";
+    else component.discipline = "unknown";
   }
 
   const portOwners = new Map<number, number>();

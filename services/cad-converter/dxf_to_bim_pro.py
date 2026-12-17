@@ -54,6 +54,43 @@ ROOF_CONFIGURATIONS = {
     "residential-slabs-015-pitched",
     "none",
 }
+CONCEPTUAL_MEP_SYSTEMS = (
+    {
+        "discipline": "water",
+        "name": "Agua potable y sanitaria (Water Supply)",
+        "predefined_type": "WATERSUPPLY",
+        "proposal": "Separar conceptualmente agua potable y evacuación sanitaria.",
+        "missing_inputs": "Puntos, caudales, diámetros, pendientes, presión, materiales y conexión.",
+    },
+    {
+        "discipline": "gas",
+        "name": "Gas combustible (Gas)",
+        "predefined_type": "GAS",
+        "proposal": "Prever un sistema de gas solo donde el servicio y los equipos del proyecto lo requieran.",
+        "missing_inputs": "Equipos, consumo, trazado, ventilación, regulación, válvulas y pruebas.",
+    },
+    {
+        "discipline": "electrical",
+        "name": "Eléctrico e iluminación (Electrical)",
+        "predefined_type": "ELECTRICAL",
+        "proposal": "Separar conceptualmente acometida, tablero, alumbrado y tomacorrientes.",
+        "missing_inputs": "Cargas, circuitos, conductores, protecciones, canalizaciones y puntos.",
+    },
+    {
+        "discipline": "hvac",
+        "name": "Climatización y ventilación (HVAC)",
+        "predefined_type": "AIRCONDITIONING",
+        "proposal": "Evaluar ventilación y climatización según uso y zonas del proyecto.",
+        "missing_inputs": "Cargas térmicas, equipos, caudales, ductos, extracción y controles.",
+    },
+    {
+        "discipline": "fire",
+        "name": "Protección contra incendios (Fire Protection)",
+        "predefined_type": "FIREPROTECTION",
+        "proposal": "Reservar el alcance de detección y protección contra incendios para diseño especializado.",
+        "missing_inputs": "Ocupación, riesgo, estrategia, equipos, caudales, cobertura y aprobación.",
+    },
+)
 
 # ══════════════════════════════════════════════════════════════════
 # 1 · CONFIGURACIÓN SEMÁNTICA — edita estas reglas según tus capas DXF
@@ -2375,6 +2412,51 @@ class IFCBuilder:
         self.f.createIfcRelAggregates(self._new(), None, None, None,
                                       self.building, tuple(self.storeys.values()))
 
+    def add_conceptual_mep_systems(self):
+        systems = []
+        for definition in CONCEPTUAL_MEP_SYSTEMS:
+            system = self.f.createIfcDistributionSystem(
+                GlobalId=self._new(),
+                OwnerHistory=None,
+                Name="Propuesta conceptual — " + definition["name"],
+                Description="Alcance preliminar residencial Colombia; sin rutas ni componentes IFC.",
+                ObjectType="BIMPro_ConceptualSystem",
+                LongName=definition["name"],
+                PredefinedType=definition["predefined_type"],
+            )
+            self.pset(system, "Pset_BIMPro_ConceptualSystem", {
+                "Status": "CONCEPTUAL_PENDING_REVIEW",
+                "Profile": "RESIDENTIAL_COLOMBIA",
+                "Discipline": definition["discipline"],
+                "Proposal": definition["proposal"],
+                "GeometryStatus": "NO_ROUTE_GEOMETRY",
+                "ComponentCount": 0,
+                "ControlReady": False,
+                "RequiresProfessionalReview": True,
+                "MissingInputs": definition["missing_inputs"],
+            })
+            self.f.createIfcRelServicesBuildings(
+                GlobalId=self._new(),
+                OwnerHistory=None,
+                Name="Sistema conceptual del edificio",
+                Description="No representa diseño aprobado ni sistema conectado.",
+                RelatingSystem=system,
+                RelatedBuildings=(self.building,),
+            )
+            systems.append({
+                "discipline": definition["discipline"],
+                "name": definition["name"],
+                "express_id": int(system.id()),
+                "global_id": system.GlobalId,
+                "status": "CONCEPTUAL_PENDING_REVIEW",
+                "component_count": 0,
+                "routes_generated": False,
+                "control_ready": False,
+                "proposal": definition["proposal"],
+                "missing_inputs": definition["missing_inputs"],
+            })
+        return systems
+
     def _tessel(self, rec):
         """IfcTriangulatedFaceSet — geometría teselada moderna (IFC4)."""
         f = self.f
@@ -2569,6 +2651,7 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
         if st.name in used_storeys:
             b.add_storey(st)
     b.finalize_structure()
+    mep_system_proposals = b.add_conceptual_mep_systems()
 
     for rec in recs:
         el = b.add_element(rec)
@@ -2627,7 +2710,11 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
     b.contained()
     b.write(out_path)
     log.info("IFC escrito: %s (%.1f KB)", out_path, Path(out_path).stat().st_size / 1024)
-    return {"sensors": sensors_meta, "spaces": spaces}
+    return {
+        "sensors": sensors_meta,
+        "spaces": spaces,
+        "mep_system_proposals": mep_system_proposals,
+    }
 
 # ══════════════════════════════════════════════════════════════════
 # 6 · SERIALIZACIÓN PARA EL VISOR — geometría cuantizada + metadatos

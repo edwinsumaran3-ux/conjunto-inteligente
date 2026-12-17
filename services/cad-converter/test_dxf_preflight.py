@@ -119,10 +119,12 @@ class DxfPreflightTests(unittest.TestCase):
         )
 
         self.assertEqual(assessment["contract_budget_eligibility"], "NOT_READY")
-        self.assertEqual(assessment["unresolved"]["gap_count"], 7)
+        self.assertEqual(assessment["unresolved"]["gap_count"], 9)
         gap_ids = {gap["id"] for gap in assessment["unresolved"]["gaps"]}
         self.assertIn("STRUCTURAL_DISCIPLINE_NOT_EVIDENCED", gap_ids)
         self.assertIn("MEP_DISCIPLINE_NOT_EVIDENCED", gap_ids)
+        self.assertIn("DOORS_NOT_MODELED", gap_ids)
+        self.assertIn("WINDOWS_NOT_MODELED", gap_ids)
         self.assertIn("MARKET_PRICES_AND_COST_BUILDUP", gap_ids)
         cost_gap = next(
             gap for gap in assessment["unresolved"]["gaps"]
@@ -130,6 +132,40 @@ class DxfPreflightTests(unittest.TestCase):
         )
         self.assertEqual(cost_gap["status"], "NOT_RUN_FOR_THIS_CONVERSION")
         self.assertIn("catálogo de materiales y precios", cost_gap["finding"])
+
+    def test_sanitation_assessment_distinguishes_conceptual_mep_from_physical_networks(self):
+        preflight = {
+            "source": {"filename": "plan.dxf", "sha256": "a" * 64, "entity_count_modelspace": 10},
+            "discipline_coverage": {
+                "structure": {"status": "NOT_DETECTED"},
+                "mep": {"status": "NOT_DETECTED"},
+            },
+            "layer_analysis": {"ambiguous_entity_count": 0},
+        }
+        unit = {
+            "status": "AUTO_SELECTED_FROM_DIMENSION_EVIDENCE",
+            "selected_interpretation": "m",
+            "factor_to_meters": 1.0,
+            "selection_mode": "automatic",
+        }
+        proposal = {
+            "discipline": "water",
+            "name": "Agua potable y sanitaria",
+            "proposal": "Separar conceptualmente agua potable y evacuación sanitaria.",
+            "missing_inputs": "Puntos, caudales, diámetros y conexiones.",
+        }
+
+        assessment = build_sanitation_assessment(
+            preflight, [], {}, unit, "none",
+            {"element_count": 0, "material_specified_count": 0},
+            [proposal],
+        )
+
+        gaps = assessment["unresolved"]["gaps"]
+        mep_gap = next(gap for gap in gaps if gap["id"] == "MEP_WATER_DESIGN_REQUIRED")
+        self.assertEqual(mep_gap["status"], "CONCEPTUAL_PENDING_REVIEW")
+        self.assertIn("No se generaron rutas ni componentes físicos", mep_gap["finding"])
+        self.assertEqual(assessment["generated"]["mep_system_proposals"], [proposal])
 
 
 if __name__ == "__main__":
