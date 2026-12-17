@@ -26,7 +26,7 @@ function fakeIfcApi() {
     [303, { RelatingPort: { value: 50 }, RelatedPort: { value: 60 } }],
   ]);
   const names = new Map<number, string>([
-    [100, "IFCDISTRIBUTIONSYSTEM"], [101, "IFCDISTRIBUTIONCIRCUIT"], [102, "IFCDISTRIBUTIONSYSTEM"], [103, "IFCDISTRIBUTIONSYSTEM"], [104, "IFCDISTRIBUTIONSYSTEM"],
+    [100, "IfcDistributionSystem"], [101, "IfcDistributionCircuit"], [102, "IfcDistributionSystem"], [103, "IfcDistributionSystem"], [104, "IfcDistributionSystem"],
   ]);
   const types = new Map<number, number>([
     [100, IFC.IFCDISTRIBUTIONSYSTEM], [101, IFC.IFCDISTRIBUTIONCIRCUIT], [102, IFC.IFCDISTRIBUTIONSYSTEM], [103, IFC.IFCDISTRIBUTIONSYSTEM], [104, IFC.IFCDISTRIBUTIONSYSTEM],
