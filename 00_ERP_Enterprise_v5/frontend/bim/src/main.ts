@@ -745,14 +745,18 @@ async function processSelectedCad(force = false) {
 
     let analysis: CadAgentAnalysis | null = null;
     let analysisWarning = "";
-    setMsg("Analizando la evidencia previa con los agentes locales…");
-    try {
-      analysis = await api.analyzeDxf(dxf, filename);
-      if (selectedCadFile !== file) return;
-      renderCadAgentResults(analysis);
-    } catch (error) {
-      analysisWarning = "El análisis opcional de agentes no está disponible.";
-      console.error(error);
+    if (conversionCapabilities?.cad_agent_configured) {
+      setMsg("Analizando la evidencia previa con los agentes CAD…");
+      try {
+        analysis = await api.analyzeDxf(dxf, filename);
+        if (selectedCadFile !== file) return;
+        renderCadAgentResults(analysis);
+      } catch (error) {
+        analysisWarning = "El análisis opcional de agentes CAD no se completó; la conversión continuará.";
+        console.warn(analysisWarning, error);
+      }
+    } else {
+      analysisWarning = "Análisis opcional de agentes CAD no configurado; se continuará con la conversión geométrica.";
     }
     if (selectedCadFile !== file) return;
 

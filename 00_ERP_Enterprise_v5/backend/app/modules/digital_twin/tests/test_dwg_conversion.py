@@ -13,6 +13,8 @@ class DwgConversionTests(unittest.TestCase):
             "DWG_CONVERTER_TOKEN": "",
             "DWG_CONVERSION_ENABLED": "true",
             "DWG_CONVERSION_GPL_REVIEWED": "true",
+            "CAD_AGENT_URL": "",
+            "CAD_AGENT_TOKEN": "",
         }
         with patch.dict(os.environ, variables), patch.object(dwg_conversion, "_converter_is_healthy") as healthcheck:
             result = asyncio.run(dwg_conversion.conversion_capabilities())
@@ -23,10 +25,24 @@ class DwgConversionTests(unittest.TestCase):
                 "converter_available": False,
                 "dxf_to_ifc_enabled": False,
                 "dwg_to_dxf_enabled": False,
+                "cad_agent_configured": False,
                 "reason": "not_configured",
             },
         )
         healthcheck.assert_not_called()
+
+    def test_capabilities_report_configured_cad_agent_without_exposing_credentials(self):
+        variables = {
+            "DWG_CONVERTER_URL": "",
+            "DWG_CONVERTER_TOKEN": "",
+            "CAD_AGENT_URL": "http://cad-agent:8000",
+            "CAD_AGENT_TOKEN": "test-token",
+        }
+        with patch.dict(os.environ, variables):
+            result = asyncio.run(dwg_conversion.conversion_capabilities())
+
+        self.assertTrue(result["cad_agent_configured"])
+        self.assertNotIn("CAD_AGENT_TOKEN", result)
 
     def test_capabilities_require_worker_health_and_explicit_dwg_approval(self):
         variables = {
@@ -51,6 +67,8 @@ class DwgConversionTests(unittest.TestCase):
             "DWG_CONVERTER_TOKEN": "test-token",
             "DWG_CONVERSION_ENABLED": "true",
             "DWG_CONVERSION_GPL_REVIEWED": "true",
+            "CAD_AGENT_URL": "",
+            "CAD_AGENT_TOKEN": "",
         }
         with patch.dict(os.environ, variables), patch.object(
             dwg_conversion, "_converter_is_healthy", return_value=False
@@ -75,6 +93,7 @@ class DwgConversionTests(unittest.TestCase):
 
         self.assertTrue(result["dxf_to_ifc_enabled"])
         self.assertTrue(result["dwg_to_dxf_enabled"])
+        self.assertFalse(result["cad_agent_configured"])
         self.assertIsNone(result["reason"])
 
     def test_capabilities_keep_dwg_disabled_without_explicit_enable_flag(self):
@@ -83,6 +102,8 @@ class DwgConversionTests(unittest.TestCase):
             "DWG_CONVERTER_TOKEN": "test-token",
             "DWG_CONVERSION_ENABLED": "false",
             "DWG_CONVERSION_GPL_REVIEWED": "true",
+            "CAD_AGENT_URL": "",
+            "CAD_AGENT_TOKEN": "",
         }
         with patch.dict(os.environ, variables), patch.object(
             dwg_conversion, "_converter_is_healthy", return_value=True

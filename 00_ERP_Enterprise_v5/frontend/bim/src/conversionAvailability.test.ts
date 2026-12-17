@@ -6,6 +6,7 @@ const available: ConversionCapabilities = {
   converter_available: true,
   dxf_to_ifc_enabled: true,
   dwg_to_dxf_enabled: true,
+  cad_agent_configured: false,
   reason: null,
 };
 
