@@ -21,6 +21,7 @@ from dxf_to_bim_pro import (
     mesh_guid,
     render_viewer_html,
     stable_guid,
+    validate_mep_ifc_model,
     _gable_roof_mesh,
     _rule_for_element,
     _storeys_from_level_layers,
@@ -1003,8 +1004,29 @@ class DxfToBimProTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "explicit-mep.ifc"
-            build_ifc(records, storeys, "MEP fixture", "Tester", "Test Lab", str(output), twin=False)
+            result = build_ifc(records, storeys, "MEP fixture", "Tester", "Test Lab", str(output), twin=False)
             model = ifcopenshell.open(str(output))
+            self.assertEqual(
+                validate_mep_ifc_model(model, result["mep_system_proposals"]),
+                {
+                    "status": "PASS",
+                    "system_count": 5,
+                    "grouped_component_count": 9,
+                },
+            )
+            invalid_proposals = [dict(proposal) for proposal in result["mep_system_proposals"]]
+            invalid_proposals[0]["component_count"] += 1
+            with self.assertRaisesRegex(ValueError, "reporte declara"):
+                validate_mep_ifc_model(model, invalid_proposals)
+            water_relation = next(
+                relation for relation in model.by_type("IfcRelAssignsToGroup")
+                if relation.RelatingGroup.Name == "Agua potable y sanitaria (Water Supply)"
+            )
+            water_members = water_relation.RelatedObjects
+            water_relation.RelatedObjects = water_members[:1]
+            with self.assertRaisesRegex(ValueError, "agrupa"):
+                validate_mep_ifc_model(model, result["mep_system_proposals"])
+            water_relation.RelatedObjects = water_members
             logger = json_logger()
             validate(str(output), logger, express_rules=True)
             self.assertEqual(logger.statements, [])
