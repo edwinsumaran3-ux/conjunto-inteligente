@@ -107,6 +107,38 @@ class LayerRule:
     height: float = 2.70    # altura de extrusión (m)
     thickness: float = 0.12 # espesor para muros tipo cinta
     color: tuple = (0.82, 0.80, 0.76, 0.0)   # RGBA (A>0 = transparente)
+    mep_discipline: str | None = None
+
+
+MEP_LAYER_RULES = [
+    LayerRule(r"DIFUSOR|REJILLA|TERMINAL[-_ ]?AIRE|AIR[-_ ]?TERMINAL|GRILLE|REGISTER",
+              "IfcAirTerminal", "MEP - HVAC", "solid", 0.15, 0.05,
+              (0.12, 0.68, 0.70, 0.0), "hvac"),
+    LayerRule(r"SPRINKLER|ROCIADOR|HIDRANTE|INCENDIO|FIRE[-_ ]?PROTECTION",
+              "IfcFireSuppressionTerminal", "MEP - Incendio", "solid", 0.15, 0.05,
+              (0.88, 0.15, 0.12, 0.0), "fire"),
+    LayerRule(r"TOMACORRIENTE|TOMAS?\b|OUTLET|SOCKET|CONTACTO",
+              "IfcOutlet", "MEP - Electricidad", "solid", 0.15, 0.05,
+              (0.95, 0.82, 0.12, 0.0), "electrical"),
+    LayerRule(r"TABLERO|PANEL[-_ ]?ELECTRIC|ELECTRIC[-_ ]?PANEL|DISTRIBUCION[-_ ]?ELECTR",
+              "IfcElectricDistributionBoard", "MEP - Electricidad", "solid", 0.15, 0.05,
+              (0.95, 0.82, 0.12, 0.0), "electrical"),
+    LayerRule(r"LUMINARIA|LAMPARA|LUZ|LUCES|LIGHT[-_ ]?FIXTURE",
+              "IfcLightFixture", "MEP - Electricidad", "solid", 0.15, 0.05,
+              (0.95, 0.82, 0.12, 0.0), "electrical"),
+    LayerRule(r"G[-_ ]?GAS|GAS(?:ODUCTO)?|GAS[-_ ]?PIPE|TUB[-_ ]?GAS",
+              "IfcPipeSegment", "MEP - Gas", "solid", 0.15, 0.05,
+              (0.95, 0.62, 0.12, 0.0), "gas"),
+    LayerRule(r"P[-_ ]?AGUA|AGUA|HIDRAUL|HIDROSANIT|PLUMBING|WATER[-_ ]?PIPE|TUB[-_ ]?(?:AGUA|HID|SAN)",
+              "IfcPipeSegment", "MEP - Agua", "solid", 0.15, 0.05,
+              (0.10, 0.42, 0.85, 0.0), "water"),
+    LayerRule(r"HVAC|CLIMAT|DUCTO|DUCT\b|VENTILACION|AIRE[-_ ]?ACOND",
+              "IfcDuctSegment", "MEP - HVAC", "solid", 0.15, 0.05,
+              (0.12, 0.68, 0.70, 0.0), "hvac"),
+    LayerRule(r"SANITARI|PLUMBING|\bWC\b|LAVABO|LAVADERO|TARJA|GRIFO|DUCHA|REGADERA|INODORO|TOILET|SINK",
+              "IfcSanitaryTerminal", "Sanitarios", "solid", 0.60, 0.00,
+              (0.86, 0.88, 0.90, 0.0), "water"),
+]
 
 DEFAULT_RULES = [
     LayerRule(r"HATCH|PATT(?:ERN)?|TRAMA",               "","", "ignore"),
@@ -123,7 +155,7 @@ DEFAULT_RULES = [
     LayerRule(r"^M[-_](?:THIN|VISIBLE|HIDDEN)$",         "IfcBuildingElementProxy", "Geometría CAD preservada", "solid",0.15, 0.03, (0.55, 0.58, 0.62, 0.0)),
     LayerRule(r"ESPACIO|ESTANCIA|AREA|SPACE|HABIT|ROOM", "IfcSpace",            "Espacios",   "space",2.60, 0.00, (0.45, 0.65, 0.80, 0.85)),
     LayerRule(r"MOBILIARIO|MUEBLE|FURNITURE",            "IfcFurnishingElement", "Mobiliario", "solid",0.85, 0.03, (0.62, 0.50, 0.36, 0.0)),
-    LayerRule(r"SANITARIO|PLUMBING|WC\W",                "IfcSanitaryTerminal",  "Sanitarios", "solid",0.60, 0.00, (0.86, 0.88, 0.90, 0.0)),
+    *MEP_LAYER_RULES,
     LayerRule(r"TEXTO|TEXT|DIM|COTA|ANNOT|LEADER|EJES?|AXES|AXIS|GRID", "",     "",           "ignore"),
     LayerRule(r".*",                                     "IfcBuildingElementProxy", "Otros",   "ignore",0.40, 0.05, (0.70, 0.70, 0.72, 0.0)),
 ]
@@ -418,6 +450,19 @@ def _rule_for_ifc_class(ifc_class: str, rules: list) -> LayerRule:
     return next((rule for rule in rules if rule.ifc_class == ifc_class), rules[-1])
 
 
+def _mep_rule_for_block_name(block_name: str | None, rules: list) -> LayerRule | None:
+    if not block_name:
+        return None
+    normalized_block = _normalized_semantics(block_name)
+    return next(
+        (
+            rule for rule in rules
+            if rule.mep_discipline and re.search(rule.pattern, normalized_block, re.IGNORECASE)
+        ),
+        None,
+    )
+
+
 def match_rule(layer: str, rules: list) -> LayerRule:
     if _mixed_door_window_layer(layer):
         return LayerRule(
@@ -432,7 +477,19 @@ def match_rule(layer: str, rules: list) -> LayerRule:
     return rules[-1]
 
 
-def _rule_for_element(layer: str, block_name: str | None, rules: list) -> tuple[LayerRule, str, str]:
+def _rule_for_element(
+    layer: str,
+    block_name: str | None,
+    rules: list,
+    mixed_geometry_evidence: tuple[str, str] | None = None,
+) -> tuple[LayerRule, str, str]:
+    block_mep_rule = _mep_rule_for_block_name(block_name, rules)
+    if block_mep_rule:
+        return (
+            block_mep_rule,
+            "PROPOSED",
+            f"BLOCK_NAME:{block_name}; MEP_DISCIPLINE:{block_mep_rule.mep_discipline}",
+        )
     if _mixed_door_window_layer(layer):
         normalized_block = _normalized_semantics(block_name or "")
         has_door = any(token in normalized_block for token in ("PUERTA", "DOOR", "PORTON"))
@@ -440,7 +497,15 @@ def _rule_for_element(layer: str, block_name: str | None, rules: list) -> tuple[
         if has_door != has_window:
             ifc_class = "IfcDoor" if has_door else "IfcWindow"
             evidence = f"BLOCK_NAME:{block_name}"
-            return _rule_for_ifc_class(ifc_class, rules), "PROPOSED", evidence
+            return _rule_for_ifc_class(ifc_class, rules), "INFERRED_REQUIRES_REVIEW", evidence
+        if mixed_geometry_evidence:
+            ifc_class, evidence = mixed_geometry_evidence
+            if ifc_class in {"IfcDoor", "IfcWindow"}:
+                return (
+                    _rule_for_ifc_class(ifc_class, rules),
+                    "INFERRED_REQUIRES_REVIEW",
+                    evidence,
+                )
         return (
             LayerRule(
                 "mixed-door-window",
@@ -454,6 +519,12 @@ def _rule_for_element(layer: str, block_name: str | None, rules: list) -> tuple[
     rule = match_rule(layer, rules)
     if rule.category == "Otros":
         return rule, "UNCLASSIFIED", f"NO_RULE_MATCH:{layer}"
+    if rule.mep_discipline:
+        return (
+            rule,
+            "PROPOSED",
+            f"LAYER_RULE:{layer}; MEP_DISCIPLINE:{rule.mep_discipline}",
+        )
     return rule, "PROPOSED", f"LAYER_RULE:{layer}"
 
 
@@ -1623,6 +1694,7 @@ def _mixed_layer_window_symbols(msp, scale: float) -> list:
                 "bounds": bounds,
                 "entities": [row["entity"] for row in members],
                 "width_m": width,
+                "depth_m": depth,
             })
     return symbols
 
@@ -1791,7 +1863,8 @@ def _exclude_geometry_outside_wall_envelope(recs: list, stats: dict | None,
 
 
 def _exclude_unattached_windows(recs: list, stats: dict | None,
-                                max_wall_gap: float = 0.25) -> list:
+                                max_wall_gap: float = 0.25,
+                                inferred_only: bool = False) -> list:
     wall_segments = set()
     for record in recs:
         if record.category != "Muros":
@@ -1803,7 +1876,18 @@ def _exclude_unattached_windows(recs: list, stats: dict | None,
             if len(xy) == 2 and len(z) > 1:
                 wall_segments.add(tuple(sorted(xy)))
     if not wall_segments:
-        return recs
+        inferred_windows = [
+            record for record in recs
+            if record.category == "Ventanas" and "BIMPro_Window" in record.psets
+        ]
+        for record in inferred_windows:
+            source = record.psets["BIMPro_Source"]
+            source["ClassificationStatus"] = "AMBIGUOUS"
+            source["ClassificationEvidence"] += "; NO_WALL_GEOMETRY"
+            _record_mesh_exclusion(stats, record, "WINDOW_NOT_ATTACHED_TO_WALL")
+        if inferred_windows and stats is not None:
+            stats["unattached_windows_excluded"] = len(inferred_windows)
+        return [record for record in recs if record not in inferred_windows]
 
     def distance_to_wall(x: float, y: float) -> float:
         nearest = float("inf")
@@ -1820,19 +1904,36 @@ def _exclude_unattached_windows(recs: list, stats: dict | None,
     excluded_count = 0
     for record in recs:
         if record.category == "Ventanas":
+            inferred = "BIMPro_Window" in record.psets
+            if inferred_only and not inferred:
+                kept.append(record)
+                continue
             bounds = _record_bounds_xy(record)
             center_x = (bounds[0] + bounds[1]) / 2
             center_y = (bounds[2] + bounds[3]) / 2
             attachment_points = [(center_x, center_y)]
-            if "BIMPro_Window" in record.psets:
+            if inferred:
                 attachment_points.extend((
                     (bounds[0], bounds[2]),
                     (bounds[0], bounds[3]),
                     (bounds[1], bounds[2]),
                     (bounds[1], bounds[3]),
                 ))
-            if min(distance_to_wall(x, y) for x, y in attachment_points) > max_wall_gap:
+            wall_gap = min(
+                distance_to_wall(x, y) for x, y in attachment_points
+            )
+            if inferred:
+                record.psets["BIMPro_Window"]["WallGap_m"] = round(wall_gap, 3)
+                record.psets["BIMPro_Source"]["ClassificationEvidence"] += (
+                    f"; WALL_GAP_M:{wall_gap:.3f}"
+                )
+            allowed_gap = min(max_wall_gap, 0.10) if inferred else max_wall_gap
+            if wall_gap > allowed_gap:
                 excluded_count += 1
+                if inferred:
+                    source = record.psets["BIMPro_Source"]
+                    source["ClassificationStatus"] = "AMBIGUOUS"
+                    source["ClassificationEvidence"] += "; WALL_GAP_EXCEEDS_0.10M"
                 _record_mesh_exclusion(stats, record, "WINDOW_NOT_ATTACHED_TO_WALL")
                 continue
         kept.append(record)
@@ -1841,10 +1942,10 @@ def _exclude_unattached_windows(recs: list, stats: dict | None,
         if stats is not None:
             stats["unattached_windows_excluded"] = excluded_count
         log.warning(
-            "Se excluyeron %d elementos de ventana separados más de %.2f m de los muros; "
+            "Se excluyeron %d elementos de ventana que no cumplen la distancia máxima "
+            "al muro; "
             "se conservan en el DXF original para revisión",
             excluded_count,
-            max_wall_gap,
         )
     return kept
 
@@ -2662,6 +2763,14 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         if block_name:
             source_pset["BloqueDXF"] = block_name
         record_psets = {"BIMPro_Source": source_pset}
+        if rule.mep_discipline:
+            record_psets["BIMPro_MEP"] = {
+                "Discipline": rule.mep_discipline,
+                "ElementKind": "SOURCE_COMPONENT",
+                "GeometryStatus": "SOURCE_DXF_GEOMETRY_REQUIRES_REVIEW",
+                "ControlReady": False,
+                "RequiresProfessionalReview": True,
+            }
         if furniture_match and rule.category == "Mobiliario":
             catalog_key, furniture_spec = furniture_match
             record_psets["BIMPro_Furniture"] = _catalog_furniture_properties(catalog_key, furniture_spec)
@@ -2699,14 +2808,25 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
     window_rule = _rule_for_ifc_class("IfcWindow", rules)
     for symbol in window_symbols:
         source_entities = symbol["entities"]
+        _, window_status, window_evidence = _rule_for_element(
+            symbol["layer"],
+            None,
+            rules,
+            (
+                "IfcWindow",
+                "MIXED_LAYER_WINDOW_SYMBOL:"
+                f"entities={len(source_entities)};"
+                f"width_m={symbol['width_m']:.3f};depth_m={symbol['depth_m']:.3f}",
+            ),
+        )
         first_record_index = len(recs)
         process(
             source_entities[0],
             lambda x, y, z: (x * scale, y * scale, z * scale),
             rule_override=window_rule,
             classification_override=(
-                "INFERRED",
-                "MIXED_LAYER_WINDOW_SYMBOL_GEOMETRY",
+                window_status,
+                window_evidence,
             ),
             geometry_override=_window_symbol_panel(symbol["bounds"]),
         )
@@ -2745,7 +2865,6 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             recs, floor_markers, reference_marker, stats,
         )
         recs = _exclude_geometry_outside_wall_envelope(recs, stats)
-        recs = _exclude_unattached_windows(recs, stats)
         recs = _exclude_unclassified_geometry(recs, stats)
         detached_count = _count_detached_ancillary(recs)
         if stats is not None:
@@ -2765,6 +2884,9 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 recs = _add_provisional_pitched_roof(recs, storeys, stats)
             elif roof_configuration == "pitched":
                 recs = _add_provisional_pitched_roof(recs, storeys, stats)
+    recs = _exclude_unattached_windows(
+        recs, stats, inferred_only=not bool(floor_markers),
+    )
     recs = _auto_complete_residential(
         recs, doc, storeys, scale, stats, source_filename,
     )
@@ -2910,28 +3032,60 @@ class IFCBuilder:
             definition = self.mep_system_definitions[discipline]
             component_entries = components_by_discipline.get(discipline, [])
             components = [element for element, _ in component_entries]
+            has_source_geometry = any(
+                kind == "SOURCE_COMPONENT" for _, kind in component_entries
+            )
+            has_conceptual_geometry = any(
+                kind != "SOURCE_COMPONENT" for _, kind in component_entries
+            )
+            source_only = has_source_geometry and not has_conceptual_geometry
             routes = [
                 element for element, kind in component_entries if kind == "ROUTE"
             ]
             if components:
+                if source_only:
+                    system.Name = definition["name"]
+                    system.Description = (
+                        "Contiene componentes clasificados desde geometría DXF explícita; "
+                        "requiere revisión profesional."
+                    )
+                    system.ObjectType = "BIMPro_ExplicitSourceSystem"
                 self.f.createIfcRelAssignsToGroup(
                     GlobalId=self._new(),
                     OwnerHistory=None,
-                    Name="Componentes MEP conceptuales pendientes de revisión",
-                    Description="Geometría automática preliminar; no habilitada para control.",
+                    Name=(
+                        "Componentes MEP de geometría fuente"
+                        if source_only else "Componentes MEP conceptuales pendientes de revisión"
+                    ),
+                    Description=(
+                        "Componentes extraídos de capas o bloques explícitos; "
+                        "no habilitados para control."
+                        if source_only else
+                        "Geometría automática preliminar; no habilitada para control."
+                    ),
                     RelatedObjects=tuple(components),
                     RelatingGroup=system,
                 )
             component_count = len(components)
             routes_generated = bool(routes)
+            status = (
+                "SOURCE_GEOMETRY_REQUIRES_REVIEW"
+                if source_only else "CONCEPTUAL_PENDING_REVIEW"
+            )
             self.pset(system, "Pset_BIMPro_ConceptualSystem", {
-                "Status": "CONCEPTUAL_PENDING_REVIEW",
-                "Profile": "RESIDENTIAL_GENERIC_TWO_STOREY" if components else "RESIDENTIAL_COLOMBIA",
+                "Status": status,
+                "Profile": (
+                    "EXPLICIT_DXF_LAYER_OR_BLOCK" if source_only
+                    else "RESIDENTIAL_GENERIC_TWO_STOREY" if components
+                    else "RESIDENTIAL_COLOMBIA"
+                ),
                 "Discipline": discipline,
                 "Proposal": definition["proposal"],
                 "GeometryStatus": (
                     "CONCEPTUAL_ROUTES_AND_COMPONENT_PLACEHOLDERS"
-                    if routes_generated else "NO_ROUTE_GEOMETRY"
+                    if routes_generated else
+                    "SOURCE_DXF_COMPONENT_GEOMETRY" if source_only
+                    else "NO_ROUTE_GEOMETRY"
                 ),
                 "ComponentCount": component_count,
                 "RouteCount": len(routes),
@@ -2945,7 +3099,7 @@ class IFCBuilder:
                 "name": definition["name"],
                 "express_id": int(system.id()),
                 "global_id": system.GlobalId,
-                "status": "CONCEPTUAL_PENDING_REVIEW",
+                "status": status,
                 "component_count": component_count,
                 "route_count": len(routes),
                 "routes_generated": routes_generated,
@@ -3002,6 +3156,13 @@ class IFCBuilder:
         "IfcSlab":                 dict(PredefinedType="NOTDEFINED"),
         "IfcRoof":                 dict(PredefinedType="NOTDEFINED"),
         "IfcFurnishingElement":    {},
+        "IfcLightFixture":         dict(PredefinedType="NOTDEFINED"),
+        "IfcOutlet":               dict(PredefinedType="NOTDEFINED"),
+        "IfcElectricDistributionBoard": dict(PredefinedType="NOTDEFINED"),
+        "IfcPipeSegment":          dict(PredefinedType="NOTDEFINED"),
+        "IfcDuctSegment":          dict(PredefinedType="NOTDEFINED"),
+        "IfcAirTerminal":          dict(PredefinedType="NOTDEFINED"),
+        "IfcFireSuppressionTerminal": dict(PredefinedType="NOTDEFINED"),
         "IfcSanitaryTerminal":     dict(PredefinedType="NOTDEFINED"),
         "IfcBuildingElementProxy": dict(PredefinedType="NOTDEFINED"),
     }
