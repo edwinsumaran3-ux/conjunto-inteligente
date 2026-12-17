@@ -26,6 +26,7 @@ from dxf_to_bim_pro import (
     extract_meshes,
     render_viewer_html,
     unit_scale_to_meters,
+    validate_mep_ifc_model,
 )
 from dxf_preflight import analyze_dxf_document, validate_unit_selection
 from dxf_to_ifc import convert_dxf_to_ifc
@@ -196,6 +197,10 @@ class Handler(BaseHTTPRequestHandler):
                     model = ifcopenshell.open(str(output_path))
                     sensors = ifc_info.get("sensors", [])
                     spaces = ifc_info.get("spaces", [])
+                    mep_system_proposals = ifc_info.get("mep_system_proposals", [])
+                    mep_validation = validate_mep_ifc_model(
+                        model, mep_system_proposals,
+                    )
                     geo, meta = build_viewer_payload(records, storeys, sensors, "DXF BIM Pro")
                     viewer_html = render_viewer_html(geo, meta, "DXF BIM Pro")
                     report = {
@@ -230,7 +235,8 @@ class Handler(BaseHTTPRequestHandler):
                         "ifc_entity_count": len(model.by_type("IfcRoot")),
                         "sensor_count": len(sensors),
                         "space_count": len(spaces),
-                        "mep_system_proposals": ifc_info.get("mep_system_proposals", []),
+                        "mep_system_proposals": mep_system_proposals,
+                        "ifc_mep_validation": mep_validation,
                         "auto_completion": conversion_stats.get(
                             "auto_completion", {"status": "NOT_APPLICABLE"},
                         ),

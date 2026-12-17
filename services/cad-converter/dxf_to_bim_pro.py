@@ -42,7 +42,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.6.8"
+APP_VERSION = "2.6.9"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -3392,6 +3392,48 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
         "sensors": sensors_meta,
         "spaces": spaces,
         "mep_system_proposals": mep_system_proposals,
+    }
+
+
+def validate_mep_ifc_model(model, proposals: list[dict]) -> dict:
+    from ifcopenshell.util.element import get_psets
+
+    systems = model.by_type("IfcDistributionSystem")
+    if len(systems) != len(proposals):
+        raise ValueError(
+            f"El IFC contiene {len(systems)} sistemas MEP; "
+            f"se esperaban {len(proposals)}."
+        )
+
+    system_ids = {system.id() for system in systems}
+    assigned_component_ids = [
+        component.id()
+        for relation in model.by_type("IfcRelAssignsToGroup")
+        if relation.RelatingGroup and relation.RelatingGroup.id() in system_ids
+        for component in relation.RelatedObjects
+    ]
+    mep_component_ids = {
+        component.id()
+        for component in model.by_type("IfcElement")
+        if "Pset_BIMPro_MEP" in get_psets(component)
+    }
+    expected_components = sum(
+        int(proposal["component_count"]) for proposal in proposals
+    )
+    if (
+        len(mep_component_ids) != expected_components
+        or len(assigned_component_ids) != len(set(assigned_component_ids))
+        or set(assigned_component_ids) != mep_component_ids
+    ):
+        raise ValueError(
+            f"El IFC contiene {len(mep_component_ids)} componentes MEP y agrupa "
+            f"{len(assigned_component_ids)}; el reporte declara {expected_components}."
+        )
+
+    return {
+        "status": "PASS",
+        "system_count": len(systems),
+        "grouped_component_count": len(assigned_component_ids),
     }
 
 # ══════════════════════════════════════════════════════════════════
