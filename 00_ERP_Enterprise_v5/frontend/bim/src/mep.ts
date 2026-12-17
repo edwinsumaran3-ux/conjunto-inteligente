@@ -91,7 +91,7 @@ export function extractMepNetwork(api: IfcAPI, modelID: number, meshes: readonly
 
   const systems = new Map<number, MepSystem>();
   for (const systemID of [...relationIDs(reader, modelID, IFCDISTRIBUTIONSYSTEM), ...relationIDs(reader, modelID, IFCDISTRIBUTIONCIRCUIT)]) {
-    const line = reader.GetLine(modelID, systemID), type = reader.GetNameFromTypeCode(reader.GetLineType(modelID, systemID));
+    const line = reader.GetLine(modelID, systemID), type = reader.GetNameFromTypeCode(reader.GetLineType(modelID, systemID)).toUpperCase();
     if (!/^IFCDISTRIBUTION(SYSTEM|CIRCUIT)$/.test(type)) continue;
     const name = text(line?.LongName) || text(line?.Name) || text(line?.ObjectType) || type;
     const descriptors = [name, line?.Description, line?.ObjectType, line?.PredefinedType].map(text);
