@@ -231,20 +231,41 @@ class Handler(BaseHTTPRequestHandler):
                         "sensor_count": len(sensors),
                         "space_count": len(spaces),
                         "mep_system_proposals": ifc_info.get("mep_system_proposals", []),
+                        "auto_completion": conversion_stats.get(
+                            "auto_completion", {"status": "NOT_APPLICABLE"},
+                        ),
                         "viewer_bytes": len(viewer_html.encode("utf-8")),
                         "warnings": [
                             "La geometría y clasificación fueron inferidas desde DXF.",
                             "Las alturas, materiales, relaciones y sensores requieren revisión profesional.",
-                            "Los cinco grupos MEP son conceptuales; no incluyen rutas, equipos ni conexiones para control.",
-                            "El IFC es un borrador incompleto hasta resolver las ambigüedades y disciplinas no documentadas.",
+                            "Los grupos MEP y sus trazados/componentes, cuando se autogeneran, son conceptuales y no están habilitados para control.",
+                            "El IFC es un borrador; los elementos autogenerados requieren revisión profesional antes de construcción o control.",
                         ],
                     }
+                    if report["auto_completion"]["status"] == "GENERATED_CONCEPTUAL_REVIEW_REQUIRED":
+                        report["warnings"].append(
+                            "Se generó automáticamente un perfil residencial conceptual con espacios, "
+                            "puertas, ventanas, elementos estructurales y trazados/componentes MEP; "
+                            "las dimensiones y ubicaciones deben validarse contra planos aprobados."
+                        )
                     report["classification_summary"] = {
                         "excluded_entity_count": conversion_stats.get("excluded_entity_count", 0),
+                        "preserved_generic_geometry_count": conversion_stats.get(
+                            "preserved_generic_geometry_count", 0,
+                        ),
                         "excluded_entity_reason_counts": conversion_stats.get("excluded_entity_reason_counts", {}),
                         "excluded_entities": conversion_stats.get("excluded_entities", []),
                         "excluded_entities_truncated": conversion_stats.get("excluded_entities_truncated", False),
                     }
+                    preserved_generic_geometry = report["classification_summary"][
+                        "preserved_generic_geometry_count"
+                    ]
+                    if preserved_generic_geometry:
+                        report["warnings"].append(
+                            f"Se conservaron {preserved_generic_geometry} entidades de capas M-* "
+                            "como geometría genérica para no descartarlas; su disciplina y función "
+                            "requieren clasificación."
+                        )
                     inferred_window_count = conversion_stats.get("inferred_window_symbol_count", 0)
                     if inferred_window_count:
                         report["inferred_windows"] = {

@@ -10,6 +10,8 @@ Genera:
   4. Visor web BIM embebido: árbol espacial, inspector de propiedades,
      corte por caja de sección, herramienta de medición, sol dinámico,
      mini-mapa por planta y recorrido en primera persona.
+  5. Autocompletado residencial conceptual cuando el DXF identifica una
+     vivienda de dos niveles, faltan disciplinas y existen cotas de huella.
 
 Uso:
     python dxf_to_bim_pro.py modelo.dxf --out edificio --title "Mi Proyecto"
@@ -28,6 +30,7 @@ import re
 import struct
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from html import escape as escape_html
 from pathlib import Path
@@ -117,6 +120,7 @@ DEFAULT_RULES = [
     LayerRule(r"ESCALERA|STAIR|RAMP",                    "IfcStair",             "Escaleras",  "solid",2.70, 0.00, (0.58, 0.56, 0.52, 0.0)),
     LayerRule(r"AZOTEA|TECHO|ROOF",                      "IfcRoof",              "Cubiertas",  "slab", 0.15, 0.00, (0.42, 0.40, 0.40, 0.0)),
     LayerRule(r"LOSA|FIRME|ENTREPISO|SLAB",              "IfcSlab",              "Losas",      "slab", 0.15, 0.00, (0.63, 0.63, 0.65, 0.0)),
+    LayerRule(r"^M[-_](?:THIN|VISIBLE|HIDDEN)$",         "IfcBuildingElementProxy", "Geometría CAD preservada", "solid",0.15, 0.03, (0.55, 0.58, 0.62, 0.0)),
     LayerRule(r"ESPACIO|ESTANCIA|AREA|SPACE|HABIT|ROOM", "IfcSpace",            "Espacios",   "space",2.60, 0.00, (0.45, 0.65, 0.80, 0.85)),
     LayerRule(r"MOBILIARIO|MUEBLE|FURNITURE",            "IfcFurnishingElement", "Mobiliario", "solid",0.85, 0.03, (0.62, 0.50, 0.36, 0.0)),
     LayerRule(r"SANITARIO|PLUMBING|WC\W",                "IfcSanitaryTerminal",  "Sanitarios", "solid",0.60, 0.00, (0.86, 0.88, 0.90, 0.0)),
@@ -862,6 +866,463 @@ class MeshRec:
     handle: str
     is_space: bool = False
     center: tuple = (0.0, 0.0, 0.0)
+
+
+def _residential_completion_dimensions(doc, scale: float, source_filename: str | None):
+    texts = []
+    numeric_values = []
+    for block in doc.blocks:
+        for entity in block:
+            if entity.dxftype() not in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"}:
+                continue
+            text = (
+                entity.plain_text()
+                if entity.dxftype() == "MTEXT"
+                else str(getattr(entity.dxf, "text", ""))
+            )
+            texts.append(text.upper())
+            numeric_text = text.strip().replace(",", "").replace(" ", "")
+            if re.fullmatch(r"\d+(?:\.\d+)?", numeric_text):
+                value = float(numeric_text) * scale
+                if 5.0 <= value <= 30.0:
+                    numeric_values.append(value)
+
+    evidence = " ".join(texts)
+    filename_evidence = (source_filename or "").upper()
+    residential = bool(
+        re.search(r"\b(?:HOUSE|RESIDENTIAL|VIVIENDA|CASA)\b", evidence + " " + filename_evidence)
+    )
+    two_storeys = bool(
+        re.search(r"\b(?:TWO[\s-]*STOREY|TWO[\s-]*STORY|2[\s-]*STOREY|2[\s-]*STORY)\b", evidence)
+    )
+    if not (residential and two_storeys):
+        return None
+
+    dimensions = sorted({round(value, 3) for value in numeric_values}, reverse=True)
+    if len(dimensions) < 2:
+        return None
+    return dimensions[0], dimensions[1]
+
+
+def _generated_prism_record(
+    name: str,
+    category: str,
+    ifc_class: str,
+    storey: Storey,
+    bounds: tuple[float, float, float, float, float, float],
+    color: tuple,
+    handle: str,
+    source_filename: str | None,
+    extra_psets: dict | None = None,
+) -> MeshRec:
+    x0, y0, z0, x1, y1, z1 = bounds
+    verts, tris = prism(
+        [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)],
+        z1 - z0,
+    )
+    source = {
+        "CapaDXF": "AUTO_COMPLETION",
+        "CapaDXFOriginal": "AUTO_COMPLETION",
+        "Handle": handle,
+        "DXFEntity": "GENERATED",
+        "Regla": "RESIDENTIAL_GENERIC_COMPLETION",
+        "ClassificationStatus": "AUTO_GENERATED_CONCEPTUAL",
+        "ClassificationEvidence": "RESIDENTIAL_TWO_STOREY_PROFILE",
+        "GeometryStatus": "GENERATED_FROM_DEFAULT_RESIDENTIAL_PROFILE",
+        "DimensionStatus": "ESTIMATED_REQUIRES_REVIEW",
+        "BudgetEligibility": "NOT_APPROVED",
+        "RequiresProfessionalReview": True,
+        "Conversor": APP_NAME + " " + APP_VERSION,
+    }
+    if source_filename:
+        source["SourceFilename"] = source_filename
+    psets = {
+        "BIMPro_Source": source,
+        "BIMPro_AutoGeneration": {
+            "Profile": "RESIDENTIAL_GENERIC_TWO_STOREY",
+            "Status": "CONCEPTUAL_PENDING_REVIEW",
+            "Assumptions": "Dimensions detected from DXF annotations; layout and component locations are defaults.",
+            "RequiresProfessionalReview": True,
+            "ControlReady": False,
+        },
+    }
+    if extra_psets:
+        psets.update(extra_psets)
+    return MeshRec(
+        name=name,
+        category=category,
+        ifc_class=ifc_class,
+        storey=storey.name,
+        elev=storey.elev,
+        color=color,
+        verts=verts,
+        tris=tris,
+        psets=psets,
+        handle=handle,
+        is_space=ifc_class == "IfcSpace",
+        center=((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2),
+    )
+
+
+def _auto_complete_residential(records: list, doc, storeys: list[Storey],
+                               scale: float, stats: dict | None,
+                               source_filename: str | None) -> list:
+    dimensions = _residential_completion_dimensions(doc, scale, source_filename)
+    if dimensions is None:
+        if stats is not None:
+            stats["auto_completion"] = {"status": "NOT_APPLICABLE"}
+        return records
+    existing_counts = Counter(record.ifc_class for record in records)
+    if (
+        existing_counts["IfcWall"] >= 4
+        or existing_counts["IfcSpace"]
+        or existing_counts["IfcDoor"]
+        or existing_counts["IfcWindow"]
+    ):
+        if stats is not None:
+            stats["auto_completion"] = {
+                "status": "SKIPPED_EXISTING_MODEL_CONTENT",
+                "dimensions_m": list(dimensions),
+            }
+        return records
+
+    level_by_name = {storey.name: storey for storey in storeys}
+    ground = level_by_name.get("Planta Baja", storeys[0] if storeys else None)
+    upper = level_by_name.get(
+        "Planta Alta",
+        storeys[1] if len(storeys) > 1 else None,
+    )
+    if ground is None or upper is None:
+        if stats is not None:
+            stats["auto_completion"] = {
+                "status": "SKIPPED_INSUFFICIENT_STOREYS",
+                "dimensions_m": list(dimensions),
+            }
+        return records
+
+    width, depth = dimensions
+    if depth > width:
+        width, depth = depth, width
+    wall_thickness = 0.15
+    floor_slab = 0.15
+    wall_height = 2.70
+    next_id = len(records)
+
+    def add_box(name, category, ifc_class, storey, x0, y0, z0, x1, y1, z1,
+                color=(0.72, 0.72, 0.74, 0.0), extra_psets=None):
+        nonlocal next_id
+        next_id += 1
+        records.append(_generated_prism_record(
+            name, category, ifc_class, storey,
+            (x0, y0, z0, x1, y1, z1), color,
+            "AUTO-%05d" % next_id, source_filename, extra_psets,
+        ))
+
+    def add_wall_with_openings(name, storey, axis, coordinate, length, openings):
+        nonlocal next_id
+        cursor = 0.0
+        opening_color = (0.55, 0.75, 0.85, 0.25)
+        door_color = (0.46, 0.33, 0.21, 0.0)
+
+        def wall_piece(start, end, lower, upper_z):
+            nonlocal next_id
+            if end - start < 0.01 or upper_z - lower < 0.01:
+                return
+            if axis == "x":
+                bounds = (
+                    start, coordinate - wall_thickness / 2, lower,
+                    end, coordinate + wall_thickness / 2, upper_z,
+                )
+            else:
+                bounds = (
+                    coordinate - wall_thickness / 2, start, lower,
+                    coordinate + wall_thickness / 2, end, upper_z,
+                )
+            next_id += 1
+            records.append(_generated_prism_record(
+                name, "Muros", "IfcWall", storey, bounds,
+                (0.82, 0.80, 0.76, 0.0),
+                "AUTO-%05d" % next_id, source_filename,
+            ))
+
+        for opening in sorted(openings, key=lambda item: item["center"]):
+            start = max(cursor, opening["center"] - opening["width"] / 2)
+            end = min(length, opening["center"] + opening["width"] / 2)
+            if start >= end:
+                continue
+            wall_piece(cursor, start, 0.0, wall_height)
+            sill = opening["sill"]
+            top = min(wall_height, sill + opening["height"])
+            wall_piece(start, end, 0.0, sill)
+            wall_piece(start, end, top, wall_height)
+            if axis == "x":
+                bounds = (
+                    start, coordinate - wall_thickness / 2, sill,
+                    end, coordinate + wall_thickness / 2, top,
+                )
+            else:
+                bounds = (
+                    coordinate - wall_thickness / 2, start, sill,
+                    coordinate + wall_thickness / 2, end, top,
+                )
+            is_window = opening["ifc_class"] == "IfcWindow"
+            category = "Ventanas" if is_window else "Puertas"
+            color = opening_color if is_window else door_color
+            extra = {
+                "BIMPro_Opening": {
+                    "GeometryStatus": "CONCEPTUAL_OPENING_AND_PANEL",
+                    "Width_m": opening["width"],
+                    "Height_m": opening["height"],
+                    "SillHeight_m": sill,
+                    "RequiresProfessionalReview": True,
+                },
+            }
+            next_id += 1
+            records.append(_generated_prism_record(
+                opening["name"], category, opening["ifc_class"], storey,
+                bounds, color, "AUTO-%05d" % next_id,
+                source_filename, extra,
+            ))
+            cursor = end
+        wall_piece(cursor, length, 0.0, wall_height)
+
+    def window(name, center, width=1.2):
+        return {
+            "name": name,
+            "center": center,
+            "width": width,
+            "sill": 0.90,
+            "height": 1.20,
+            "ifc_class": "IfcWindow",
+        }
+
+    def door(name, center, width=0.90, height=2.10):
+        return {
+            "name": name,
+            "center": center,
+            "width": width,
+            "sill": 0.0,
+            "height": height,
+            "ifc_class": "IfcDoor",
+        }
+
+    # The generated openings are actual gaps in the wall meshes, not panels drawn over solid walls.
+    for level_index, storey in enumerate((ground, upper)):
+        base_z = floor_slab
+        floor_name = storey.name
+        south_openings = [
+            window("Ventana frontal izquierda " + floor_name, width * 0.43),
+            door("Puerta principal conceptual " + floor_name, width * 0.78),
+        ]
+        if level_index == 0:
+            south_openings.append(door(
+                "Porton de garaje conceptual " + floor_name,
+                width * 0.16, 2.40, 2.20,
+            ))
+        add_wall_with_openings(
+            "Fachada sur " + floor_name, storey, "x", 0.0, width, south_openings,
+        )
+        add_wall_with_openings(
+            "Fachada norte " + floor_name, storey, "x", depth,
+            width, [window("Ventana posterior A " + floor_name, width * 0.28),
+                    window("Ventana posterior B " + floor_name, width * 0.72)],
+        )
+        add_wall_with_openings(
+            "Fachada oeste " + floor_name, storey, "y", 0.0,
+            depth, [window("Ventana lateral oeste " + floor_name, depth * 0.50)],
+        )
+        add_wall_with_openings(
+            "Fachada este " + floor_name, storey, "y", width,
+            depth, [window("Ventana lateral este " + floor_name, depth * 0.50)],
+        )
+        add_wall_with_openings(
+            "Tabique longitudinal " + floor_name, storey, "y", width / 2,
+            depth, [door("Puerta interior A " + floor_name, depth * 0.25),
+                    door("Puerta interior B " + floor_name, depth * 0.75)],
+        )
+        add_wall_with_openings(
+            "Tabique transversal " + floor_name, storey, "x", depth / 2,
+            width, [door("Puerta interior C " + floor_name, width * 0.25),
+                    door("Puerta interior D " + floor_name, width * 0.75)],
+        )
+
+        slab_z = -floor_slab if level_index == 0 else 0.0
+        add_box(
+            "Losa conceptual " + floor_name, "Losas", "IfcSlab", storey,
+            0.0, 0.0, slab_z, width, depth, slab_z + floor_slab,
+            (0.63, 0.63, 0.65, 0.0),
+        )
+        if level_index == 1:
+            add_box(
+                "Cubierta conceptual plana", "Cubiertas", "IfcRoof", storey,
+                0.0, 0.0, wall_height, width, depth, wall_height + floor_slab,
+                (0.42, 0.40, 0.40, 0.0),
+            )
+
+        room_bounds = (
+            (0.10, 0.10, width / 2 - 0.08, depth / 2 - 0.08),
+            (width / 2 + 0.08, 0.10, width - 0.10, depth / 2 - 0.08),
+            (0.10, depth / 2 + 0.08, width / 2 - 0.08, depth - 0.10),
+            (width / 2 + 0.08, depth / 2 + 0.08, width - 0.10, depth - 0.10),
+        )
+        room_centers = []
+        for room_index, bounds in enumerate(room_bounds, 1):
+            x0, y0, x1, y1 = bounds
+            room_name = "Espacio conceptual %02d %s" % (room_index, floor_name)
+            extra = {
+                "BIMPro_Space": {
+                    "SpaceType": "UNASSIGNED_RESIDENTIAL",
+                    "GeometryStatus": "GENERATED_FROM_DEFAULT_QUADRANT_LAYOUT",
+                    "RequiresProfessionalReview": True,
+                },
+            }
+            add_box(
+                room_name, "Espacios", "IfcSpace", storey,
+                x0, y0, base_z, x1, y1, wall_height,
+                (0.45, 0.65, 0.80, 0.85), extra,
+            )
+            room_centers.append(((x0 + x1) / 2, (y0 + y1) / 2, room_name))
+
+        # A regular placeholder grid makes the structural scope visible without claiming design adequacy.
+        grid_x = (0.30, width / 2, width - 0.30)
+        grid_y = (0.30, depth / 2, depth - 0.30)
+        for grid_index, (x, y) in enumerate(
+            ((x, y) for x in grid_x for y in grid_y), 1,
+        ):
+            add_box(
+                "Columna conceptual %s %02d" % (floor_name, grid_index),
+                "Columnas", "IfcColumn", storey,
+                x - 0.15, y - 0.15, 0.0, x + 0.15, y + 0.15, wall_height,
+                (0.55, 0.55, 0.58, 0.0),
+            )
+            if level_index == 0:
+                add_box(
+                    "Zapata conceptual %02d" % grid_index,
+                    "Cimentaciones", "IfcFooting", storey,
+                    x - 0.35, y - 0.35, -0.45, x + 0.35, y + 0.35, -0.15,
+                    (0.46, 0.62, 0.48, 0.0),
+                )
+        for y in grid_y:
+            add_box(
+                "Viga conceptual transversal %s %.1f" % (floor_name, y),
+                "Vigas", "IfcBeam", storey,
+                0.30, y - 0.10, wall_height - 0.30,
+                width - 0.30, y + 0.10, wall_height,
+                (0.50, 0.50, 0.54, 0.0),
+            )
+        for x in grid_x:
+            add_box(
+                "Viga conceptual longitudinal %s %.1f" % (floor_name, x),
+                "Vigas", "IfcBeam", storey,
+                x - 0.10, 0.30, wall_height - 0.30,
+                x + 0.10, depth - 0.30, wall_height,
+                (0.50, 0.50, 0.54, 0.0),
+            )
+
+        if level_index == 0:
+            add_box(
+                "Escalera conceptual", "Escaleras", "IfcStair", storey,
+                width / 2 - 0.50, depth / 2 - 1.50, 0.0,
+                width / 2 + 0.50, depth / 2 + 1.50, wall_height,
+                (0.58, 0.56, 0.52, 0.0),
+            )
+
+    mep_definitions = {
+        "water": ("Agua", (0.10, 0.42, 0.85, 0.0)),
+        "gas": ("Gas", (0.95, 0.62, 0.12, 0.0)),
+        "electrical": ("Electricidad", (0.95, 0.82, 0.12, 0.0)),
+        "hvac": ("Climatizacion", (0.12, 0.68, 0.70, 0.0)),
+        "fire": ("Proteccion contra incendios", (0.88, 0.15, 0.12, 0.0)),
+    }
+    for discipline_index, (discipline, definition) in enumerate(mep_definitions.items()):
+        label, color = definition
+        for storey in (ground, upper):
+            room_bounds = (
+                (0.10, 0.10, width / 2 - 0.08, depth / 2 - 0.08),
+                (width / 2 + 0.08, 0.10, width - 0.10, depth / 2 - 0.08),
+                (0.10, depth / 2 + 0.08, width / 2 - 0.08, depth - 0.10),
+                (width / 2 + 0.08, depth / 2 + 0.08, width - 0.10, depth - 0.08),
+            )
+            route_z = 2.05 + discipline_index * 0.10
+            for room_index, bounds in enumerate(room_bounds, 1):
+                x = (bounds[0] + bounds[2]) / 2
+                y = (bounds[1] + bounds[3]) / 2
+                route_metadata = {
+                    "BIMPro_MEP": {
+                        "Discipline": discipline,
+                        "ElementKind": "ROUTE",
+                        "GeometryStatus": "CONCEPTUAL_ROUTE_REQUIRES_COORDINATION",
+                        "ControlReady": False,
+                        "RequiresProfessionalReview": True,
+                    },
+                }
+                for segment_index, (x0, y0, x1, y1) in enumerate((
+                    (width / 2, depth / 2, x, depth / 2),
+                    (x, depth / 2, x, y),
+                ), 1):
+                    if math.hypot(x1 - x0, y1 - y0) < 0.05:
+                        continue
+                    add_box(
+                        "Ruta conceptual %s %s %02d-%d" % (
+                            label, storey.name, room_index, segment_index,
+                        ),
+                        "MEP - " + label, "IfcBuildingElementProxy", storey,
+                        min(x0, x1) - 0.025, min(y0, y1) - 0.025, route_z,
+                        max(x0, x1) + 0.025, max(y0, y1) + 0.025, route_z + 0.05,
+                        color, route_metadata,
+                    )
+                component_metadata = {
+                    "BIMPro_MEP": {
+                        "Discipline": discipline,
+                        "ElementKind": "COMPONENT_PLACEHOLDER",
+                        "GeometryStatus": "CONCEPTUAL_PLACEHOLDER_REQUIRES_REVIEW",
+                        "ControlReady": False,
+                        "RequiresProfessionalReview": True,
+                    },
+                }
+                offset = (discipline_index - 2) * 0.12
+                add_box(
+                    "Componente conceptual %s %s %02d" % (
+                        label, storey.name, room_index,
+                    ),
+                    "MEP - " + label, "IfcBuildingElementProxy", storey,
+                    x + offset - 0.10, y - 0.10, route_z - 0.22,
+                    x + offset + 0.10, y + 0.10, route_z - 0.02,
+                    color, component_metadata,
+                )
+            riser_metadata = {
+                "BIMPro_MEP": {
+                    "Discipline": discipline,
+                    "ElementKind": "RISER_PLACEHOLDER",
+                    "GeometryStatus": "CONCEPTUAL_RISER_REQUIRES_REVIEW",
+                    "ControlReady": False,
+                    "RequiresProfessionalReview": True,
+                },
+            }
+            add_box(
+                "Montante conceptual %s %s" % (label, storey.name),
+                "MEP - " + label, "IfcBuildingElementProxy", storey,
+                width / 2 - 0.05, depth / 2 - 0.05, 0.0,
+                width / 2 + 0.05, depth / 2 + 0.05, wall_height,
+                color, riser_metadata,
+            )
+
+    if stats is not None:
+        generated = [
+            record for record in records
+            if record.psets.get("BIMPro_AutoGeneration", {}).get("Profile")
+            == "RESIDENTIAL_GENERIC_TWO_STOREY"
+        ]
+        stats["auto_completion"] = {
+            "status": "GENERATED_CONCEPTUAL_REVIEW_REQUIRED",
+            "profile": "RESIDENTIAL_GENERIC_TWO_STOREY",
+            "dimensions_m": [width, depth],
+            "generated_element_count": len(generated),
+            "generated_by_ifc_class": dict(Counter(record.ifc_class for record in generated)),
+            "control_ready": False,
+            "requires_professional_review": True,
+        }
+    return records
 
 
 def _count_detached_ancillary(recs: list, margin: float = 1.0) -> int:
@@ -2304,7 +2765,13 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 recs = _add_provisional_pitched_roof(recs, storeys, stats)
             elif roof_configuration == "pitched":
                 recs = _add_provisional_pitched_roof(recs, storeys, stats)
+    recs = _auto_complete_residential(
+        recs, doc, storeys, scale, stats, source_filename,
+    )
     if stats is not None:
+        stats["preserved_generic_geometry_count"] = sum(
+            record.category == "Geometría CAD preservada" for record in recs
+        )
         inferred_windows = [
             record for record in recs if "BIMPro_Window" in record.psets
         ]
@@ -2383,6 +2850,8 @@ class IFCBuilder:
         self.storey_spaces = {}
         self.style_cache = {}
         self.material_cache = {}
+        self.mep_system_entities = {}
+        self.mep_system_definitions = {}
 
     def _axis2(self, loc, z, x):
         f = self.f
@@ -2413,28 +2882,18 @@ class IFCBuilder:
                                       self.building, tuple(self.storeys.values()))
 
     def add_conceptual_mep_systems(self):
-        systems = []
         for definition in CONCEPTUAL_MEP_SYSTEMS:
             system = self.f.createIfcDistributionSystem(
                 GlobalId=self._new(),
                 OwnerHistory=None,
                 Name="Propuesta conceptual — " + definition["name"],
-                Description="Alcance preliminar residencial Colombia; sin rutas ni componentes IFC.",
+                Description="Alcance conceptual; geometría generada sujeta a validación profesional.",
                 ObjectType="BIMPro_ConceptualSystem",
                 LongName=definition["name"],
                 PredefinedType=definition["predefined_type"],
             )
-            self.pset(system, "Pset_BIMPro_ConceptualSystem", {
-                "Status": "CONCEPTUAL_PENDING_REVIEW",
-                "Profile": "RESIDENTIAL_COLOMBIA",
-                "Discipline": definition["discipline"],
-                "Proposal": definition["proposal"],
-                "GeometryStatus": "NO_ROUTE_GEOMETRY",
-                "ComponentCount": 0,
-                "ControlReady": False,
-                "RequiresProfessionalReview": True,
-                "MissingInputs": definition["missing_inputs"],
-            })
+            self.mep_system_entities[definition["discipline"]] = system
+            self.mep_system_definitions[definition["discipline"]] = definition
             self.f.createIfcRelServicesBuildings(
                 GlobalId=self._new(),
                 OwnerHistory=None,
@@ -2443,14 +2902,53 @@ class IFCBuilder:
                 RelatingSystem=system,
                 RelatedBuildings=(self.building,),
             )
+        return []
+
+    def finalize_conceptual_mep_systems(self, components_by_discipline: dict):
+        systems = []
+        for discipline, system in self.mep_system_entities.items():
+            definition = self.mep_system_definitions[discipline]
+            component_entries = components_by_discipline.get(discipline, [])
+            components = [element for element, _ in component_entries]
+            routes = [
+                element for element, kind in component_entries if kind == "ROUTE"
+            ]
+            if components:
+                self.f.createIfcRelAssignsToGroup(
+                    GlobalId=self._new(),
+                    OwnerHistory=None,
+                    Name="Componentes MEP conceptuales pendientes de revisión",
+                    Description="Geometría automática preliminar; no habilitada para control.",
+                    RelatedObjects=tuple(components),
+                    RelatingGroup=system,
+                )
+            component_count = len(components)
+            routes_generated = bool(routes)
+            self.pset(system, "Pset_BIMPro_ConceptualSystem", {
+                "Status": "CONCEPTUAL_PENDING_REVIEW",
+                "Profile": "RESIDENTIAL_GENERIC_TWO_STOREY" if components else "RESIDENTIAL_COLOMBIA",
+                "Discipline": discipline,
+                "Proposal": definition["proposal"],
+                "GeometryStatus": (
+                    "CONCEPTUAL_ROUTES_AND_COMPONENT_PLACEHOLDERS"
+                    if routes_generated else "NO_ROUTE_GEOMETRY"
+                ),
+                "ComponentCount": component_count,
+                "RouteCount": len(routes),
+                "RoutesGenerated": routes_generated,
+                "ControlReady": False,
+                "RequiresProfessionalReview": True,
+                "MissingInputs": definition["missing_inputs"],
+            })
             systems.append({
                 "discipline": definition["discipline"],
                 "name": definition["name"],
                 "express_id": int(system.id()),
                 "global_id": system.GlobalId,
                 "status": "CONCEPTUAL_PENDING_REVIEW",
-                "component_count": 0,
-                "routes_generated": False,
+                "component_count": component_count,
+                "route_count": len(routes),
+                "routes_generated": routes_generated,
                 "control_ready": False,
                 "proposal": definition["proposal"],
                 "missing_inputs": definition["missing_inputs"],
@@ -2645,17 +3143,23 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
               out_path: str, twin: bool = True) -> dict:
     b = IFCBuilder(title, author, org)
     elements_by_cat = {}
+    mep_elements = {}
     spaces = []
     used_storeys = {rec.storey for rec in recs}
     for st in storeys:
         if st.name in used_storeys:
             b.add_storey(st)
     b.finalize_structure()
-    mep_system_proposals = b.add_conceptual_mep_systems()
+    b.add_conceptual_mep_systems()
 
     for rec in recs:
         el = b.add_element(rec)
         elements_by_cat.setdefault(rec.category, []).append(el)
+        mep_metadata = rec.psets.get("BIMPro_MEP")
+        if mep_metadata:
+            mep_elements.setdefault(mep_metadata["Discipline"], []).append(
+                (el, mep_metadata.get("ElementKind")),
+            )
         if rec.is_space:
             spaces.append((rec, el))
             A, _, _ = metrics(rec)
@@ -2685,7 +3189,20 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
         roof = rec.psets.get("BIMPro_Roof")
         if roof:
             b.pset(el, "Pset_BIMPro_Roof", roof)
+        auto_generation = rec.psets.get("BIMPro_AutoGeneration")
+        if auto_generation:
+            b.pset(el, "Pset_BIMPro_AutoGeneration", auto_generation)
+        mep = rec.psets.get("BIMPro_MEP")
+        if mep:
+            b.pset(el, "Pset_BIMPro_MEP", mep)
+        opening = rec.psets.get("BIMPro_Opening")
+        if opening:
+            b.pset(el, "Pset_BIMPro_Opening", opening)
+        space = rec.psets.get("BIMPro_Space")
+        if space:
+            b.pset(el, "Pset_BIMPro_Space", space)
 
+    mep_system_proposals = b.finalize_conceptual_mep_systems(mep_elements)
     # ── GEMELO DIGITAL: sensores IoT por espacio ──
     sensors_meta = []
     if twin:
