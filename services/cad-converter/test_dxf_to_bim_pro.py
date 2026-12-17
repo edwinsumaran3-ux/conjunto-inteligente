@@ -22,6 +22,7 @@ from dxf_to_bim_pro import (
     render_viewer_html,
     stable_guid,
     _gable_roof_mesh,
+    _rule_for_element,
     _storeys_from_level_layers,
     _space_camera_views,
     _spiral_stair_geometry,
@@ -572,6 +573,10 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(doors), 1)
         self.assertEqual(doors[0].handle, insert.dxf.handle)
         self.assertEqual(doors[0].psets["BIMPro_Source"]["BloqueDXF"], "puerta 0.90")
+        self.assertEqual(
+            doors[0].psets["BIMPro_Source"]["ClassificationStatus"],
+            "INFERRED_REQUIRES_REVIEW",
+        )
         self.assertGreater(len(doors[0].tris), 2)
 
     def test_infers_window_panels_from_repeated_geometry_on_mixed_layer(self):
@@ -622,7 +627,15 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(windows), 1)
         self.assertEqual(len(doors), 1)
         window = windows[0]
-        self.assertEqual(window.psets["BIMPro_Source"]["ClassificationStatus"], "INFERRED")
+        self.assertEqual(
+            window.psets["BIMPro_Source"]["ClassificationStatus"],
+            "INFERRED_REQUIRES_REVIEW",
+        )
+        self.assertIn(
+            "MIXED_LAYER_WINDOW_SYMBOL:entities=7",
+            window.psets["BIMPro_Source"]["ClassificationEvidence"],
+        )
+        self.assertEqual(window.psets["BIMPro_Window"]["WallGap_m"], 0.0)
         self.assertEqual(window.psets["BIMPro_Window"]["Width_m"], 0.9)
         self.assertEqual(window.psets["BIMPro_Window"]["SillHeight_m"], 0.9)
         self.assertEqual(window.psets["BIMPro_Window"]["Height_m"], 1.2)
@@ -632,12 +645,46 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(stats["excluded_entity_reason_counts"]["MIXED_LAYER_CLASSIFICATION"], 8)
         self.assertEqual(min(point[2] for point in window.verts), 0.9)
         self.assertEqual(max(point[2] for point in window.verts), 2.1)
-
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "mixed-layer-windows.ifc"
             build_ifc(records, default_storeys(), "Mixed layer windows", "Test", "Test", str(output), twin=False)
             model = ifcopenshell.open(str(output))
         self.assertEqual(len(model.by_type("IfcWindow")), 1)
+
+    def test_keeps_mixed_layer_window_ambiguous_when_wall_gap_exceeds_ten_cm(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2.5, 2.0)})
+        corners = [(0, 0), (5, 0), (5, 4), (0, 4)]
+        for index, start in enumerate(corners):
+            modelspace.add_line(
+                start, corners[(index + 1) % len(corners)],
+                dxfattribs={"layer": "A-MUROS"},
+            )
+        modelspace.add_line((2.4, 0), (2.4, 4), dxfattribs={"layer": "A-MUROS"})
+        layer = "A-PUERTASVENTANAS"
+        modelspace.add_lwpolyline(
+            [(2.0, 1.0), (2.05, 1.0), (2.05, 1.9), (2.0, 1.9)],
+            close=True, dxfattribs={"layer": layer},
+        )
+        modelspace.add_lwpolyline(
+            [(2.1, 1.0), (2.15, 1.0), (2.15, 1.9), (2.1, 1.9)],
+            close=True, dxfattribs={"layer": layer},
+        )
+        for x in (2.0, 2.05, 2.1, 2.15, 2.075):
+            modelspace.add_line((x, 1.0), (x, 1.9), dxfattribs={"layer": layer})
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        self.assertFalse(any(record.category == "Ventanas" for record in records))
+        self.assertEqual(stats["unattached_windows_excluded"], 1)
+        excluded = next(
+            item for item in stats["excluded_entities"]
+            if item["reason"] == "WINDOW_NOT_ATTACHED_TO_WALL"
+        )
+        self.assertEqual(excluded["classification_status"], "AMBIGUOUS")
 
     def test_groups_inserted_furniture_with_block_name_and_plan_placement(self):
         document = ezdxf.new("R2018", setup=True)
@@ -835,6 +882,230 @@ class DxfToBimProTests(unittest.TestCase):
                 (rendering.SurfaceColour.Red, rendering.SurfaceColour.Green, rendering.SurfaceColour.Blue),
                 (1.0, 1.0, 1.0),
             )
+
+    def test_mep_layer_and_block_rules_require_explicit_discipline_evidence(self):
+        cases = [
+            ("E-LUCES", None, "IfcLightFixture", "electrical"),
+            ("0", "LUMINARIA", "IfcLightFixture", "electrical"),
+            ("0", "TOMACORRIENTE", "IfcOutlet", "electrical"),
+            ("0", "TABLERO ELECTRICO", "IfcElectricDistributionBoard", "electrical"),
+            ("P-AGUA", None, "IfcPipeSegment", "water"),
+            ("G-GAS", None, "IfcPipeSegment", "gas"),
+            ("0", "LAVABO PEDESTAL", "IfcSanitaryTerminal", "water"),
+            ("0", "DUCTO HVAC", "IfcDuctSegment", "hvac"),
+            ("0", "DIFUSOR", "IfcAirTerminal", "hvac"),
+            ("0", "ROCIADOR", "IfcFireSuppressionTerminal", "fire"),
+        ]
+        for layer, block_name, expected_class, expected_discipline in cases:
+            with self.subTest(layer=layer, block_name=block_name):
+                rule, status, evidence = _rule_for_element(
+                    layer, block_name, DEFAULT_RULES,
+                )
+                self.assertEqual(rule.ifc_class, expected_class)
+                self.assertEqual(rule.mep_discipline, expected_discipline)
+                self.assertEqual(status, "PROPOSED")
+                self.assertTrue(evidence.startswith("BLOCK_NAME:" if block_name else "LAYER_RULE:"))
+
+        door_rule, status, evidence = _rule_for_element(
+            "A-PUERTASVENTANAS",
+            "puerta 0.90",
+            DEFAULT_RULES,
+            ("IfcWindow", "GEOMETRIC_WINDOW_EVIDENCE"),
+        )
+        self.assertEqual(door_rule.ifc_class, "IfcDoor")
+        self.assertEqual(status, "INFERRED_REQUIRES_REVIEW")
+        self.assertIn("BLOCK_NAME:puerta 0.90", evidence)
+
+        ambiguous_rule, status, _ = _rule_for_element(
+            "A-PUERTASVENTANAS", None, DEFAULT_RULES,
+        )
+        self.assertEqual(ambiguous_rule.kind, "ignore")
+        self.assertEqual(status, "AMBIGUOUS")
+        ungrounded_rule, status, _ = _rule_for_element(
+            "A-TUBERIA", None, DEFAULT_RULES,
+        )
+        self.assertIsNone(ungrounded_rule.mep_discipline)
+        self.assertEqual(status, "UNCLASSIFIED")
+
+    def test_small_explicit_mep_dxf_creates_grouped_ifc_systems_and_viewer_metadata(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        layers = (
+            ("E-LUCES", 0.0),
+            ("E-TOMAS", 1.0),
+            ("E-TABLERO", 2.0),
+            ("P-AGUA", 3.0),
+            ("G-GAS", 4.0),
+            ("H-DUCTO", 5.0),
+            ("H-DIFUSOR", 6.0),
+            ("I-INCENDIO", 7.0),
+        )
+        for layer, x in layers:
+            modelspace.add_lwpolyline(
+                [(x, 0), (x + 0.2, 0), (x + 0.2, 0.2), (x, 0.2)],
+                close=True,
+                dxfattribs={"layer": layer},
+            )
+        sanitary_block = document.blocks.new("LAVABO PEDESTAL")
+        sanitary_block.add_lwpolyline(
+            [(0, 0), (0.4, 0), (0.4, 0.3), (0, 0.3)],
+            close=True,
+        )
+        modelspace.add_blockref(
+            "LAVABO PEDESTAL", (9.0, 0.0),
+            dxfattribs={"layer": "A-MOBILIARIO FIJO"},
+        )
+        storeys = default_storeys()
+        records = extract_meshes(document, DEFAULT_RULES, storeys)
+        self.assertEqual(
+            {
+                (record.ifc_class, record.psets["BIMPro_MEP"]["Discipline"])
+                for record in records
+            },
+            {
+                ("IfcLightFixture", "electrical"),
+                ("IfcOutlet", "electrical"),
+                ("IfcElectricDistributionBoard", "electrical"),
+                ("IfcPipeSegment", "water"),
+                ("IfcPipeSegment", "gas"),
+                ("IfcSanitaryTerminal", "water"),
+                ("IfcDuctSegment", "hvac"),
+                ("IfcAirTerminal", "hvac"),
+                ("IfcFireSuppressionTerminal", "fire"),
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "explicit-mep.ifc"
+            build_ifc(records, storeys, "MEP fixture", "Tester", "Test Lab", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+            logger = json_logger()
+            validate(str(output), logger, express_rules=True)
+            self.assertEqual(logger.statements, [])
+            self.assertEqual(len(model.by_type("IfcLightFixture")), 1)
+            self.assertEqual(len(model.by_type("IfcOutlet")), 1)
+            self.assertEqual(len(model.by_type("IfcElectricDistributionBoard")), 1)
+            self.assertEqual(len(model.by_type("IfcPipeSegment")), 2)
+            self.assertEqual(len(model.by_type("IfcSanitaryTerminal")), 1)
+            self.assertEqual(len(model.by_type("IfcDuctSegment")), 1)
+            self.assertEqual(len(model.by_type("IfcAirTerminal")), 1)
+            self.assertEqual(len(model.by_type("IfcFireSuppressionTerminal")), 1)
+            self.assertEqual(len(model.by_type("IfcCableSegment")), 0)
+
+            systems = {
+                ifcopenshell.util.element.get_psets(system)["Pset_BIMPro_ConceptualSystem"]["Discipline"]: system
+                for system in model.by_type("IfcDistributionSystem")
+            }
+            expected_members = {
+                "water": 2, "gas": 1, "electrical": 3, "hvac": 2, "fire": 1,
+            }
+            for discipline, member_count in expected_members.items():
+                with self.subTest(discipline=discipline):
+                    system = systems[discipline]
+                    system_pset = ifcopenshell.util.element.get_psets(system)[
+                        "Pset_BIMPro_ConceptualSystem"
+                    ]
+                    self.assertEqual(system_pset["Status"], "SOURCE_GEOMETRY_REQUIRES_REVIEW")
+                    self.assertEqual(len(system.IsGroupedBy), 1)
+                    self.assertEqual(
+                        len(system.IsGroupedBy[0].RelatedObjects), member_count,
+                    )
+
+        viewer_geometry, viewer_metadata = build_viewer_payload(
+            records, storeys, [], "MEP fixture",
+        )
+        self.assertEqual(
+            {item[0] for item in viewer_geometry},
+            {
+                "MEP - Electricidad", "MEP - Agua", "MEP - Gas",
+                "MEP - HVAC", "MEP - Incendio", "Sanitarios",
+            },
+        )
+        self.assertEqual(
+            {
+                item["psets"]["BIMPro_MEP"]["Discipline"]
+                for item in viewer_metadata["elems"].values()
+            },
+            {"electrical", "water", "gas", "hvac", "fire"},
+        )
+
+    def test_auto_completes_sparse_two_storey_house_as_reviewable_ifc(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_line((0, 0), (11000, 0), dxfattribs={"layer": "A-WALL"})
+        modelspace.add_line((0, 0), (0, 9000), dxfattribs={"layer": "A-WALL"})
+        paper = document.paperspace()
+        paper.add_text("Generic two-storey house")
+        paper.add_text("11000")
+        paper.add_text("9000")
+        stats = {}
+        records = extract_meshes(
+            document,
+            DEFAULT_RULES,
+            default_storeys(),
+            stats=stats,
+            source_filename="generic-house-s-101.dxf",
+        )
+        generated = [
+            record for record in records
+            if record.psets.get("BIMPro_AutoGeneration", {}).get("Profile")
+            == "RESIDENTIAL_GENERIC_TWO_STOREY"
+        ]
+        generated_classes = {record.ifc_class for record in generated}
+        self.assertEqual(
+            stats["auto_completion"]["status"],
+            "GENERATED_CONCEPTUAL_REVIEW_REQUIRED",
+        )
+        self.assertTrue(
+            {"IfcWall", "IfcDoor", "IfcWindow", "IfcSpace", "IfcSlab",
+             "IfcColumn", "IfcBeam", "IfcFooting", "IfcBuildingElementProxy"}
+            .issubset(generated_classes)
+        )
+        self.assertTrue(all(
+            record.psets["BIMPro_AutoGeneration"]["ControlReady"] is False
+            for record in generated
+        ))
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "generated.ifc"
+            result = build_ifc(
+                records, default_storeys(), "S-101", "Tester", "Test Lab", str(output),
+            )
+            viewer_geometry, viewer_metadata = build_viewer_payload(
+                records, default_storeys(), result["sensors"], "S-101",
+            )
+            model = ifcopenshell.open(str(output))
+            logger = json_logger()
+            validate(str(output), logger, express_rules=True)
+
+            self.assertEqual(logger.statements, [])
+            viewer_categories = {item[0] for item in viewer_geometry}
+            self.assertIn("Puertas", viewer_categories)
+            self.assertIn("Ventanas", viewer_categories)
+            self.assertIn("MEP - Agua", viewer_categories)
+            self.assertEqual(len(viewer_metadata["zones"]), 8)
+            self.assertGreater(len(model.by_type("IfcDoor")), 0)
+            self.assertGreater(len(model.by_type("IfcWindow")), 0)
+            self.assertEqual(len(model.by_type("IfcSpace")), 8)
+            self.assertEqual(len(model.by_type("IfcDistributionSystem")), 5)
+            self.assertEqual(len(model.by_type("IfcRelAssignsToGroup")), 5)
+            self.assertTrue(all(
+                proposal["component_count"] > 0
+                and proposal["route_count"] > 0
+                and proposal["control_ready"] is False
+                for proposal in result["mep_system_proposals"]
+            ))
+            generated_door = next(
+                element for element in model.by_type("IfcDoor")
+                if "AUTO_COMPLETION" in ifcopenshell.util.element.get_psets(element)["BIMPro_Source"]["CapaDXF"]
+            )
+            auto_status = ifcopenshell.util.element.get_psets(
+                generated_door,
+            )["Pset_BIMPro_AutoGeneration"]
+            self.assertEqual(auto_status["Status"], "CONCEPTUAL_PENDING_REVIEW")
+            self.assertFalse(auto_status["ControlReady"])
 
     def test_exports_furniture_catalog_metadata_and_material_without_replacing_dxf_footprint(self):
         with tempfile.TemporaryDirectory() as directory:

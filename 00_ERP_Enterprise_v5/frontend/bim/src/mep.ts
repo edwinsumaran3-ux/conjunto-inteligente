@@ -26,7 +26,7 @@ interface IfcReader {
   GetNameFromTypeCode(type: number): string;
 }
 
-const COMPONENT_TYPES = /^(IFC(PIPE|CABLE|DUCT|FLOW|VALVE|PUMP|TANK|FAN|AIRTERMINAL|ELECTRIC|SANITARY|DISTRIBUTION))/;
+const COMPONENT_TYPES = /^(IFC(PIPE|CABLE|DUCT|FLOW|VALVE|PUMP|TANK|FAN|AIRTERMINAL|LIGHTFIXTURE|OUTLET|FIRESUPPRESSIONTERMINAL|ELECTRIC|SANITARY|DISTRIBUTION))/;
 const text = (value: unknown): string => {
   if (value == null) return "";
   if (typeof value === "object" && "value" in value) return String((value as { value: unknown }).value ?? "");
