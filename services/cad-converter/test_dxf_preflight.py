@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 import ezdxf
 
@@ -166,6 +167,58 @@ class DxfPreflightTests(unittest.TestCase):
         self.assertEqual(mep_gap["status"], "CONCEPTUAL_PENDING_REVIEW")
         self.assertIn("No se generaron rutas ni componentes físicos", mep_gap["finding"])
         self.assertEqual(assessment["generated"]["mep_system_proposals"], [proposal])
+
+    def test_sanitation_marks_generated_openings_and_mep_as_review_not_missing(self):
+        preflight = {
+            "source": {"filename": "house.dxf", "sha256": "a" * 64, "entity_count_modelspace": 10},
+            "discipline_coverage": {
+                "structure": {"status": "EVIDENCE_FOUND"},
+                "mep": {"status": "NOT_DETECTED"},
+            },
+            "layer_analysis": {"ambiguous_entity_count": 0},
+        }
+        generated_psets = {
+            "BIMPro_AutoGeneration": {
+                "Profile": "RESIDENTIAL_GENERIC_TWO_STOREY",
+                "ControlReady": False,
+            },
+        }
+        records = [
+            SimpleNamespace(category="Puertas", ifc_class="IfcDoor", psets=generated_psets),
+            SimpleNamespace(category="Ventanas", ifc_class="IfcWindow", psets=generated_psets),
+            SimpleNamespace(category="Cubiertas", ifc_class="IfcRoof", psets=generated_psets),
+        ]
+        proposal = {
+            "discipline": "water",
+            "name": "Agua potable y sanitaria",
+            "proposal": "Separar conceptualmente agua potable y evacuación sanitaria.",
+            "missing_inputs": "Puntos, caudales, diámetros y conexiones.",
+            "component_count": 4,
+            "route_count": 2,
+            "routes_generated": True,
+            "control_ready": False,
+        }
+
+        assessment = build_sanitation_assessment(
+            preflight,
+            records,
+            {},
+            {"status": "HEADER_USED", "selected_interpretation": "mm"},
+            "none",
+            {"element_count": 3, "material_specified_count": 3},
+            [proposal],
+        )
+        gaps = {gap["id"]: gap for gap in assessment["unresolved"]["gaps"]}
+
+        self.assertEqual(gaps["MEP_WATER_DESIGN_REQUIRED"]["severity"], "REVIEW_REQUIRED")
+        self.assertEqual(gaps["DOORS_AUTO_GENERATED_REVIEW"]["severity"], "REVIEW_REQUIRED")
+        self.assertEqual(gaps["WINDOWS_AUTO_GENERATED_REVIEW"]["severity"], "REVIEW_REQUIRED")
+        self.assertIn("AUTO_GENERATED", gaps["ROOF_AND_SLAB_DESIGN"]["status"])
+        self.assertEqual(
+            assessment["generated"]["auto_completion"]["element_count"],
+            len(records),
+        )
+        self.assertEqual(assessment["contract_budget_eligibility"], "NOT_READY")
 
 
 if __name__ == "__main__":

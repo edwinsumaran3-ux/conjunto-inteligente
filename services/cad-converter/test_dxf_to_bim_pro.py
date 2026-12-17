@@ -156,6 +156,31 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(walls), 1)
         self.assertEqual(walls[0].psets["BIMPro_Source"]["CapaDXF"], "A-WALL")
 
+    def test_preserves_generic_mechanical_linework_without_importing_hatches_or_dimensions(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        for index, layer in enumerate(("M-THIN", "M-VISIBLE", "M-HIDDEN")):
+            modelspace.add_line((0, index), (2, index), dxfattribs={"layer": layer})
+        modelspace.add_line((0, 4), (2, 4), dxfattribs={"layer": "A-WALL-PATT"})
+        modelspace.add_line((0, 5), (2, 5), dxfattribs={"layer": "A-DIMS"})
+
+        stats = {}
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), "m", stats=stats)
+
+        self.assertEqual(len(records), 3)
+        self.assertEqual(stats["preserved_generic_geometry_count"], 3)
+        self.assertTrue(all(
+            record.ifc_class == "IfcBuildingElementProxy"
+            and record.category == "Geometría CAD preservada"
+            and record.psets["BIMPro_Source"]["RequiresProfessionalReview"]
+            for record in records
+        ))
+        self.assertEqual(
+            {record.psets["BIMPro_Source"]["CapaDXF"] for record in records},
+            {"M-THIN", "M-VISIBLE", "M-HIDDEN"},
+        )
+
     def test_pitched_roof_mesh_has_slope_and_closed_shell(self):
         hull = [(0.0, 0.0), (6.0, 0.0), (6.0, 10.0), (0.0, 10.0)]
 
