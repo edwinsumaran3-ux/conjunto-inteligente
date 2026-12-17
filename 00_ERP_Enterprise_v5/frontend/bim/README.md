@@ -40,6 +40,8 @@ Los valores de ocupación y monitoreo están identificados como DEMO y no deben 
 
 La opción **IFC de ejemplo · torre_demo.ifc** conserva el visor IFC existente; los modelos IFC cargados/importados siguen disponibles por separado.
 
+El borrador BIM Pro de CS-05 se publica como demo estática en `public/cs05-bim-pro/`: el enlace de la pantalla inicial abre `viewer.html`, y también están disponibles `model.ifc`, `report.json` y el paquete ZIP. La conversión está marcada `NEEDS_REVIEW`; incluye ventanas inferidas, sistemas MEP conceptuales y cantidades geométricas preliminares. No representa telemetría ni sistemas conectados, no es un presupuesto aprobado y no se importa automáticamente a un tenant.
+
 La conversión DWG→DXF con LibreDWG 0.14 es experimental y requiere el worker aislado, token interno y revisión legal GPL aprobada. Después, el API autenticado reenvía el DXF al agente local; el API pasa el tenant del JWT y el servicio exige su token interno. Consulta [`../../docs/BIM_IMPORT_PIPELINE.md`](../../docs/BIM_IMPORT_PIPELINE.md) para el despliegue y las limitaciones. El perfil Compose de agentes es opcional: descarga el modelo local `llama3.2:3b` la primera vez y necesita memoria suficiente; no habilites el perfil en equipos que no puedan alojar el modelo.
 
 El workspace incorpora perfiles de coordinación y revisión en [`.github/agents/`](../../../.github/agents/) y el skill CAD→BIM en [`.github/skills/cad-to-bim-delivery/`](../../../.github/skills/cad-to-bim-delivery/). Estos perfiles preparan análisis y borradores trazables; no convierten CAD ni certifican diseños. La memoria aprobada del proyecto tampoco equivale a entrenar redes neuronales.
