@@ -14,6 +14,7 @@ function fakeIfcApi() {
     [101, { GlobalId: { value: "power-system" }, Name: { value: "Electrical power" }, PredefinedType: { value: "POWER" } }],
     [102, { GlobalId: { value: "water-system" }, Name: { value: "Agua potable" }, PredefinedType: { value: "WATER" } }],
     [103, { GlobalId: { value: "hvac-system" }, Name: { value: "HVAC ventilation" }, PredefinedType: { value: "VENTILATION" } }],
+    [104, { GlobalId: { value: "fire-proposal" }, Name: { value: "Propuesta conceptual — Protección contra incendios" }, Description: { value: "CONCEPTUAL_PENDING_REVIEW" }, PredefinedType: { value: "FIREPROTECTION" } }],
     [200, { RelatingGroup: { value: 100 }, RelatedObjects: [{ value: 1 }, { value: 2 }] }],
     [201, { RelatingGroup: { value: 101 }, RelatedObjects: [{ value: 3 }, { value: 4 }] }],
     [202, { RelatingGroup: { value: 102 }, RelatedObjects: [{ value: 5 }, { value: 6 }] }],
@@ -24,13 +25,13 @@ function fakeIfcApi() {
     [303, { RelatingPort: { value: 50 }, RelatedPort: { value: 60 } }],
   ]);
   const names = new Map<number, string>([
-    [100, "IFCDISTRIBUTIONSYSTEM"], [101, "IFCDISTRIBUTIONCIRCUIT"], [102, "IFCDISTRIBUTIONSYSTEM"], [103, "IFCDISTRIBUTIONSYSTEM"],
+    [100, "IFCDISTRIBUTIONSYSTEM"], [101, "IFCDISTRIBUTIONCIRCUIT"], [102, "IFCDISTRIBUTIONSYSTEM"], [103, "IFCDISTRIBUTIONSYSTEM"], [104, "IFCDISTRIBUTIONSYSTEM"],
   ]);
   const types = new Map<number, number>([
-    [100, IFC.IFCDISTRIBUTIONSYSTEM], [101, IFC.IFCDISTRIBUTIONCIRCUIT], [102, IFC.IFCDISTRIBUTIONSYSTEM], [103, IFC.IFCDISTRIBUTIONSYSTEM],
+    [100, IFC.IFCDISTRIBUTIONSYSTEM], [101, IFC.IFCDISTRIBUTIONCIRCUIT], [102, IFC.IFCDISTRIBUTIONSYSTEM], [103, IFC.IFCDISTRIBUTIONSYSTEM], [104, IFC.IFCDISTRIBUTIONSYSTEM],
   ]);
   const vectors = new Map<number, number[]>([
-    [IFC.IFCDISTRIBUTIONSYSTEM, [100, 102, 103]], [IFC.IFCDISTRIBUTIONCIRCUIT, [101]],
+    [IFC.IFCDISTRIBUTIONSYSTEM, [100, 102, 103, 104]], [IFC.IFCDISTRIBUTIONCIRCUIT, [101]],
     [IFC.IFCRELASSIGNSTOGROUP, [200, 201, 202, 203]], [IFC.IFCRELCONNECTSELEMENTS, [300]],
     [IFC.IFCRELCONNECTSPORTTOELEMENT, [301, 302]], [IFC.IFCRELCONNECTSPORTS, [303]],
   ]);
@@ -55,11 +56,12 @@ const meshes: MepMeshIdentity[] = [
 describe("topología MEP desde IFC", () => {
   it("clasifica sistemas y componentes por sus relaciones de grupo IFC", () => {
     const network = extractMepNetwork(fakeIfcApi(), 1, meshes);
-    expect(network.systems.map((system) => system.discipline).sort()).toEqual(["electrical", "gas", "hvac", "water"]);
+    expect(network.systems.map((system) => system.discipline).sort()).toEqual(["electrical", "fire", "gas", "hvac", "water"]);
     expect(network.components.find((component) => component.expressID === 1)?.discipline).toBe("gas");
     expect(network.components.find((component) => component.expressID === 3)?.discipline).toBe("electrical");
     expect(network.components.find((component) => component.expressID === 5)?.discipline).toBe("water");
     expect(network.components.find((component) => component.expressID === 7)?.discipline).toBe("hvac");
+    expect(network.systems.find((system) => system.expressID === 104)?.conceptual).toBe(true);
   });
 
   it("reconoce conexiones directas y conexiones de puerto a puerto", () => {
@@ -74,12 +76,19 @@ describe("topología MEP desde IFC", () => {
     const network = extractMepNetwork(fakeIfcApi(), 1, meshes);
     expect(summarizeMepLayers(network)).toEqual({
       counts: { water: 2, gas: 2, electrical: 2, hvac: 1, fire: 0 },
-      systems: 4, connections: 2, unclassified: 0,
+      systemCounts: { water: 1, gas: 1, electrical: 1, hvac: 1, fire: 1 },
+      systems: 5, conceptualSystems: 1, connections: 2, unclassified: 0,
     });
   });
 
   it("no adivina el sistema de tuberías genéricas sin asignación IFC", () => {
     expect(classifyMepDiscipline("IFCPIPESEGMENT", ["Pipe segment"])).toBe("unknown");
+  });
+
+  it("clasifica nombres de disciplinas MEP en español", () => {
+    expect(classifyMepDiscipline("IFCDISTRIBUTIONSYSTEM", ["Agua potable y sanitaria"])).toBe("water");
+    expect(classifyMepDiscipline("IFCDISTRIBUTIONSYSTEM", ["Eléctrico e iluminación"])).toBe("electrical");
+    expect(classifyMepDiscipline("IFCDISTRIBUTIONSYSTEM", ["Protección contra incendios"])).toBe("fire");
   });
 
   it("reporta el IFC demo sin redes asignadas, aunque tenga bomba y tanque", async () => {

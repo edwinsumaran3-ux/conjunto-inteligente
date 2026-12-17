@@ -175,6 +175,42 @@ def test_budget_calculation_keeps_unspecified_roof_unpriced():
     assert roof_line["unit"] == "m²"
     assert roof_line["price_source"] == "NO_PRICE"
     assert "STRUCTURAL_BEAMS_NOT_MODELLED" in budget["summary"]["scope_gaps"]
+    assert budget["summary"]["scope_coverage"]["openings"]["doors"]["status"] == "NOT_MODELED"
+    assert budget["summary"]["scope_coverage"]["systems"]["water"]["status"] == "NOT_MODELED"
+    assert budget["summary"]["scope_coverage"]["control_ready"] is False
+
+
+def test_cs05_scope_coverage_counts_doors_and_windows_from_extracted_features():
+    budget = calculate_cs05_budget(
+        "unused.ifc",
+        {},
+        features=[
+            {
+                "global_id": "door-guid",
+                "express_id": 1,
+                "entity_class": "IfcDoor",
+                "name": "Puerta principal",
+                "storey": "Planta Baja",
+                "material": "Madera",
+                "length": 0.9,
+                "height": 2.1,
+            },
+            {
+                "global_id": "window-guid",
+                "express_id": 2,
+                "entity_class": "IfcWindow",
+                "name": "Ventana sala",
+                "storey": "Planta Baja",
+                "length": 1.2,
+                "height": 1.0,
+            },
+        ],
+    )
+
+    coverage = budget["summary"]["scope_coverage"]
+    assert coverage["openings"]["doors"]["element_count"] == 1
+    assert coverage["openings"]["windows"]["element_count"] == 1
+    assert "WATER_SYSTEM_NOT_MODELED" in budget["summary"]["scope_gaps"]
 
 
 def test_budget_classifies_named_intermediate_slab_and_excludes_garage_from_residential_area():

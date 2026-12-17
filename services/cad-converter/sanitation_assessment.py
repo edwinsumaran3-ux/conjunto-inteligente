@@ -12,8 +12,10 @@ def build_sanitation_assessment(
     unit_decision: dict[str, Any],
     roof_configuration: str,
     takeoff_summary: dict[str, Any],
+    mep_system_proposals: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     categories = Counter(record.category for record in records)
+    ifc_classes = Counter(record.ifc_class for record in records)
     disciplines = preflight.get("discipline_coverage", {})
     layer_analysis = preflight.get("layer_analysis", {})
     ambiguous_count = int(layer_analysis.get("ambiguous_entity_count", 0))
@@ -132,17 +134,52 @@ def build_sanitation_assessment(
         gaps.append({
             "id": "MEP_DISCIPLINE_NOT_EVIDENCED",
             "severity": "BLOCKING",
-            "status": "NOT_DETECTED_IN_LAYER_NAMES",
+            "status": "CONCEPTUAL_ONLY" if mep_system_proposals else "NOT_DETECTED_IN_LAYER_NAMES",
             "finding": (
-                "El preanálisis no encontró evidencia MEP en nombres de capa. No se generaron "
-                "rutas, conexiones ni capacidades de instalaciones."
+                (
+                    "El IFC incluye grupos MEP conceptuales para el perfil residencial Colombia, "
+                    "pero no contiene rutas, componentes, conexiones ni capacidades."
+                    if mep_system_proposals else
+                    "El preanálisis no encontró evidencia MEP en los nombres de capa; no se "
+                    "demostró una red física con componentes, conexiones ni capacidades."
+                )
             ),
             "required_action": (
-                "Aportar planos coordinados de electricidad, sanitaria/hidráulica, gas, HVAC y "
-                "protección contra incendios según el alcance; definir equipos, diámetros, "
-                "capacidades, materiales y puntos de conexión."
+                "Aportar planos coordinados por disciplina; completar equipos, diámetros, "
+                "capacidades, materiales, conexiones y puntos de control con profesionales responsables."
             ),
             "responsible": "Especialistas MEP",
+        })
+    for ifc_class, label, gap_id in (
+        ("IfcDoor", "puertas", "DOORS_NOT_MODELED"),
+        ("IfcWindow", "ventanas", "WINDOWS_NOT_MODELED"),
+    ):
+        if ifc_classes[ifc_class] == 0:
+            gaps.append({
+                "id": gap_id,
+                "severity": "BLOCKING",
+                "status": "NOT_FOUND_IN_SOURCE_EVIDENCE",
+                "finding": f"No se generaron {label} desde las entidades y capas reconocibles del DXF.",
+                "required_action": (
+                    "Aportar o confirmar las capas, bloques, cuadro de vanos y dimensiones de "
+                    f"{label}; no se crearán elementos sin evidencia geométrica verificable."
+                ),
+                "responsible": "Arquitecto / modelador BIM",
+            })
+    for proposal in mep_system_proposals or []:
+        gaps.append({
+            "id": f"MEP_{str(proposal['discipline']).upper()}_DESIGN_REQUIRED",
+            "severity": "BLOCKING",
+            "status": "CONCEPTUAL_PENDING_REVIEW",
+            "finding": (
+                f"{proposal['name']}: {proposal['proposal']} No se generaron rutas ni componentes "
+                "físicos en el IFC."
+            ),
+            "required_action": (
+                f"Completar y validar profesionalmente: {proposal['missing_inputs']} "
+                "Asignar equipos y sensores antes de habilitar control digital."
+            ),
+            "responsible": "Especialista de la disciplina",
         })
     if material_count < quantity_count:
         gaps.append({
@@ -231,6 +268,11 @@ def build_sanitation_assessment(
         "generated": {
             "element_count": len(records),
             "category_counts": dict(sorted(categories.items())),
+            "opening_counts": {
+                "doors": ifc_classes["IfcDoor"],
+                "windows": ifc_classes["IfcWindow"],
+            },
+            "mep_system_proposals": mep_system_proposals or [],
             "unit_decision": unit_decision,
             "roof_configuration": roof_configuration,
             "completed_or_proposed_items": completed,

@@ -9,6 +9,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from .ifc_scope_coverage import build_ifc_scope_coverage
+
 
 _CURRENCY = {"CO": "COP", "PE": "PEN"}
 _UNIT_ALIASES = {
@@ -67,6 +69,7 @@ def build_ifc_budget_proposal(
     if country_code not in _CURRENCY:
         raise ValueError(f"Unsupported budget country: {country_code}")
     model = ifcopenshell.open(str(ifc_path))
+    scope_coverage = build_ifc_scope_coverage(model)
     materials_by_id = _material_names(model)
     products_by_id = {
         int(product.id()): product
@@ -228,7 +231,11 @@ def build_ifc_budget_proposal(
         "direct_cost_only": True,
         "taxes_and_indirect_costs": "NOT_INCLUDED",
         "scope_complete": False,
-        "scope_gaps": ["IFC no demuestra integridad del alcance de construcción"],
+        "scope_gaps": [
+            "IFC no demuestra integridad del alcance de construcción",
+            *scope_coverage["gaps"],
+        ],
+        "scope_coverage": scope_coverage,
         "disclaimer": (
             "Propuesta parcial basada en cantidades IFC y coincidencias exactas con precios del catálogo. "
             "No incluye partidas no modeladas, mano de obra, equipos, impuestos ni costos indirectos; "
@@ -244,6 +251,11 @@ def build_ifc_budget_proposal(
         alerts.append({
             "code": "catalog_prices_missing",
             "detail": f"{len(unpriced_lines)} líneas no tienen una coincidencia exacta de precio y unidad.",
+        })
+    for gap in scope_coverage["gaps"]:
+        alerts.append({
+            "code": f"ifc_scope_{gap.lower()}",
+            "detail": f"Brecha de alcance IFC: {gap}.",
         })
     output = {"lines": lines, "summary": summary, "alerts": alerts}
     output["output_sha256"] = hashlib.sha256(

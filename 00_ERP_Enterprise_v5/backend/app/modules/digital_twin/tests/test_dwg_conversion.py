@@ -1,3 +1,5 @@
+import asyncio
+import os
 import unittest
 from unittest.mock import patch
 
@@ -5,6 +7,92 @@ from backend.app.modules.digital_twin.api import dwg_conversion
 
 
 class DwgConversionTests(unittest.TestCase):
+    def test_capabilities_report_unconfigured_converter_without_network_call(self):
+        variables = {
+            "DWG_CONVERTER_URL": "",
+            "DWG_CONVERTER_TOKEN": "",
+            "DWG_CONVERSION_ENABLED": "true",
+            "DWG_CONVERSION_GPL_REVIEWED": "true",
+        }
+        with patch.dict(os.environ, variables), patch.object(dwg_conversion, "_converter_is_healthy") as healthcheck:
+            result = asyncio.run(dwg_conversion.conversion_capabilities())
+
+        self.assertEqual(
+            result,
+            {
+                "converter_available": False,
+                "dxf_to_ifc_enabled": False,
+                "dwg_to_dxf_enabled": False,
+                "reason": "not_configured",
+            },
+        )
+        healthcheck.assert_not_called()
+
+    def test_capabilities_require_worker_health_and_explicit_dwg_approval(self):
+        variables = {
+            "DWG_CONVERTER_URL": "http://cad-converter:8080",
+            "DWG_CONVERTER_TOKEN": "test-token",
+            "DWG_CONVERSION_ENABLED": "true",
+            "DWG_CONVERSION_GPL_REVIEWED": "false",
+        }
+        with patch.dict(os.environ, variables), patch.object(
+            dwg_conversion, "_converter_is_healthy", return_value=True
+        ):
+            result = asyncio.run(dwg_conversion.conversion_capabilities())
+
+        self.assertTrue(result["converter_available"])
+        self.assertTrue(result["dxf_to_ifc_enabled"])
+        self.assertFalse(result["dwg_to_dxf_enabled"])
+        self.assertEqual(result["reason"], "gpl_review_required")
+
+    def test_capabilities_disable_all_conversion_when_worker_is_unreachable(self):
+        variables = {
+            "DWG_CONVERTER_URL": "http://cad-converter:8080",
+            "DWG_CONVERTER_TOKEN": "test-token",
+            "DWG_CONVERSION_ENABLED": "true",
+            "DWG_CONVERSION_GPL_REVIEWED": "true",
+        }
+        with patch.dict(os.environ, variables), patch.object(
+            dwg_conversion, "_converter_is_healthy", return_value=False
+        ):
+            result = asyncio.run(dwg_conversion.conversion_capabilities())
+
+        self.assertEqual(result["reason"], "unavailable")
+        self.assertFalse(result["dxf_to_ifc_enabled"])
+        self.assertFalse(result["dwg_to_dxf_enabled"])
+
+    def test_capabilities_enable_dwg_only_after_all_gates_pass(self):
+        variables = {
+            "DWG_CONVERTER_URL": "http://cad-converter:8080",
+            "DWG_CONVERTER_TOKEN": "test-token",
+            "DWG_CONVERSION_ENABLED": "true",
+            "DWG_CONVERSION_GPL_REVIEWED": "true",
+        }
+        with patch.dict(os.environ, variables), patch.object(
+            dwg_conversion, "_converter_is_healthy", return_value=True
+        ):
+            result = asyncio.run(dwg_conversion.conversion_capabilities())
+
+        self.assertTrue(result["dxf_to_ifc_enabled"])
+        self.assertTrue(result["dwg_to_dxf_enabled"])
+        self.assertIsNone(result["reason"])
+
+    def test_capabilities_keep_dwg_disabled_without_explicit_enable_flag(self):
+        variables = {
+            "DWG_CONVERTER_URL": "http://cad-converter:8080",
+            "DWG_CONVERTER_TOKEN": "test-token",
+            "DWG_CONVERSION_ENABLED": "false",
+            "DWG_CONVERSION_GPL_REVIEWED": "true",
+        }
+        with patch.dict(os.environ, variables), patch.object(
+            dwg_conversion, "_converter_is_healthy", return_value=True
+        ):
+            result = asyncio.run(dwg_conversion.conversion_capabilities())
+
+        self.assertTrue(result["dxf_to_ifc_enabled"])
+        self.assertFalse(result["dwg_to_dxf_enabled"])
+        self.assertEqual(result["reason"], "dwg_disabled")
+
     def test_conversion_flags_require_explicit_true(self):
         self.assertTrue(dwg_conversion._enabled("true"))
         self.assertTrue(dwg_conversion._enabled("YES"))

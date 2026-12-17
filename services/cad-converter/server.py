@@ -230,10 +230,12 @@ class Handler(BaseHTTPRequestHandler):
                         "ifc_entity_count": len(model.by_type("IfcRoot")),
                         "sensor_count": len(sensors),
                         "space_count": len(spaces),
+                        "mep_system_proposals": ifc_info.get("mep_system_proposals", []),
                         "viewer_bytes": len(viewer_html.encode("utf-8")),
                         "warnings": [
                             "La geometría y clasificación fueron inferidas desde DXF.",
                             "Las alturas, materiales, relaciones y sensores requieren revisión profesional.",
+                            "Los cinco grupos MEP son conceptuales; no incluyen rutas, equipos ni conexiones para control.",
                             "El IFC es un borrador incompleto hasta resolver las ambigüedades y disciplinas no documentadas.",
                         ],
                     }
@@ -279,6 +281,7 @@ class Handler(BaseHTTPRequestHandler):
                         report["unit_decision"],
                         roof_configuration,
                         report["takeoff_summary"],
+                        report["mep_system_proposals"],
                     )
                     report["warnings"].append(
                         "El takeoff descargable contiene estimaciones geométricas preliminares, "
