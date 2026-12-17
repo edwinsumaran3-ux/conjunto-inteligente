@@ -16,9 +16,10 @@ function fakeIfcApi() {
     [103, { GlobalId: { value: "hvac-system" }, Name: { value: "HVAC ventilation" }, PredefinedType: { value: "VENTILATION" } }],
     [104, { GlobalId: { value: "fire-proposal" }, Name: { value: "Propuesta conceptual — Protección contra incendios" }, Description: { value: "CONCEPTUAL_PENDING_REVIEW" }, PredefinedType: { value: "FIREPROTECTION" } }],
     [200, { RelatingGroup: { value: 100 }, RelatedObjects: [{ value: 1 }, { value: 2 }] }],
-    [201, { RelatingGroup: { value: 101 }, RelatedObjects: [{ value: 3 }, { value: 4 }] }],
+    [201, { RelatingGroup: { value: 101 }, RelatedObjects: [{ value: 3 }, { value: 4 }, { value: 8 }, { value: 9 }] }],
     [202, { RelatingGroup: { value: 102 }, RelatedObjects: [{ value: 5 }, { value: 6 }] }],
     [203, { RelatingGroup: { value: 103 }, RelatedObjects: [{ value: 7 }] }],
+    [204, { RelatingGroup: { value: 104 }, RelatedObjects: [{ value: 10 }] }],
     [300, { RelatingElement: { value: 1 }, RelatedElement: { value: 2 } }],
     [301, { RelatingPort: { value: 50 }, RelatedElement: { value: 5 } }],
     [302, { RelatingPort: { value: 60 }, RelatedElement: { value: 6 } }],
@@ -32,7 +33,7 @@ function fakeIfcApi() {
   ]);
   const vectors = new Map<number, number[]>([
     [IFC.IFCDISTRIBUTIONSYSTEM, [100, 102, 103, 104]], [IFC.IFCDISTRIBUTIONCIRCUIT, [101]],
-    [IFC.IFCRELASSIGNSTOGROUP, [200, 201, 202, 203]], [IFC.IFCRELCONNECTSELEMENTS, [300]],
+    [IFC.IFCRELASSIGNSTOGROUP, [200, 201, 202, 203, 204]], [IFC.IFCRELCONNECTSELEMENTS, [300]],
     [IFC.IFCRELCONNECTSPORTTOELEMENT, [301, 302]], [IFC.IFCRELCONNECTSPORTS, [303]],
   ]);
   return {
@@ -51,6 +52,9 @@ const meshes: MepMeshIdentity[] = [
   { expressID: 5, globalId: "pump-water", ifcType: "IFCPUMP", name: "Water pump" },
   { expressID: 6, globalId: "tank-water", ifcType: "IFCTANK", name: "Water tank" },
   { expressID: 7, globalId: "duct-hvac", ifcType: "IFCDUCTSEGMENT", name: "Supply duct" },
+  { expressID: 8, globalId: "light-1", ifcType: "IFCLIGHTFIXTURE", name: "Ceiling light" },
+  { expressID: 9, globalId: "outlet-1", ifcType: "IFCOUTLET", name: "Wall outlet" },
+  { expressID: 10, globalId: "sprinkler-1", ifcType: "IFCFIRESUPPRESSIONTERMINAL", name: "Sprinkler" },
 ];
 
 describe("topología MEP desde IFC", () => {
@@ -61,6 +65,9 @@ describe("topología MEP desde IFC", () => {
     expect(network.components.find((component) => component.expressID === 3)?.discipline).toBe("electrical");
     expect(network.components.find((component) => component.expressID === 5)?.discipline).toBe("water");
     expect(network.components.find((component) => component.expressID === 7)?.discipline).toBe("hvac");
+    expect(network.components.find((component) => component.expressID === 8)?.discipline).toBe("electrical");
+    expect(network.components.find((component) => component.expressID === 9)?.discipline).toBe("electrical");
+    expect(network.components.find((component) => component.expressID === 10)?.discipline).toBe("fire");
     expect(network.systems.find((system) => system.expressID === 104)?.conceptual).toBe(true);
   });
 
@@ -75,7 +82,7 @@ describe("topología MEP desde IFC", () => {
   it("resume capas por componentes asignados, no por geometría adivinada", () => {
     const network = extractMepNetwork(fakeIfcApi(), 1, meshes);
     expect(summarizeMepLayers(network)).toEqual({
-      counts: { water: 2, gas: 2, electrical: 2, hvac: 1, fire: 0 },
+      counts: { water: 2, gas: 2, electrical: 4, hvac: 1, fire: 1 },
       systemCounts: { water: 1, gas: 1, electrical: 1, hvac: 1, fire: 1 },
       systems: 5, conceptualSystems: 1, connections: 2, unclassified: 0,
     });
@@ -83,6 +90,9 @@ describe("topología MEP desde IFC", () => {
 
   it("no adivina el sistema de tuberías genéricas sin asignación IFC", () => {
     expect(classifyMepDiscipline("IFCPIPESEGMENT", ["Pipe segment"])).toBe("unknown");
+    expect(classifyMepDiscipline("IFCLIGHTFIXTURE")).toBe("unknown");
+    expect(classifyMepDiscipline("IFCOUTLET")).toBe("unknown");
+    expect(classifyMepDiscipline("IFCFIRESUPPRESSIONTERMINAL")).toBe("unknown");
   });
 
   it("clasifica nombres de disciplinas MEP en español", () => {
