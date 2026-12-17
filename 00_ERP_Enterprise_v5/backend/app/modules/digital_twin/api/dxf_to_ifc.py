@@ -29,7 +29,7 @@ MAX_IFC_BYTES = 150 * 1024 * 1024
 MAX_BIM_PRO_BYTES = 200 * 1024 * 1024
 MAX_CONVERSION_REPORT_BYTES = 16 * 1024 * 1024
 CONVERTER_TIMEOUT_SECONDS = 300
-BIM_PRO_VERSION = "2.6.7"
+BIM_PRO_VERSION = "2.6.8"
 ROOF_CONFIGURATIONS = {
     "pitched",
     "residential-slabs-015",
@@ -67,6 +67,24 @@ def _model_version(
         f"-u{unit_codes[unit_override]}-s{selection_codes[unit_selection_mode]}"
     )
     return f"dxf-{source_sha256[:12]}-{conversion_version}"
+
+
+def _converter_engine(
+    pro: bool,
+    unit_override: str = "header",
+    roof_configuration: str = "none",
+    unit_selection_mode: str = "manual",
+) -> str:
+    engine = (
+        f"ezdxf-1.4.5+IfcOpenShell-0.9.0+BIMPro-{BIM_PRO_VERSION}"
+        if pro else "ezdxf-1.4.5+IfcOpenShell-0.9.0"
+    )
+    if pro and unit_override != "header":
+        engine += f"+units-{unit_override}"
+    if pro:
+        engine += f"+unit-selection-{unit_selection_mode}"
+        engine += f"+roof-{roof_configuration}"
+    return engine
 
 
 async def _read_limited_body(request: Request) -> bytes:
@@ -255,16 +273,9 @@ async def convert_dxf_to_ifc(
     content = await _read_limited_body(request)
     source_sha256 = hashlib.sha256(content).hexdigest()
     tenant = UUID(auth.tenant_id)
-    converter_engine = (
-        f"ezdxf-1.4.5+IfcOpenShell-0.9.0+BIMPro-{BIM_PRO_VERSION}"
-        if pro else "ezdxf-1.4.5+IfcOpenShell-0.9.0"
+    converter_engine = _converter_engine(
+        pro, unit_override, roof_configuration, unit_selection_mode,
     )
-    if pro and unit_override != "header":
-        converter_engine += f"+units-{unit_override}"
-    if pro:
-        converter_engine += f"+unit-selection-{unit_selection_mode}"
-    if pro:
-        converter_engine += f"+roof-{roof_configuration}"
     existing = (
         await session.execute(
             text(
