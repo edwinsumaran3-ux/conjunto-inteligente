@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -19,6 +21,25 @@ logger = logging.getLogger(__name__)
 MAX_DXF_BYTES = 10 * 1024 * 1024
 MAX_AGENT_RESPONSE_BYTES = 1024 * 1024
 AGENT_TIMEOUT_SECONDS = 300
+
+
+def sign_agent_analysis(analysis: dict, token: str, tenant_id: str) -> str:
+    payload = json.dumps(
+        {"analysis": analysis, "tenant_id": tenant_id},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(token.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def verify_agent_analysis_signature(
+    analysis: dict, token: str, tenant_id: str, signature: object,
+) -> bool:
+    if not token or not isinstance(signature, str):
+        return False
+    expected = sign_agent_analysis(analysis, token, tenant_id)
+    return hmac.compare_digest(expected, signature)
 
 
 def _safe_dxf_filename(filename: str) -> str:
@@ -66,6 +87,29 @@ def _post_to_agent(url: str, token: str, tenant_id: str, filename: str, content:
         result = json.loads(body)
         if not isinstance(result, dict) or result.get("status") != "analysis-only":
             raise ValueError("The CAD agent response did not match the analysis contract.")
+        source = result.get("source")
+        if not isinstance(source, dict) or source.get("sha256") != hashlib.sha256(content).hexdigest():
+            raise ValueError("The CAD agent response does not match the submitted DXF.")
+        agents = result.get("agents")
+        if not isinstance(agents, list) or not agents:
+            raise ValueError("The CAD agent response contains no agent reports.")
+        names = set()
+        for agent in agents:
+            if (
+                not isinstance(agent, dict)
+                or not isinstance(agent.get("agent"), str)
+                or not agent["agent"].strip()
+                or agent["agent"] in names
+                or agent.get("status") != "analysis-only"
+                or not isinstance(agent.get("report"), str)
+                or not agent["report"].strip()
+                or agent.get("requires_human_review") is not True
+                or agent.get("professional_validation_required") is not True
+            ):
+                raise ValueError("The CAD agent response is missing a required agent report.")
+            names.add(agent["agent"])
+        if result.get("ifc_generated") is not False:
+            raise ValueError("The CAD agent response violated the analysis-only contract.")
         return result
 
 
@@ -86,7 +130,7 @@ async def analyze_cad_dxf(
     content = await _read_limited_body(request)
     safe_filename = _safe_dxf_filename(x_filename)
     try:
-        return await asyncio.to_thread(
+        analysis = await asyncio.to_thread(
             _post_to_agent,
             f"{agent_url}/cad-bim/analyze",
             agent_token,
@@ -94,6 +138,10 @@ async def analyze_cad_dxf(
             safe_filename,
             content,
         )
+        analysis["integrity_signature"] = sign_agent_analysis(
+            analysis, agent_token, auth.tenant_id,
+        )
+        return analysis
     except HTTPError as exc:
         logger.warning("CAD agent service returned HTTP %s", exc.code)
         if exc.code in {400, 413, 415, 422}:

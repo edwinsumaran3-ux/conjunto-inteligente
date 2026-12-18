@@ -4,6 +4,9 @@ import json
 import zipfile
 from unittest.mock import patch
 
+import pytest
+from fastapi import HTTPException
+
 from backend.app.modules.digital_twin.api import dxf_to_ifc
 
 
@@ -45,20 +48,20 @@ def test_model_version_is_scoped_to_converter_revision():
     source_sha256 = "a" * 64
 
     assert dxf_to_ifc._model_version(source_sha256, True) == (
-        "dxf-aaaaaaaaaaaa-bimpro-2.6.9-rnone-uh-sm"
+        "dxf-aaaaaaaaaaaa-bimpro-2.6.10-rnone-uh-sm"
     )
     assert dxf_to_ifc._model_version(source_sha256, True, "m") == (
-        "dxf-aaaaaaaaaaaa-bimpro-2.6.9-rnone-um-sm"
+        "dxf-aaaaaaaaaaaa-bimpro-2.6.10-rnone-um-sm"
     )
     assert dxf_to_ifc._model_version(
         source_sha256, True, "header", "residential-slabs-015"
-    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.9-rrs015-uh-sm"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.10-rrs015-uh-sm"
     assert dxf_to_ifc._model_version(
         source_sha256, True, "m", "residential-slabs-015-pitched", "manual"
-    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.9-rrs015p-um-sm"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.10-rrs015p-um-sm"
     assert dxf_to_ifc._model_version(
         source_sha256, True, "m", "none", "automatic"
-    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.9-rnone-um-sa"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.6.10-rnone-um-sa"
     assert len(
         dxf_to_ifc._model_version(
             source_sha256, True, "m", "residential-slabs-015-pitched", "manual"
@@ -72,15 +75,41 @@ def test_converter_engine_revision_invalidates_previous_bim_pro_cache(monkeypatc
     current_engine = dxf_to_ifc._converter_engine(
         True, "header", "none", "manual",
     )
-    monkeypatch.setattr(dxf_to_ifc, "BIM_PRO_VERSION", "2.6.8")
+    monkeypatch.setattr(dxf_to_ifc, "BIM_PRO_VERSION", "2.6.9")
 
     previous_engine = dxf_to_ifc._converter_engine(
         True, "header", "none", "manual",
     )
 
     assert current_engine != previous_engine
-    assert "BIMPro-2.6.9" in current_engine
-    assert "BIMPro-2.6.8" in previous_engine
+    assert "BIMPro-2.6.10" in current_engine
+    assert "BIMPro-2.6.9" in previous_engine
+
+
+def test_cad_agent_analysis_requires_matching_source_and_complete_unique_reports():
+    source_sha256 = "a" * 64
+    analysis = {
+        "status": "analysis-only",
+        "source": {"sha256": source_sha256},
+        "agents": [{
+            "agent": "cad_drawing_analyst",
+            "status": "analysis-only",
+            "report": "Evidencia revisada.",
+            "requires_human_review": True,
+            "professional_validation_required": True,
+        }],
+        "ifc_generated": False,
+    }
+
+    assert dxf_to_ifc._validate_cad_agent_analysis(analysis, source_sha256) is analysis
+    with pytest.raises(HTTPException) as mismatch:
+        dxf_to_ifc._validate_cad_agent_analysis(analysis, "b" * 64)
+    assert mismatch.value.status_code == 409
+
+    incomplete = {**analysis, "agents": []}
+    with pytest.raises(HTTPException) as missing:
+        dxf_to_ifc._validate_cad_agent_analysis(incomplete, source_sha256)
+    assert missing.value.status_code == 422
 
 
 def test_post_to_converter_pro_returns_ifc_viewer_and_report():

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import secrets
 from collections import Counter
@@ -287,8 +288,9 @@ async def analyze_cad_dxf(
         content.extend(chunk)
         if len(content) > MAX_DXF_BYTES:
             raise HTTPException(status_code=413, detail="DXF exceeds 10 MiB.")
+    source_content = bytes(content)
     try:
-        evidence = extract_dxf_evidence(bytes(content))
+        evidence = extract_dxf_evidence(source_content)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -348,7 +350,11 @@ async def analyze_cad_dxf(
         "status": "analysis-only",
         "professional_validation_required": True,
         "professional_validation_status": "PENDING_PROFESSIONAL_VALIDATION",
-        "source": {"filename": x_filename, **evidence},
+        "source": {
+            "filename": x_filename,
+            "sha256": hashlib.sha256(source_content).hexdigest(),
+            **evidence,
+        },
         "agents": reports,
         "warnings": [
             *evidence["warnings"],

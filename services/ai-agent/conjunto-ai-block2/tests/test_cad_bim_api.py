@@ -1,3 +1,4 @@
+import hashlib
 from uuid import uuid4
 
 import pytest
@@ -168,7 +169,9 @@ def test_cad_bim_endpoint_runs_review_gated_agents(monkeypatch):
     assert body["ifc_generated"] is False
     assert body["professional_validation_required"] is True
     assert body["professional_validation_status"] == "PENDING_PROFESSIONAL_VALIDATION"
+    assert body["source"]["sha256"] == hashlib.sha256(DXF_SAMPLE).hexdigest()
     assert len(body["agents"]) == 4
+    assert len({agent["agent"] for agent in body["agents"]}) == 4
     assert all(agent["requires_human_review"] for agent in body["agents"])
     assert all(agent["professional_validation_required"] for agent in body["agents"])
     assert all(agent["professional_validation_status"] == "PENDING_PROFESSIONAL_VALIDATION" for agent in body["agents"])

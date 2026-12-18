@@ -25,7 +25,8 @@ export interface CadAgentReport {
 export interface CadAgentAnalysis {
   request_id: string;
   status: "analysis-only";
-  source: { filename: string; entity_count: number; units: string; warnings: string[] };
+  integrity_signature: string;
+  source: { filename: string; sha256: string; entity_count: number; units: string; warnings: string[] };
   agents: CadAgentReport[];
   warnings: string[];
   ifc_generated: false;
@@ -243,6 +244,7 @@ export interface DxfToIfcConversion {
     sensor_count?: number;
     space_count?: number;
     warnings: string[];
+    cad_agent_analysis?: CadAgentAnalysis;
   };
   idempotent: boolean;
 }
@@ -589,6 +591,16 @@ export class Api {
       method: "POST",
       headers: { "Content-Type": "application/dxf", "X-Filename": filename },
       body: file,
+    }).then((response) => response.json());
+  }
+  attachCadAgentAnalysis(
+    conversionId: string,
+    analysis: CadAgentAnalysis,
+  ): Promise<{ conversion_id: string; report: DxfToIfcConversion["report"] }> {
+    return this.req(`/bim/conversions/${encodeURIComponent(conversionId)}/cad-analysis`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(analysis),
     }).then((response) => response.json());
   }
   preflightDxf(file: Blob, filename: string): Promise<DxfPreflightReport> {

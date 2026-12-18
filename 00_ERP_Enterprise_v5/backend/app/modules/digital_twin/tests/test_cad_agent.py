@@ -1,4 +1,5 @@
 from io import BytesIO
+import hashlib
 from urllib.error import HTTPError
 from uuid import uuid4
 
@@ -33,11 +34,21 @@ def test_proxy_sends_tenant_scoped_dxf_to_local_agent(monkeypatch):
     expected = {
         "request_id": str(uuid4()),
         "status": "analysis-only",
-        "source": {"filename": "plan.dxf"},
-        "agents": [],
+        "source": {"filename": "plan.dxf", "sha256": hashlib.sha256(b"0\nEOF\n").hexdigest()},
+        "agents": [{
+            "agent": "cad_drawing_analyst",
+            "label": "Analista CAD",
+            "status": "analysis-only",
+            "requires_human_review": True,
+            "professional_validation_required": True,
+            "report": "Evidencia analizada.",
+        }],
         "warnings": [],
         "ifc_generated": False,
     }
+    expected["integrity_signature"] = cad_agent.sign_agent_analysis(
+        expected, "internal-token", tenant_id,
+    )
 
     def fake_post(url, token, tenant, filename, content):
         forwarded.update(url=url, token=token, tenant=tenant, filename=filename, content=content)
@@ -65,6 +76,24 @@ def test_proxy_sends_tenant_scoped_dxf_to_local_agent(monkeypatch):
         "filename": "plan.dxf",
         "content": b"0\nEOF\n",
     }
+
+
+def test_agent_analysis_signature_detects_modified_reports():
+    analysis = {"request_id": "request-1", "source": {"sha256": "a" * 64}}
+    signature = cad_agent.sign_agent_analysis(analysis, "internal-token", "tenant-1")
+
+    assert cad_agent.verify_agent_analysis_signature(
+        analysis, "internal-token", "tenant-1", signature,
+    )
+    assert not cad_agent.verify_agent_analysis_signature(
+        {**analysis, "source": {"sha256": "b" * 64}},
+        "internal-token",
+        "tenant-1",
+        signature,
+    )
+    assert not cad_agent.verify_agent_analysis_signature(
+        analysis, "internal-token", "tenant-2", signature,
+    )
 
 
 def test_proxy_preserves_agent_dxf_validation_error(monkeypatch):
