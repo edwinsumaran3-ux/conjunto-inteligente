@@ -1950,6 +1950,305 @@ def _exclude_unattached_windows(recs: list, stats: dict | None,
     return kept
 
 
+def _inferred_window_panel(verts: list, tris: list) -> tuple | None:
+    if len(verts) != 8 or len(tris) < 12:
+        return None
+    base_z = min(point[2] for point in verts)
+    footprint = _convex_hull_xy([
+        point[:2] for point in verts if abs(point[2] - base_z) <= 1e-6
+    ])
+    if len(footprint) != 4:
+        return None
+    edge_lengths = [
+        math.dist(footprint[index], footprint[(index + 1) % 4])
+        for index in range(4)
+    ]
+    width, depth = max(edge_lengths), min(edge_lengths)
+    if not (0.35 <= width <= 4.0 and 0.02 <= depth <= 0.35 and width >= depth * 2.5):
+        return None
+    panel, panel_tris = prism(
+        [(x, y, base_z + INFERRED_WINDOW_SILL_M) for x, y in footprint],
+        INFERRED_WINDOW_HEIGHT_M,
+    )
+    return panel, panel_tris, width
+
+
+def _rectangular_wall_profile(record: MeshRec) -> dict | None:
+    if record.ifc_class != "IfcWall" or len(record.verts) != 8:
+        return None
+    z_levels = sorted({round(point[2], 6) for point in record.verts})
+    if len(z_levels) != 2 or z_levels[1] - z_levels[0] < 1.5:
+        return None
+    bottom = {
+        (round(point[0], 6), round(point[1], 6))
+        for point in record.verts if round(point[2], 6) == z_levels[0]
+    }
+    top = {
+        (round(point[0], 6), round(point[1], 6))
+        for point in record.verts if round(point[2], 6) == z_levels[1]
+    }
+    if len(bottom) != 4 or bottom != top:
+        return None
+    footprint = _convex_hull_xy(list(bottom))
+    if len(footprint) != 4:
+        return None
+    edges = [
+        (footprint[(index + 1) % 4][0] - footprint[index][0],
+         footprint[(index + 1) % 4][1] - footprint[index][1])
+        for index in range(4)
+    ]
+    lengths = [math.hypot(*edge) for edge in edges]
+    thickness, length = min(lengths), max(lengths)
+    if thickness < 0.05 or length < 1.0 or length / thickness < 4.0:
+        return None
+    if any(
+        abs(lengths[index] - lengths[(index + 2) % 4])
+        > max(0.02, lengths[index] * 0.02)
+        for index in range(2)
+    ):
+        return None
+    if any(
+        abs(edges[index][0] * edges[(index + 1) % 4][0]
+            + edges[index][1] * edges[(index + 1) % 4][1])
+        > lengths[index] * lengths[(index + 1) % 4] * 0.05
+        for index in range(4)
+    ):
+        return None
+    short_edges = [
+        index for index, edge_length in enumerate(lengths)
+        if edge_length <= thickness * 1.02
+    ]
+    if len(short_edges) != 2 or (short_edges[0] - short_edges[1]) % 2 != 0:
+        return None
+    endpoints = [
+        (
+            (footprint[index][0] + footprint[(index + 1) % 4][0]) / 2,
+            (footprint[index][1] + footprint[(index + 1) % 4][1]) / 2,
+        )
+        for index in short_edges
+    ]
+    axis_length = math.dist(*endpoints)
+    if axis_length < 1.0:
+        return None
+    return {
+        "start": endpoints[0],
+        "unit": (
+            (endpoints[1][0] - endpoints[0][0]) / axis_length,
+            (endpoints[1][1] - endpoints[0][1]) / axis_length,
+        ),
+        "length": axis_length,
+        "thickness": thickness,
+        "z_bottom": z_levels[0],
+        "z_top": z_levels[1],
+    }
+
+
+def _opening_cut_plan(opening: MeshRec, wall: dict) -> dict | None:
+    z_values = [point[2] for point in opening.verts]
+    if not z_values or max(z_values) - min(z_values) < 0.6:
+        return None
+    z_bottom = min(z_values)
+    footprint = _convex_hull_xy([
+        point[:2] for point in opening.verts if abs(point[2] - z_bottom) <= 1e-5
+    ])
+    if len(footprint) != 4:
+        return None
+
+    start_x, start_y = wall["start"]
+    ux, uy = wall["unit"]
+    nx, ny = -uy, ux
+    along = [
+        (point[0] - start_x) * ux + (point[1] - start_y) * uy
+        for point in footprint
+    ]
+    normal = [
+        (point[0] - start_x) * nx + (point[1] - start_y) * ny
+        for point in footprint
+    ]
+    cut_start, cut_end = min(along), max(along)
+    width = cut_end - cut_start
+    depth = max(normal) - min(normal)
+    center_offset = abs((max(normal) + min(normal)) / 2)
+    if not (
+        0.35 <= width <= min(4.0, wall["length"] * 0.8)
+        and depth <= max(0.35, wall["thickness"] * 2.5)
+        and width >= max(depth, 0.02) * 2.5
+        and center_offset <= wall["thickness"] / 2 + 0.12
+        and cut_start >= 0.02
+        and cut_end <= wall["length"] - 0.02
+    ):
+        return None
+
+    window_data = opening.psets.get("BIMPro_Window")
+    if window_data:
+        expected_width = float(window_data.get("Width_m", width))
+        if abs(width - expected_width) > max(0.15, expected_width * 0.15):
+            return None
+        sill = float(window_data.get("SillHeight_m", INFERRED_WINDOW_SILL_M))
+        height = float(window_data.get("Height_m", INFERRED_WINDOW_HEIGHT_M))
+        opening_bottom = wall["z_bottom"] + sill
+        if abs(z_bottom - opening_bottom) > 0.20:
+            return None
+    else:
+        opening_bottom = z_bottom
+        sill = opening_bottom - wall["z_bottom"]
+        height = max(z_values) - z_bottom
+    opening_top = opening_bottom + height
+    if (
+        height < 0.6
+        or opening_bottom < wall["z_bottom"] - 0.05
+        or opening_top > wall["z_top"] + 0.02
+    ):
+        return None
+    return {
+        "start": cut_start,
+        "end": cut_end,
+        "width": width,
+        "bottom": max(wall["z_bottom"], opening_bottom),
+        "top": min(wall["z_top"], opening_top),
+        "sill": max(0.0, sill),
+        "height": height,
+    }
+
+
+def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
+    walls = [
+        (record, _rectangular_wall_profile(record))
+        for record in recs if record.category == "Muros"
+    ]
+    walls = [(record, profile) for record, profile in walls if profile is not None]
+    openings = [
+        record for record in recs
+        if record.ifc_class in {"IfcWindow", "IfcDoor"}
+    ]
+    if not openings:
+        return recs
+
+    plans_by_wall = {}
+    unapplied = []
+    for opening in openings:
+        candidates = []
+        for wall_record, profile in walls:
+            if wall_record.storey != opening.storey:
+                continue
+            plan = _opening_cut_plan(opening, profile)
+            if plan is not None:
+                candidates.append((wall_record, profile, plan))
+        if len(candidates) != 1:
+            reason = "NO_COMPATIBLE_WALL" if not candidates else "AMBIGUOUS_MULTIPLE_WALLS"
+            opening.psets.setdefault("BIMPro_Opening", {})["WallCutStatus"] = reason
+            unapplied.append({
+                "handle": opening.handle,
+                "name": opening.name,
+                "reason": reason,
+            })
+            continue
+        wall_record, profile, plan = candidates[0]
+        plans_by_wall.setdefault(id(wall_record), []).append(
+            (opening, profile, plan),
+        )
+
+    replacements = {}
+    applied_count = 0
+    generated_segment_count = 0
+    for wall_record, profile in walls:
+        wall_plans = sorted(
+            plans_by_wall.get(id(wall_record), []),
+            key=lambda item: item[2]["start"],
+        )
+        if not wall_plans:
+            continue
+        if any(
+            wall_plans[index][2]["start"] < wall_plans[index - 1][2]["end"] - 0.02
+            for index in range(1, len(wall_plans))
+        ):
+            for opening, _, _ in wall_plans:
+                opening.psets.setdefault("BIMPro_Opening", {})[
+                    "WallCutStatus"
+                ] = "OVERLAPPING_OPENINGS"
+                unapplied.append({
+                    "handle": opening.handle,
+                    "name": opening.name,
+                    "reason": "OVERLAPPING_OPENINGS",
+                })
+            continue
+
+        pieces = []
+        segment_number = 0
+
+        def append_piece(start, end, bottom, top, opening_handles):
+            nonlocal segment_number
+            if end - start < 0.01 or top - bottom < 0.01:
+                return
+            ux, uy = profile["unit"]
+            x0, y0 = profile["start"]
+            p0 = [x0 + ux * start, y0 + uy * start, bottom]
+            p1 = [x0 + ux * end, y0 + uy * end, bottom]
+            verts, tris = ribbon(p0, p1, top - bottom, profile["thickness"])
+            if not tris:
+                return
+            segment_number += 1
+            psets = {
+                name: dict(values) if isinstance(values, dict) else values
+                for name, values in wall_record.psets.items()
+            }
+            source = psets.setdefault("BIMPro_Source", {})
+            source["GeometryStatus"] = "WALL_SEGMENTED_AROUND_DXF_OPENINGS"
+            source["OpeningHandles"] = ",".join(opening_handles)
+            pieces.append(replace(
+                wall_record,
+                name=f"{wall_record.name} segmento {segment_number:02d}",
+                verts=verts,
+                tris=tris,
+                psets=psets,
+                center=(
+                    sum(point[0] for point in verts) / len(verts),
+                    sum(point[1] for point in verts) / len(verts),
+                    (bottom + top) / 2,
+                ),
+            ))
+
+        cursor = 0.0
+        all_handles = [opening.handle for opening, _, _ in wall_plans]
+        for opening, _, plan in wall_plans:
+            append_piece(cursor, plan["start"], profile["z_bottom"], profile["z_top"], all_handles)
+            append_piece(plan["start"], plan["end"], profile["z_bottom"], plan["bottom"], [opening.handle])
+            append_piece(plan["start"], plan["end"], plan["top"], profile["z_top"], [opening.handle])
+            cursor = plan["end"]
+            opening_data = opening.psets.setdefault("BIMPro_Opening", {})
+            opening_data.update({
+                "Width_m": round(plan["width"], 3),
+                "Height_m": round(plan["height"], 3),
+                "SillHeight_m": round(plan["sill"], 3),
+                "WallHandle": wall_record.handle,
+                "WallCutStatus": "SEGMENTED",
+                "RequiresProfessionalReview": True,
+            })
+            if "BIMPro_Window" in opening.psets:
+                opening.psets["BIMPro_Window"]["WallCutStatus"] = "SEGMENTED"
+            applied_count += 1
+        append_piece(cursor, profile["length"], profile["z_bottom"], profile["z_top"], all_handles)
+        if pieces:
+            replacements[id(wall_record)] = pieces
+            generated_segment_count += len(pieces)
+
+    result = []
+    for record in recs:
+        result.extend(replacements.get(id(record), [record]))
+    if stats is not None:
+        stats["wall_openings_cut_count"] = applied_count
+        stats["wall_openings_generated_segment_count"] = generated_segment_count
+        stats["wall_openings_unapplied"] = unapplied[:500]
+        if len(unapplied) > 500:
+            stats["wall_openings_unapplied_truncated"] = True
+    if unapplied:
+        log.warning(
+            "No se cortaron %d aberturas DXF por asociación geométrica insuficiente o ambigua",
+            len(unapplied),
+        )
+    return result
+
+
 def _exclude_unclassified_geometry(recs: list, stats: dict | None) -> list:
     excluded = [record for record in recs if record.category == "Otros"]
     if not excluded:
@@ -2713,6 +3012,19 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 classification_status, (rule.ifc_class,),
             )
             return
+        inferred_window = None
+        if (
+            rule.ifc_class == "IfcWindow"
+            and geometry_override is None
+            and t not in {"3DFACE", "MESH", "SOLID"}
+        ):
+            inferred_window = _inferred_window_panel(verts, tris)
+            if inferred_window is not None:
+                verts, tris, inferred_width = inferred_window
+            else:
+                inferred_width = None
+        else:
+            inferred_width = None
         zs = [v[2] for v in verts]
         layer_storey = None
         if layer_level_number is not None:
@@ -2763,6 +3075,22 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         if block_name:
             source_pset["BloqueDXF"] = block_name
         record_psets = {"BIMPro_Source": source_pset}
+        if rule.ifc_class in {"IfcWindow", "IfcDoor"}:
+            record_psets["BIMPro_Opening"] = {
+                "OpeningType": "WINDOW" if rule.ifc_class == "IfcWindow" else "DOOR",
+                "GeometryStatus": "SOURCE_DXF_OPENING_REQUIRES_REVIEW",
+                "RequiresProfessionalReview": True,
+            }
+        if inferred_window is not None:
+            source_pset["GeometryStatus"] = "INFERRED_WINDOW_PANEL_FROM_DXF_LAYER"
+            source_pset["DimensionStatus"] = "ASSUMED_SILL_AND_HEIGHT_REQUIRES_REVIEW"
+            record_psets["BIMPro_Window"] = {
+                "Width_m": round(inferred_width, 3),
+                "Height_m": INFERRED_WINDOW_HEIGHT_M,
+                "SillHeight_m": INFERRED_WINDOW_SILL_M,
+                "GeometryStatus": "INFERRED_FROM_DXF_LAYER",
+                "RequiresProfessionalReview": True,
+            }
         if rule.mep_discipline:
             record_psets["BIMPro_MEP"] = {
                 "Discipline": rule.mep_discipline,
@@ -2887,6 +3215,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
     recs = _exclude_unattached_windows(
         recs, stats, inferred_only=not bool(floor_markers),
     )
+    recs = _segment_walls_for_openings(recs, stats)
     recs = _auto_complete_residential(
         recs, doc, storeys, scale, stats, source_filename,
     )
@@ -2895,11 +3224,15 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             record.category == "Geometría CAD preservada" for record in recs
         )
         inferred_windows = [
-            record for record in recs if "BIMPro_Window" in record.psets
+            record for record in recs
+            if record.psets.get("BIMPro_Window", {}).get("GeometryStatus")
+            == "INFERRED_FROM_2D_SYMBOL"
         ]
         stats["inferred_window_symbol_count"] = len(inferred_windows)
         stats["inferred_window_source_entity_count"] = sum(
-            len(record.psets["BIMPro_Window"]["SourceEntityHandles"].split(","))
+            len(record.psets["BIMPro_Window"].get("SourceEntityHandles", "").split(","))
+            if record.psets["BIMPro_Window"].get("SourceEntityHandles")
+            else 0
             for record in inferred_windows
         )
     for r in recs:
