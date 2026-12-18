@@ -640,6 +640,22 @@ async def convert_dxf_to_ifc(
                 },
             )
 
+    await session.execute(
+        text(
+            """
+            UPDATE twin_bim_conversions
+            SET active_publication=false,
+                publication_lock_version=publication_lock_version+1
+            WHERE tenant_id=:tenant
+              AND model_version_id=:model_version
+              AND active_publication=true
+            """
+        ),
+        {
+            "tenant": tenant,
+            "model_version": model_version_id,
+        },
+    )
     conversion_id = (
         await session.execute(
             text(

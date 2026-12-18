@@ -44,6 +44,17 @@ body{font-family:var(--sans);background:var(--bg-base);color:var(--tx);display:f
 .import-card>p,.import-card #import-cad-guide>p{color:var(--mut);font-size:.84rem;line-height:1.55}
 .import-actions{display:flex;flex-wrap:wrap;gap:9px;margin-top:20px}
 .import-actions .btn{min-height:42px}
+.service-workflow{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:18px 0}
+.service-card{border:1px solid var(--border);border-radius:10px;background:rgba(255,255,255,.025);color:var(--tx);padding:12px;text-align:left;cursor:pointer}
+.service-card b,.service-card span{display:block}
+.service-card b{font-size:.78rem;margin-bottom:5px}
+.service-card span{color:var(--mut);font-size:.68rem;line-height:1.35}
+.service-card.active{border-color:var(--blue);background:rgba(101,169,255,.12);box-shadow:0 0 0 1px rgba(101,169,255,.18)}
+.professional-documentation{margin-top:18px;padding:16px;border:1px solid var(--border);border-radius:10px;background:rgba(255,255,255,.025)}
+.professional-documentation h3{margin:0 0 6px}
+.discipline-upload-grid,.professional-identity-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:12px}
+.discipline-upload-grid label,.professional-identity-grid label{display:grid;gap:5px;color:var(--mut);font-size:.68rem}
+.discipline-upload-grid input,.professional-identity-grid input{min-width:0}
 .convert-status{flex:1 1 100%;color:var(--mut);font-size:.68rem;line-height:1.45}
 .cad-agent-results{display:grid;gap:10px;margin:12px 0;color:var(--fg);font-size:.75rem;line-height:1.5}
 .cad-agent-results h3,.cad-agent-results p{margin:0}
@@ -158,6 +169,8 @@ details.pset{border:1px solid var(--border);border-radius:6px;margin-bottom:8px;
 @media (max-width:1180px){.workspace{grid-template-columns:1fr 360px}.panel-left{display:none}.topbar .global-status{display:none}}
 @media (max-width:820px){.workspace{grid-template-columns:1fr;grid-template-rows:52vh 1fr;overflow:auto}.panel-right{border-left:0;border-top:1px solid var(--border)}.topbar{padding:0 10px}.brand h1{display:none}}
 @media (max-width:520px){.user-actions{flex:1;min-width:0;gap:6px}.user-actions .select{flex:1;width:0;max-width:none}.user-actions #up{flex:none;padding:7px 9px;font-size:.75rem;white-space:nowrap}.user-actions #report-xlsx{display:none}.user-actions #report-html{flex:none;padding:7px 8px;font-size:.72rem}.user-actions #up-cad,.user-actions .conn,.user-actions .avatar{display:none}.import-start{padding:12px}.import-card{padding:20px}.agent-team-list{grid-template-columns:1fr}}
+@media (max-width:820px){.service-workflow{grid-template-columns:repeat(2,minmax(0,1fr))}.discipline-upload-grid,.professional-identity-grid{grid-template-columns:1fr}}
+@media (max-width:520px){.service-workflow{grid-template-columns:1fr}}
 @media (max-width:520px){.structural-design-v2-grid{grid-template-columns:1fr}.structural-design-v2-project{grid-column:auto}.structural-design-v2-actions .btn{flex:1 1 100%}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 

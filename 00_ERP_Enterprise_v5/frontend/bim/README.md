@@ -1,5 +1,19 @@
 # Visor BIM: demo de conjunto residencial
 
+## Servicios BIM independientes
+
+La pantalla de inicio separa cinco productos:
+
+1. **Construir desde cero — borrador**: genera DXF e IFC demostrativos, costos y gemelo comercial.
+2. **Convertir DXF existente — borrador**: procesa DXF y produce IFC demostrativo con advertencias.
+3. **DXF profesional desde cero — definitivo**: solo continúa con expediente completo después de aceptar la propuesta.
+4. **IFC profesional definitivo**: exige DXF, memorias, planos de disciplinas, firma y sello.
+5. **Gemelo digital**: ofrece DEMO comercial o modelo real vinculado a activos autorizados.
+
+Los documentos borradores llevan `DRAFT`, `NO CONSTRUIR` y presupuesto preliminar. No requieren acreditación profesional para pruebas comerciales.
+
+Para entregas definitivas se pueden adjuntar planos arquitectónicos, estructurales, eléctricos, sanitarios, gas, seguridad contra incendios, geotecnia, memorias, firma y TSA. El responsable, matrícula, vigencia y aceptación quedan trazados.
+
 ## Iniciar la importación
 
 **Construir plano desde cero** permite generar un DXF editable con capas
@@ -39,6 +53,8 @@ Esta geometría se genera en el navegador; **no es un IFC de diseño, un levanta
 Los valores de ocupación y monitoreo están identificados como DEMO y no deben comunicarse como operación real. Para convertir el concepto en un gemelo verificable se debe importar un IFC autorizado del proyecto, vincular activos y dispositivos físicos, acordar sus atributos y unidades, y conectar fuentes de telemetría y video con sus controles de acceso, privacidad y auditoría.
 
 La opción **IFC de ejemplo · torre_demo.ifc** conserva el visor IFC existente; los modelos IFC cargados/importados siguen disponibles por separado.
+
+El borrador BIM Pro de CS-05 se publica como demo estática en `public/cs05-bim-pro/`: el enlace de la pantalla inicial abre `viewer.html`, y también están disponibles `model.ifc`, `report.json` y el paquete ZIP. La conversión está marcada `NEEDS_REVIEW`; incluye ventanas inferidas, sistemas MEP conceptuales y cantidades geométricas preliminares. No representa telemetría ni sistemas conectados, no es un presupuesto aprobado y no se importa automáticamente a un tenant.
 
 La conversión DWG→DXF con LibreDWG 0.14 es experimental y requiere el worker aislado, token interno y revisión legal GPL aprobada. Después, el API autenticado reenvía el DXF al agente local; el API pasa el tenant del JWT y el servicio exige su token interno. Consulta [`../../docs/BIM_IMPORT_PIPELINE.md`](../../docs/BIM_IMPORT_PIPELINE.md) para el despliegue y las limitaciones. El perfil Compose de agentes es opcional: descarga el modelo local `llama3.2:3b` la primera vez y necesita memoria suficiente; no habilites el perfil en equipos que no puedan alojar el modelo.
 

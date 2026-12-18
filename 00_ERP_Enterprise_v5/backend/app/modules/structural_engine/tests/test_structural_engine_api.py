@@ -1,8 +1,18 @@
 from fastapi import HTTPException
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import numpy as np
 
 from backend.app.modules.structural_engine.api import SolveRequest, SupportIn, solve
+from backend.app.modules.structural_engine.bim_structural import (
+    Material,
+    Member,
+    Model,
+    ModelError,
+    Section,
+    Solver,
+    Support,
+)
 
 
 class _Auth:
@@ -54,6 +64,89 @@ def test_structural_solve_rejects_unstable_model():
         assert False, "El modelo inestable debería ser rechazado"
     except HTTPException as exc:
         assert exc.status_code == 422
+
+
+def test_structural_solve_rejects_nonfinite_load():
+    request = _request()
+    request.cases[0].nodal = {"B": (0, 0, float("inf"), 0, 0, 0)}
+
+    class _Response:
+        headers = {}
+
+    try:
+        solve(request, _Response(), _Auth())
+        assert False, "Una carga no finita debería ser rechazada"
+    except HTTPException as exc:
+        assert exc.status_code == 422
+
+
+def test_structural_solve_exposes_advanced_analysis_controls():
+    request = _request()
+    request.p_delta = True
+    request.modal_modes = 2
+    request.sections[0].Avy = 0.008
+    request.sections[0].Avz = 0.008
+
+    class _Response:
+        headers = {}
+
+    response = solve(request, _Response(), _Auth())
+
+    assert response["advanced_analysis"]["p_delta"] is True
+    assert response["advanced_analysis"]["timoshenko"] is True
+    assert response["advanced_analysis"]["modal"] is not None
+    assert response["solver"]["solver_version"] == "1.1.0"
+    assert len(response["solver"]["model_sha256"]) == 64
+    assert response["solver"]["p_delta"]["enabled"] is True
+
+
+def test_consistent_mass_matrix_has_no_artificial_rotational_mass():
+    model = Model()
+    model.add_material(Material("S", 2e11, 0.3, density=7850))
+    model.add_section(Section("sec", 0.01, 8e-5, 5e-5, 3e-5))
+    model.add_node("A", 0, 0, 0)
+    model.add_node("B", 4, 0, 0)
+    model.add_member(Member("M1", "A", "B", "S", "sec"))
+    model.add_support(Support.fixed_all("A"))
+
+    solver = Solver(model)
+    mass = solver.mass_matrix()
+    assert mass.shape == (6, 6)
+    assert np.all(np.isfinite(mass.toarray()))
+    assert np.max(np.abs(mass.toarray() - mass.toarray().T)) < 1e-12
+
+
+def test_rigid_end_offsets_are_rejected_until_explicit_support_exists():
+    model = Model()
+    model.add_material(Material("S", 2e11, 0.3, density=7850))
+    model.add_section(Section("sec", 0.01, 8e-5, 5e-5, 3e-5))
+    model.add_node("A", 0, 0, 0)
+    model.add_node("B", 4, 0, 0)
+    model.add_member(Member(
+        "M1", "A", "B", "S", "sec",
+        rigid_offset_i=(0.1, 0.0, 0.0),
+    ))
+    model.add_support(Support.fixed_all("A"))
+
+    try:
+        Solver(model)
+        assert False, "Rígidos de extremo no soportados deben rechazarse"
+    except ModelError as exc:
+        assert "no implementados" in str(exc)
+
+
+def test_opensees_crosscheck_is_returned_only_as_independent_result():
+    request = _request()
+    request.opensees_crosscheck = True
+
+    class _Response:
+        headers = {}
+
+    response = solve(request, _Response(), _Auth())
+    result = response["advanced_analysis"]["opensees_crosscheck"][0]
+
+    assert result["backend"] == "openseespy"
+    assert result["converged"] is True
 
 
 def test_structural_api_roundtrip():

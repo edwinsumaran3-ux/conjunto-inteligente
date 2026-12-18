@@ -78,7 +78,15 @@ def build_combinations(
     # elimina duplicados (misma combinación generada por dos ramas sin casos de cubierta)
     seen, uniq = set(), []
     for r in out:
-        key = (tuple(np.round(r.u.ravel(), 12)),)
+        parts = [
+            np.round(r.u.ravel(), 12),
+            np.round(r.reactions.ravel(), 12),
+            np.round(r.applied_force, 12),
+            np.round(r.applied_moment_o, 12),
+        ]
+        parts.extend(np.round(v.ravel(), 12) for v in r.end_forces.values())
+        parts.extend(np.round(v.ravel(), 12) for v in r.q_local.values())
+        key = tuple(v.tobytes() for v in parts)
         if key in seen:
             continue
         seen.add(key)

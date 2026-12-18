@@ -24,6 +24,7 @@ from backend.app.modules.structural_design_v2.engine.orchestrator import (
 )
 from backend.app.modules.structural_design_v2.engine.dxf_export import _grid_axis_label
 from backend.app.modules.structural_design_v2.schemas import (
+    CreateProposalRequest,
     DesignRequest,
     GridSpec,
     grid_element_id,
@@ -171,9 +172,40 @@ async def test_design_lookup_is_tenant_scoped_and_hides_missing_records():
     assert session.params == {"design_id": design_id, "tenant_id": tenant_id}
 
 
+def test_structural_proposal_requires_complete_requirements():
+    CreateProposalRequest(
+        project_id=UUID("cccccccc-cccc-cccc-cccc-cccccccccccc"),
+        title="Anteproyecto estructura",
+        requirements={
+            "project_name": "Casa modelo",
+            "description": "Vivienda con dos plantas",
+            "building_use": "Residencial",
+            "floors": 2,
+            "floor_elevations_m": [0.0, 3.2],
+            "required_formats": ["DXF", "IFC4", "PDF"],
+            "accepted_layers": {"STR": "IfcBuildingElementProxy"},
+            "required_tables": ["Cortes", "Memoria", "Cuantias"],
+            "special_considerations": ["Sismo", "Suelo"],
+        },
+    )
+    with pytest.raises(ValueError):
+        CreateProposalRequest(
+            project_id=UUID("dddddddd-dddd-dddd-dddd-dddddddddddd"),
+            title="Requisitos incompletos",
+            requirements={
+                "project_name": "Casa",
+                "description": "Descripcion",
+                "building_use": "Residencial",
+                "floors": 2,
+                "floor_elevations_m": [3.2],
+            },
+        )
+
+
 def test_router_registered_and_migration_enforces_tenant_rls():
     router_paths = {route.path for route in router.routes}
     assert "/structural-design-v2/designs" in router_paths
+    assert "/structural-design-v2/proposals" in router_paths
     assert "/structural-design-v2/designs/{design_id}/dxf" in router_paths
     main_source = (
         Path(__file__).resolve().parents[3] / "main.py"
