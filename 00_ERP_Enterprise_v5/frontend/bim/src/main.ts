@@ -3,7 +3,7 @@ import * as THREE from "three";
 import { IfcAPI } from "web-ifc";
 import { openIfc } from "./ifcGeometry";
 import { MEP_DISCIPLINES, MEP_LAYER_COLORS, MepLayer, MepNetwork, summarizeMepLayers } from "./mep";
-import { Api, ApiError, CadAgentAnalysis, ConstructionMaterial, ConversionCapabilities, DxfPreflightReport, DxfRoofConfiguration, DxfToIfcConversion, DxfUnitOverride, DxfUnitSelection, DxfUnitSelectionMode, IfcImportResult, MaterialSelection, StructuralDesignDraft, StructuralDesignRequest, StructuralDesignSummary, StructuralReadinessReport } from "./api";
+import { Api, ApiError, CadAgentAnalysis, ConstructionMaterial, ConversionCapabilities, DxfPreflightReport, DxfRoofConfiguration, DxfToIfcConversion, DxfUnitOverride, DxfUnitSelection, DxfUnitSelectionMode, IfcImportResult, MaterialSelection, SignedCadAgentAnalysis, StructuralDesignDraft, StructuralDesignRequest, StructuralDesignSummary, StructuralReadinessReport } from "./api";
 import { cadConversionAvailability } from "./conversionAvailability";
 import { renderSanitationReportHtml } from "./sanitationReport";
 import { Viewer, PickInfo } from "./scene3d";
@@ -809,7 +809,7 @@ async function processSelectedCad(force = false) {
     }
 
     setMsg("Analizando la evidencia previa con los agentes locales…");
-    const analysis: CadAgentAnalysis = await api.analyzeDxf(dxf, filename);
+    const analysis: SignedCadAgentAnalysis = await api.analyzeDxf(dxf, filename);
     if (analysis.agents.length === 0) {
       throw new Error("La conversión se detuvo porque ningún agente CAD devolvió un informe.");
     }

@@ -26,13 +26,17 @@ export interface CadAgentReport {
 export interface CadAgentAnalysis {
   request_id: string;
   status: "analysis-only";
-  integrity_signature: string;
   source: { filename: string; sha256: string; entity_count: number; units: string; warnings: string[] };
   agents: CadAgentReport[];
   warnings: string[];
   ifc_generated: false;
   professional_validation_required?: true;
   professional_validation_status?: "PENDING_PROFESSIONAL_VALIDATION";
+}
+
+export interface SignedCadAgentAnalysis extends CadAgentAnalysis {
+  integrity_payload: string;
+  integrity_signature: string;
 }
 
 export interface StructuralReadinessCheck {
@@ -587,7 +591,7 @@ export class Api {
   async bimProViewer(conversionId: string): Promise<Blob> {
     return (await this.req(`/bim/conversions/${encodeURIComponent(conversionId)}/viewer`)).blob();
   }
-  analyzeDxf(file: Blob, filename: string): Promise<CadAgentAnalysis> {
+  analyzeDxf(file: Blob, filename: string): Promise<SignedCadAgentAnalysis> {
     return this.req("/bim/cad/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/dxf", "X-Filename": filename },
@@ -596,12 +600,15 @@ export class Api {
   }
   attachCadAgentAnalysis(
     conversionId: string,
-    analysis: CadAgentAnalysis,
+    analysis: SignedCadAgentAnalysis,
   ): Promise<{ conversion_id: string; report: DxfToIfcConversion["report"] }> {
     return this.req(`/bim/conversions/${encodeURIComponent(conversionId)}/cad-analysis`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(analysis),
+      body: JSON.stringify({
+        integrity_payload: analysis.integrity_payload,
+        integrity_signature: analysis.integrity_signature,
+      }),
     }).then((response) => response.json());
   }
   preflightDxf(file: Blob, filename: string): Promise<DxfPreflightReport> {
