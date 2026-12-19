@@ -81,13 +81,14 @@ def test_proxy_sends_tenant_scoped_dxf_to_local_agent(monkeypatch):
     assert response.status_code == 200
     response_analysis = response.json()
     signature = response_analysis.pop("integrity_signature")
+    integrity_payload = response_analysis.pop("integrity_payload")
     assert response_analysis == expected
-    assert cad_agent.verify_agent_analysis_signature(
-        _javascript_json_round_trip(response_analysis),
+    assert cad_agent.verify_agent_analysis_envelope(
+        _javascript_json_round_trip(integrity_payload),
         "internal-token",
         tenant_id,
         signature,
-    )
+    ) == expected
     assert forwarded == {
         "url": "http://cad-agent:8000/cad-bim/analyze",
         "token": "internal-token",
@@ -120,7 +121,7 @@ def test_agent_analysis_signature_ignores_signature_field_and_rejects_non_finite
     signature = cad_agent.sign_agent_analysis(analysis, "internal-token", "tenant-1")
 
     assert cad_agent.verify_agent_analysis_signature(
-        {**analysis, "integrity_signature": "stale"},
+        {**analysis, "integrity_payload": "stale", "integrity_signature": "stale"},
         "internal-token",
         "tenant-1",
         signature,
@@ -131,6 +132,52 @@ def test_agent_analysis_signature_ignores_signature_field_and_rejects_non_finite
         "tenant-1",
         signature,
     )
+
+
+def test_signed_analysis_envelope_survives_browser_json_round_trip():
+    analysis = {
+        "request_id": "request-1",
+        "status": "analysis-only",
+        "source": {"extent_xy": [0.10000000000000001, float("100000000000000016")]},
+        "agents": [],
+    }
+    token = "internal-token"
+    tenant_id = "tenant-1"
+    signature = cad_agent.sign_agent_analysis(analysis, token, tenant_id)
+    javascript_normalized = {
+        **analysis,
+        "source": {"extent_xy": [0.1, 100000000000000020]},
+    }
+
+    assert not cad_agent.verify_agent_analysis_signature(
+        javascript_normalized, token, tenant_id, signature,
+    )
+
+    envelope = cad_agent.create_agent_analysis_envelope(
+        analysis, token, tenant_id,
+    )
+    browser_envelope = _javascript_json_round_trip(envelope)
+
+    assert cad_agent.verify_agent_analysis_envelope(
+        browser_envelope["integrity_payload"],
+        token,
+        tenant_id,
+        browser_envelope["integrity_signature"],
+    ) == analysis
+    assert cad_agent.verify_agent_analysis_envelope(
+        browser_envelope["integrity_payload"],
+        token,
+        "tenant-2",
+        browser_envelope["integrity_signature"],
+    ) is None
+
+    tampered_payload = browser_envelope["integrity_payload"][:-4] + "AAAA"
+    assert cad_agent.verify_agent_analysis_envelope(
+        tampered_payload,
+        token,
+        tenant_id,
+        browser_envelope["integrity_signature"],
+    ) is None
 
 
 def test_proxy_preserves_agent_dxf_validation_error(monkeypatch):

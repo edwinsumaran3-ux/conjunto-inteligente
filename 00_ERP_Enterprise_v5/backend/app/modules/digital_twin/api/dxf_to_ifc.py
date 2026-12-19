@@ -20,7 +20,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest, urlopen
 
 from backend.app.api.deps import AuthContext, get_auth_context, get_tenant_session
-from backend.app.modules.digital_twin.api.cad_agent import verify_agent_analysis_signature
+from backend.app.modules.digital_twin.api.cad_agent import (
+    verify_agent_analysis_envelope,
+    verify_agent_analysis_signature,
+)
 
 router = APIRouter(prefix="/digital-twin/bim", tags=["digital-twin-bim-conversion"])
 logger = logging.getLogger(__name__)
@@ -774,12 +777,25 @@ async def attach_cad_agent_analysis(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Los informes de agentes no contienen JSON válido.") from exc
 
-    signature = None
+    verified_analysis = None
     if isinstance(analysis_payload, dict):
-        signature = analysis_payload.pop("integrity_signature", None)
-    if not verify_agent_analysis_signature(
-        analysis_payload, os.getenv("CAD_AGENT_TOKEN", ""), auth.tenant_id, signature,
-    ):
+        token = os.getenv("CAD_AGENT_TOKEN", "")
+        signature = analysis_payload.get("integrity_signature")
+        if "integrity_payload" in analysis_payload:
+            verified_analysis = verify_agent_analysis_envelope(
+                analysis_payload.get("integrity_payload"),
+                token,
+                auth.tenant_id,
+                signature,
+            )
+        else:
+            legacy_analysis = dict(analysis_payload)
+            legacy_signature = legacy_analysis.pop("integrity_signature", None)
+            if verify_agent_analysis_signature(
+                legacy_analysis, token, auth.tenant_id, legacy_signature,
+            ):
+                verified_analysis = legacy_analysis
+    if verified_analysis is None:
         raise HTTPException(status_code=403, detail="La firma de los informes de agentes no es válida.")
 
     tenant = UUID(auth.tenant_id)
@@ -799,7 +815,7 @@ async def attach_cad_agent_analysis(
     if conversion is None:
         raise HTTPException(status_code=404, detail="Conversión BIM no encontrada.")
 
-    analysis = _validate_cad_agent_analysis(analysis_payload, conversion["source_sha256"])
+    analysis = _validate_cad_agent_analysis(verified_analysis, conversion["source_sha256"])
     report = dict(conversion["report"] or {})
     report["cad_agent_analysis"] = analysis
     serialized_report = json.dumps(report, ensure_ascii=False)

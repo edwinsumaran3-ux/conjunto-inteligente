@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -22,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 MAX_DXF_BYTES = 10 * 1024 * 1024
 MAX_AGENT_RESPONSE_BYTES = 1024 * 1024
+MAX_SIGNED_ANALYSIS_BYTES = MAX_AGENT_RESPONSE_BYTES + 1024
 AGENT_TIMEOUT_SECONDS = 300
 
 
@@ -37,11 +40,13 @@ def _normalize_signature_value(value: Any) -> Any:
     return value
 
 
-def sign_agent_analysis(analysis: dict, token: str, tenant_id: str) -> str:
+def _agent_analysis_signing_payload(analysis: dict, tenant_id: str) -> bytes:
     unsigned_analysis = {
-        key: value for key, value in analysis.items() if key != "integrity_signature"
+        key: value
+        for key, value in analysis.items()
+        if key not in {"integrity_payload", "integrity_signature"}
     }
-    payload = json.dumps(
+    return json.dumps(
         {
             "analysis": _normalize_signature_value(unsigned_analysis),
             "tenant_id": tenant_id,
@@ -51,7 +56,25 @@ def sign_agent_analysis(analysis: dict, token: str, tenant_id: str) -> str:
         separators=(",", ":"),
         allow_nan=False,
     ).encode("utf-8")
+
+
+def _sign_agent_analysis_payload(payload: bytes, token: str) -> str:
     return hmac.new(token.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def sign_agent_analysis(analysis: dict, token: str, tenant_id: str) -> str:
+    payload = _agent_analysis_signing_payload(analysis, tenant_id)
+    return _sign_agent_analysis_payload(payload, token)
+
+
+def create_agent_analysis_envelope(
+    analysis: dict, token: str, tenant_id: str,
+) -> dict[str, str]:
+    payload = _agent_analysis_signing_payload(analysis, tenant_id)
+    return {
+        "integrity_payload": base64.b64encode(payload).decode("ascii"),
+        "integrity_signature": _sign_agent_analysis_payload(payload, token),
+    }
 
 
 def verify_agent_analysis_signature(
@@ -64,6 +87,39 @@ def verify_agent_analysis_signature(
     except (TypeError, ValueError):
         return False
     return hmac.compare_digest(expected, signature)
+
+
+def verify_agent_analysis_envelope(
+    encoded_payload: object, token: str, tenant_id: str, signature: object,
+) -> dict | None:
+    if not token or not isinstance(encoded_payload, str) or not isinstance(signature, str):
+        return None
+    max_encoded_bytes = ((MAX_SIGNED_ANALYSIS_BYTES + 2) // 3) * 4
+    if len(encoded_payload) > max_encoded_bytes:
+        return None
+    try:
+        payload = base64.b64decode(encoded_payload.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError, ValueError):
+        return None
+    if len(payload) > MAX_SIGNED_ANALYSIS_BYTES:
+        return None
+    expected = _sign_agent_analysis_payload(payload, token)
+    if not hmac.compare_digest(expected, signature):
+        return None
+    try:
+        signed = json.loads(payload)
+        if (
+            not isinstance(signed, dict)
+            or signed.get("tenant_id") != tenant_id
+            or not isinstance(signed.get("analysis"), dict)
+        ):
+            return None
+        analysis = signed["analysis"]
+        if _agent_analysis_signing_payload(analysis, tenant_id) != payload:
+            return None
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return None
+    return analysis
 
 
 def _safe_dxf_filename(filename: str) -> str:
@@ -162,9 +218,9 @@ async def analyze_cad_dxf(
             safe_filename,
             content,
         )
-        analysis["integrity_signature"] = sign_agent_analysis(
+        analysis.update(create_agent_analysis_envelope(
             analysis, agent_token, auth.tenant_id,
-        )
+        ))
         return analysis
     except HTTPError as exc:
         logger.warning("CAD agent service returned HTTP %s", exc.code)

@@ -116,7 +116,7 @@ def test_cad_agent_analysis_requires_matching_source_and_complete_unique_reports
     assert missing.value.status_code == 422
 
 
-def test_attach_cad_agent_analysis_accepts_browser_normalized_integral_coordinates(monkeypatch):
+def test_attach_cad_agent_analysis_accepts_signed_envelope_and_rejects_tampering(monkeypatch):
     tenant_id = str(uuid4())
     subject_id = str(uuid4())
     conversion_id = uuid4()
@@ -140,15 +140,9 @@ def test_attach_cad_agent_analysis_accepts_browser_normalized_integral_coordinat
         "ifc_generated": False,
     }
     token = "internal-token"
-    signature = cad_agent.sign_agent_analysis(analysis, token, tenant_id)
-    browser_analysis = {
-        **analysis,
-        "source": {
-            **analysis["source"],
-            "extent_xy": [0, 1, 12.5, 2],
-        },
-        "integrity_signature": signature,
-    }
+    browser_analysis = cad_agent.create_agent_analysis_envelope(
+        analysis, token, tenant_id,
+    )
 
     class FakeResult:
         def mappings(self):
@@ -183,8 +177,17 @@ def test_attach_cad_agent_analysis_accepts_browser_normalized_integral_coordinat
     test_app.dependency_overrides[get_tenant_session] = override_session
     monkeypatch.setenv("CAD_AGENT_TOKEN", token)
 
-    response = TestClient(test_app).put(
-        f"/api/v1/digital-twin/bim/conversions/{conversion_id}/cad-analysis",
+    client = TestClient(test_app)
+    endpoint = f"/api/v1/digital-twin/bim/conversions/{conversion_id}/cad-analysis"
+    tampered_analysis = {
+        **browser_analysis,
+        "integrity_payload": browser_analysis["integrity_payload"][:-4] + "AAAA",
+    }
+    tampered_response = client.put(endpoint, json=tampered_analysis)
+    assert tampered_response.status_code == 403
+
+    response = client.put(
+        endpoint,
         json=browser_analysis,
     )
 
@@ -193,6 +196,15 @@ def test_attach_cad_agent_analysis_accepts_browser_normalized_integral_coordinat
     assert response.json()["report"]["cad_agent_analysis"]["source"]["extent_xy"] == [
         0, 1, 12.5, 2,
     ]
+
+    legacy_analysis = {
+        **analysis,
+        "integrity_signature": cad_agent.sign_agent_analysis(
+            analysis, token, tenant_id,
+        ),
+    }
+    legacy_response = client.put(endpoint, json=legacy_analysis)
+    assert legacy_response.status_code == 200
 
 
 def test_post_to_converter_pro_returns_ifc_viewer_and_report():
