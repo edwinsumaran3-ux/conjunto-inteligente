@@ -10,6 +10,16 @@ from backend.app.api.deps import AuthContext, get_auth_context
 from backend.app.modules.digital_twin.api import cad_agent
 
 
+def _javascript_json_round_trip(value):
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {key: _javascript_json_round_trip(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_javascript_json_round_trip(item) for item in value]
+    return value
+
+
 def test_proxy_requires_authenticated_tenant():
     test_app = FastAPI()
     test_app.include_router(cad_agent.router, prefix="/api/v1")
@@ -34,7 +44,11 @@ def test_proxy_sends_tenant_scoped_dxf_to_local_agent(monkeypatch):
     expected = {
         "request_id": str(uuid4()),
         "status": "analysis-only",
-        "source": {"filename": "plan.dxf", "sha256": hashlib.sha256(b"0\nEOF\n").hexdigest()},
+        "source": {
+            "filename": "plan.dxf",
+            "sha256": hashlib.sha256(b"0\nEOF\n").hexdigest(),
+            "extent_xy": [0.0, 1.0, 1.25, 2.0],
+        },
         "agents": [{
             "agent": "cad_drawing_analyst",
             "label": "Analista CAD",
@@ -46,13 +60,10 @@ def test_proxy_sends_tenant_scoped_dxf_to_local_agent(monkeypatch):
         "warnings": [],
         "ifc_generated": False,
     }
-    expected["integrity_signature"] = cad_agent.sign_agent_analysis(
-        expected, "internal-token", tenant_id,
-    )
 
     def fake_post(url, token, tenant, filename, content):
         forwarded.update(url=url, token=token, tenant=tenant, filename=filename, content=content)
-        return expected
+        return dict(expected)
 
     monkeypatch.setenv("CAD_AGENT_URL", "http://cad-agent:8000")
     monkeypatch.setenv("CAD_AGENT_TOKEN", "internal-token")
@@ -68,7 +79,15 @@ def test_proxy_sends_tenant_scoped_dxf_to_local_agent(monkeypatch):
     )
 
     assert response.status_code == 200
-    assert response.json() == expected
+    response_analysis = response.json()
+    signature = response_analysis.pop("integrity_signature")
+    assert response_analysis == expected
+    assert cad_agent.verify_agent_analysis_signature(
+        _javascript_json_round_trip(response_analysis),
+        "internal-token",
+        tenant_id,
+        signature,
+    )
     assert forwarded == {
         "url": "http://cad-agent:8000/cad-bim/analyze",
         "token": "internal-token",
@@ -93,6 +112,24 @@ def test_agent_analysis_signature_detects_modified_reports():
     )
     assert not cad_agent.verify_agent_analysis_signature(
         analysis, "internal-token", "tenant-2", signature,
+    )
+
+
+def test_agent_analysis_signature_ignores_signature_field_and_rejects_non_finite_numbers():
+    analysis = {"source": {"extent_xy": [0.0, -0.0, 12.5]}}
+    signature = cad_agent.sign_agent_analysis(analysis, "internal-token", "tenant-1")
+
+    assert cad_agent.verify_agent_analysis_signature(
+        {**analysis, "integrity_signature": "stale"},
+        "internal-token",
+        "tenant-1",
+        signature,
+    )
+    assert not cad_agent.verify_agent_analysis_signature(
+        {"source": {"extent_xy": [float("nan")]}},
+        "internal-token",
+        "tenant-1",
+        signature,
     )
 
 
