@@ -36,6 +36,7 @@ from html import escape as escape_html
 from pathlib import Path
 import unicodedata
 
+from ezdxf import bbox as dxf_bbox
 from ezdxf import units as dxf_units
 
 log = logging.getLogger("bimpro")
@@ -48,6 +49,12 @@ WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
 WINDOW_SYMBOL_MAX_WIDTH_M = 1.5
 WINDOW_SYMBOL_MAX_DEPTH_M = 0.20
+DOOR_SYMBOL_GAP_M = 0.10
+DOOR_SYMBOL_MIN_WIDTH_M = 0.60
+DOOR_SYMBOL_MAX_WIDTH_M = 2.40
+DOOR_SYMBOL_MAX_JAMB_LENGTH_M = 0.35
+INFERRED_DOOR_HEIGHT_M = 2.10
+INFERRED_DOOR_PANEL_THICKNESS_M = 0.04
 INFERRED_WINDOW_SILL_M = 0.90
 INFERRED_WINDOW_HEIGHT_M = 1.20
 INFERRED_WINDOW_PANEL_THICKNESS_M = 0.02
@@ -1630,11 +1637,46 @@ def _bounds_gap(first: tuple, second: tuple) -> float:
     return math.hypot(dx, dy)
 
 
-def _mixed_layer_window_symbols(msp, scale: float) -> list:
+def _connected_entity_groups(rows: list, max_gap: float) -> list:
+    parents = list(range(len(rows)))
+
+    def root(index):
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    ordered = sorted(range(len(rows)), key=lambda index: rows[index]["bounds"][0])
+    active = []
+    for first in ordered:
+        first_bounds = rows[first]["bounds"]
+        active = [
+            second for second in active
+            if rows[second]["bounds"][1] >= first_bounds[0] - max_gap
+        ]
+        for second in active:
+            second_bounds = rows[second]["bounds"]
+            if _bounds_gap(first_bounds, second_bounds) <= max_gap:
+                first_root, second_root = root(first), root(second)
+                if first_root != second_root:
+                    parents[second_root] = first_root
+        active.append(first)
+
+    groups = {}
+    for index, row in enumerate(rows):
+        groups.setdefault(root(index), []).append(row)
+    return list(groups.values())
+
+
+def _window_symbols(msp, scale: float, rules: list) -> list:
     entities_by_layer = {}
     for entity in msp:
         layer = str(getattr(entity.dxf, "layer", "0"))
-        if not _mixed_door_window_layer(layer) or entity.dxftype() not in {"LINE", "LWPOLYLINE"}:
+        is_mixed_layer = _mixed_door_window_layer(layer)
+        if (
+            (not is_mixed_layer and match_rule(layer, rules).ifc_class != "IfcWindow")
+            or entity.dxftype() not in {"LINE", "LWPOLYLINE"}
+        ):
             continue
         if entity.dxftype() == "LINE":
             points = [entity.dxf.start, entity.dxf.end]
@@ -1657,35 +1699,10 @@ def _mixed_layer_window_symbols(msp, scale: float) -> list:
 
     symbols = []
     for layer, rows in entities_by_layer.items():
-        parents = list(range(len(rows)))
-
-        def root(index):
-            while parents[index] != index:
-                parents[index] = parents[parents[index]]
-                index = parents[index]
-            return index
-
-        ordered = sorted(range(len(rows)), key=lambda index: rows[index]["bounds"][0])
-        active = []
-        for first in ordered:
-            first_bounds = rows[first]["bounds"]
-            active = [
-                second for second in active
-                if rows[second]["bounds"][1] >= first_bounds[0] - WINDOW_SYMBOL_GAP_M
-            ]
-            for second in active:
-                second_bounds = rows[second]["bounds"]
-                if _bounds_gap(first_bounds, second_bounds) <= WINDOW_SYMBOL_GAP_M:
-                    first_root, second_root = root(first), root(second)
-                    if first_root != second_root:
-                        parents[second_root] = first_root
-            active.append(first)
-
-        groups = {}
-        for index, row in enumerate(rows):
-            groups.setdefault(root(index), []).append(row)
-        for members in groups.values():
-            if len(members) < WINDOW_SYMBOL_MIN_ENTITIES:
+        is_mixed_layer = _mixed_door_window_layer(layer)
+        for members in _connected_entity_groups(rows, WINDOW_SYMBOL_GAP_M):
+            min_entities = WINDOW_SYMBOL_MIN_ENTITIES if is_mixed_layer else 2
+            if len(members) < min_entities:
                 continue
             bounds = (
                 min(row["bounds"][0] for row in members),
@@ -1695,9 +1712,10 @@ def _mixed_layer_window_symbols(msp, scale: float) -> list:
             )
             width = max(bounds[1] - bounds[0], bounds[3] - bounds[2])
             depth = min(bounds[1] - bounds[0], bounds[3] - bounds[2])
+            max_width = WINDOW_SYMBOL_MAX_WIDTH_M if is_mixed_layer else 4.0
             if not (
-                WINDOW_SYMBOL_MIN_WIDTH_M <= width <= WINDOW_SYMBOL_MAX_WIDTH_M
-                and depth <= WINDOW_SYMBOL_MAX_DEPTH_M
+                WINDOW_SYMBOL_MIN_WIDTH_M <= width <= max_width
+                and depth <= WINDOW_SYMBOL_MAX_DEPTH_M + 1e-6
                 and width >= depth * 2.5
             ):
                 continue
@@ -1707,8 +1725,166 @@ def _mixed_layer_window_symbols(msp, scale: float) -> list:
                 "entities": [row["entity"] for row in members],
                 "width_m": width,
                 "depth_m": depth,
+                "is_mixed_layer": is_mixed_layer,
             })
     return symbols
+
+
+def _line_xy(entity, scale: float) -> tuple | None:
+    if entity.dxftype() != "LINE":
+        return None
+    start, end = entity.dxf.start, entity.dxf.end
+    if abs(float(start.z)) > 1e-6 or abs(float(end.z)) > 1e-6:
+        return None
+    return (
+        (float(start.x) * scale, float(start.y) * scale),
+        (float(end.x) * scale, float(end.y) * scale),
+    )
+
+
+def _door_symbol_groups(msp, scale: float, rules: list) -> tuple[list, dict]:
+    entities_by_layer = {}
+    for entity in msp:
+        layer = str(getattr(entity.dxf, "layer", "0"))
+        if (
+            match_rule(layer, rules).ifc_class != "IfcDoor"
+            or entity.dxftype() not in {"LINE", "ARC"}
+        ):
+            continue
+        if entity.dxftype() == "LINE":
+            if _line_xy(entity, scale) is None:
+                continue
+        elif abs(float(entity.dxf.center.z)) > 1e-6:
+            continue
+        bounds = dxf_bbox.extents([entity], fast=False)
+        if not bounds.has_data:
+            continue
+        entities_by_layer.setdefault(layer, []).append({
+            "entity": entity,
+            "bounds": (
+                float(bounds.extmin.x) * scale,
+                float(bounds.extmax.x) * scale,
+                float(bounds.extmin.y) * scale,
+                float(bounds.extmax.y) * scale,
+            ),
+        })
+
+    symbols = []
+    for layer, rows in entities_by_layer.items():
+        for members in _connected_entity_groups(rows, DOOR_SYMBOL_GAP_M):
+            lines = [
+                (row["entity"], _line_xy(row["entity"], scale))
+                for row in members if row["entity"].dxftype() == "LINE"
+            ]
+            lines = [(entity, points) for entity, points in lines if points]
+            short_lines = [
+                (entity, points, math.dist(*points))
+                for entity, points in lines
+                if 0.05 <= math.dist(*points) <= DOOR_SYMBOL_MAX_JAMB_LENGTH_M
+            ]
+            arcs = [row["entity"] for row in members if row["entity"].dxftype() == "ARC"]
+            long_lines = [
+                (entity, points) for entity, points in lines
+                if math.dist(*points) >= 0.45
+            ]
+            best_candidate = None
+            for first_index, (first, first_points, first_length) in enumerate(short_lines):
+                first_center = (
+                    (first_points[0][0] + first_points[1][0]) / 2,
+                    (first_points[0][1] + first_points[1][1]) / 2,
+                )
+                first_vector = (
+                    first_points[1][0] - first_points[0][0],
+                    first_points[1][1] - first_points[0][1],
+                )
+                for second, second_points, second_length in short_lines[first_index + 1:]:
+                    if abs(first_length - second_length) > 0.10:
+                        continue
+                    second_center = (
+                        (second_points[0][0] + second_points[1][0]) / 2,
+                        (second_points[0][1] + second_points[1][1]) / 2,
+                    )
+                    dx = second_center[0] - first_center[0]
+                    dy = second_center[1] - first_center[1]
+                    width = math.hypot(dx, dy)
+                    if not DOOR_SYMBOL_MIN_WIDTH_M <= width <= DOOR_SYMBOL_MAX_WIDTH_M:
+                        continue
+                    if min(abs(dx), abs(dy)) > max(0.03, width * 0.03):
+                        continue
+                    jamb_alignment = abs(first_vector[0] * dx + first_vector[1] * dy)
+                    if jamb_alignment > first_length * width * 0.2:
+                        continue
+
+                    if arcs:
+                        arc_matches = []
+                        for arc in arcs:
+                            center = (
+                                float(arc.dxf.center.x) * scale,
+                                float(arc.dxf.center.y) * scale,
+                            )
+                            center_gap = min(
+                                math.dist(center, first_center),
+                                math.dist(center, second_center),
+                            )
+                            radius_gap = abs(float(arc.dxf.radius) * scale - width)
+                            if center_gap <= 0.12 and radius_gap <= 0.20:
+                                arc_matches.append(center_gap + radius_gap)
+                        if not arc_matches:
+                            continue
+                        score = min(arc_matches)
+                    else:
+                        axis = (dx / width, dy / width)
+                        overlap_count = 0
+                        for _, points in long_lines:
+                            projections = [
+                                (point[0] - first_center[0]) * axis[0]
+                                + (point[1] - first_center[1]) * axis[1]
+                                for point in points
+                            ]
+                            if min(max(projections), width) - max(min(projections), 0.0) >= 0.50:
+                                overlap_count += 1
+                        if overlap_count < 2:
+                            continue
+                        score = 1.0
+
+                    candidate = (score, first, second, first_center, second_center, width)
+                    if best_candidate is None or candidate[0] < best_candidate[0]:
+                        best_candidate = candidate
+
+            if best_candidate is None:
+                continue
+            _, first, second, first_center, second_center, width = best_candidate
+            symbols.append({
+                "layer": layer,
+                "entities": [row["entity"] for row in members],
+                "jambs": (first, second),
+                "centers": (first_center, second_center),
+                "width_m": width,
+                "has_arc": bool(arcs),
+            })
+    return symbols, entities_by_layer
+
+
+def _door_symbol_panel(centers: tuple) -> tuple:
+    first, second = centers
+    half_depth = INFERRED_DOOR_PANEL_THICKNESS_M / 2
+    if abs(second[0] - first[0]) >= abs(second[1] - first[1]):
+        center_y = (first[1] + second[1]) / 2
+        footprint = [
+            (min(first[0], second[0]), center_y - half_depth, 0.0),
+            (max(first[0], second[0]), center_y - half_depth, 0.0),
+            (max(first[0], second[0]), center_y + half_depth, 0.0),
+            (min(first[0], second[0]), center_y + half_depth, 0.0),
+        ]
+    else:
+        center_x = (first[0] + second[0]) / 2
+        footprint = [
+            (center_x - half_depth, min(first[1], second[1]), 0.0),
+            (center_x + half_depth, min(first[1], second[1]), 0.0),
+            (center_x + half_depth, max(first[1], second[1]), 0.0),
+            (center_x - half_depth, max(first[1], second[1]), 0.0),
+        ]
+    return prism(footprint, INFERRED_DOOR_HEIGHT_M)
 
 
 def _window_symbol_panel(bounds: tuple) -> tuple:
@@ -2077,17 +2253,19 @@ def _opening_cut_plan(opening: MeshRec, wall: dict) -> dict | None:
         (point[0] - start_x) * nx + (point[1] - start_y) * ny
         for point in footprint
     ]
-    cut_start, cut_end = min(along), max(along)
-    width = cut_end - cut_start
+    opening_start, opening_end = min(along), max(along)
+    width = opening_end - opening_start
+    cut_start = max(0.0, opening_start)
+    cut_end = min(wall["length"], opening_end)
+    wall_overlap = cut_end - cut_start
     depth = max(normal) - min(normal)
     center_offset = abs((max(normal) + min(normal)) / 2)
     if not (
-        0.35 <= width <= min(4.0, wall["length"] * 0.8)
+        0.35 <= width <= 4.0
+        and wall_overlap >= min(0.35, width * 0.15)
         and depth <= max(0.35, wall["thickness"] * 2.5)
         and width >= max(depth, 0.02) * 2.5
         and center_offset <= wall["thickness"] / 2 + 0.12
-        and cut_start >= 0.02
-        and cut_end <= wall["length"] - 0.02
     ):
         return None
 
@@ -3139,7 +3317,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         stats.setdefault("excluded_entities", [])
         stats.setdefault("excluded_entity_count", 0)
         stats.setdefault("excluded_entity_reason_counts", {})
-    window_symbols = _mixed_layer_window_symbols(msp, scale)
+    window_symbols = _window_symbols(msp, scale, rules)
     window_source_handles = {
         str(getattr(entity.dxf, "handle", ""))
         for symbol in window_symbols
@@ -3154,7 +3332,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             rules,
             (
                 "IfcWindow",
-                "MIXED_LAYER_WINDOW_SYMBOL:"
+                f"{'MIXED_LAYER_WINDOW_SYMBOL:' if symbol['is_mixed_layer'] else 'SEPARATE_LAYER_WINDOW_SYMBOL:'}"
                 f"entities={len(source_entities)};"
                 f"width_m={symbol['width_m']:.3f};depth_m={symbol['depth_m']:.3f}",
             ),
@@ -3190,8 +3368,76 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 "RequiresProfessionalReview": True,
             }
 
+    door_symbols, door_entities_by_layer = _door_symbol_groups(msp, scale, rules)
+    door_symbol_layers = {symbol["layer"] for symbol in door_symbols}
+    door_source_handles = {
+        str(getattr(entity.dxf, "handle", ""))
+        for layer in door_symbol_layers
+        for row in door_entities_by_layer[layer]
+        for entity in (row["entity"],)
+    }
+    recognized_door_handles = {
+        str(getattr(entity.dxf, "handle", ""))
+        for symbol in door_symbols
+        for entity in symbol["entities"]
+    }
+    for layer in door_symbol_layers:
+        for row in door_entities_by_layer[layer]:
+            entity = row["entity"]
+            handle = str(getattr(entity.dxf, "handle", ""))
+            if handle not in recognized_door_handles:
+                _record_exclusion(
+                    stats,
+                    entity,
+                    layer,
+                    "UNRECOGNIZED_2D_DOOR_SYMBOL_FRAGMENT",
+                    "AMBIGUOUS",
+                    ("IfcDoor",),
+                )
+
+    door_rule = _rule_for_ifc_class("IfcDoor", rules)
+    for symbol in door_symbols:
+        source_entities = symbol["entities"]
+        _, door_status, door_evidence = _rule_for_element(
+            symbol["layer"],
+            None,
+            rules,
+            (
+                "IfcDoor",
+                f"{'HINGED_DOOR_SYMBOL' if symbol['has_arc'] else 'SLIDING_OR_UNCLASSIFIED_DOOR_SYMBOL'}"
+                f":entities={len(source_entities)};"
+                f"width_m={symbol['width_m']:.3f}",
+            ),
+        )
+        first_record_index = len(recs)
+        process(
+            source_entities[0],
+            lambda x, y, z: (x * scale, y * scale, z * scale),
+            rule_override=door_rule,
+            classification_override=(door_status, door_evidence),
+            geometry_override=_door_symbol_panel(symbol["centers"]),
+        )
+        if len(recs) > first_record_index:
+            record = recs[-1]
+            record.psets["BIMPro_Source"]["GeometryStatus"] = (
+                "INFERRED_DOOR_PANEL_FROM_2D_SYMBOL"
+            )
+            record.psets["BIMPro_Source"]["DimensionStatus"] = (
+                "ASSUMED_DOOR_HEIGHT_REQUIRES_REVIEW"
+            )
+            record.psets["BIMPro_Opening"].update({
+                "Width_m": round(symbol["width_m"], 3),
+                "Height_m": INFERRED_DOOR_HEIGHT_M,
+                "PanelThickness_m": INFERRED_DOOR_PANEL_THICKNESS_M,
+                "SourceEntityHandles": ",".join(
+                    str(getattr(entity.dxf, "handle", "")) for entity in source_entities
+                ),
+                "GeometryStatus": "INFERRED_FROM_2D_SYMBOL",
+                "RequiresProfessionalReview": True,
+            })
+
     for ent in msp:
-        if str(getattr(ent.dxf, "handle", "")) in window_source_handles:
+        if str(getattr(ent.dxf, "handle", "")) in window_source_handles | door_source_handles:
             continue
         process(ent, lambda x, y, z: (x * scale, y * scale, z * scale))
     # guard-unidades: evita un IFC aplastado cuando $INSUNITS es incorrecto
@@ -3246,6 +3492,18 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             if record.psets["BIMPro_Window"].get("SourceEntityHandles")
             else 0
             for record in inferred_windows
+        )
+        inferred_doors = [
+            record for record in recs
+            if record.psets.get("BIMPro_Opening", {}).get("GeometryStatus")
+            == "INFERRED_FROM_2D_SYMBOL"
+        ]
+        stats["inferred_door_symbol_count"] = len(inferred_doors)
+        stats["inferred_door_source_entity_count"] = sum(
+            len(record.psets["BIMPro_Opening"].get("SourceEntityHandles", "").split(","))
+            if record.psets["BIMPro_Opening"].get("SourceEntityHandles")
+            else 0
+            for record in inferred_doors
         )
     for r in recs:
         r.psets["BIMPro_Source"]["GUID"] = mesh_guid(r)

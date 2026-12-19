@@ -692,6 +692,67 @@ class DxfToBimProTests(unittest.TestCase):
             model = ifcopenshell.open(str(output))
         self.assertEqual(len(model.by_type("IfcWindow")), 1)
 
+    def test_groups_separate_layer_window_outline_and_glazing_line(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_line((0.0, 0.05), (5.0, 0.05), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_lwpolyline(
+            [(2.0, 0.0), (3.0, 0.0), (3.0, 0.2), (2.0, 0.2)],
+            close=True,
+            dxfattribs={"layer": "A-VENTANA"},
+        )
+        modelspace.add_line((2.0, 0.1), (3.0, 0.1), dxfattribs={"layer": "A-VENTANA"})
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        windows = [record for record in records if record.ifc_class == "IfcWindow"]
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0].psets["BIMPro_Window"]["Width_m"], 1.0)
+        self.assertEqual(
+            windows[0].psets["BIMPro_Source"]["GeometryStatus"],
+            "INFERRED_GLAZING_PANEL_FROM_2D_SYMBOL",
+        )
+        self.assertEqual(len(windows[0].psets["BIMPro_Window"]["SourceEntityHandles"].split(",")), 2)
+
+    def test_groups_hinged_and_sliding_door_2d_symbols(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        layer = "A-PUERTA"
+
+        modelspace.add_line((0.0, -0.1), (0.0, 0.1), dxfattribs={"layer": layer})
+        modelspace.add_line((1.0, -0.1), (1.0, 0.1), dxfattribs={"layer": layer})
+        modelspace.add_line((0.0, 0.0), (0.0, 1.0), dxfattribs={"layer": layer})
+        modelspace.add_arc((0.0, 0.0), 1.0, 0.0, 90.0, dxfattribs={"layer": layer})
+
+        modelspace.add_line((2.0, 0.9), (2.0, 1.1), dxfattribs={"layer": layer})
+        modelspace.add_line((3.6, 0.9), (3.6, 1.1), dxfattribs={"layer": layer})
+        modelspace.add_line((2.05, 0.96), (3.35, 0.96), dxfattribs={"layer": layer})
+        modelspace.add_line((2.25, 1.04), (3.55, 1.04), dxfattribs={"layer": layer})
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        doors = [record for record in records if record.ifc_class == "IfcDoor"]
+        self.assertEqual(len(doors), 2)
+        self.assertEqual(
+            sorted(record.psets["BIMPro_Opening"]["Width_m"] for record in doors),
+            [1.0, 1.6],
+        )
+        self.assertTrue(all(
+            record.psets["BIMPro_Source"]["GeometryStatus"]
+            == "INFERRED_DOOR_PANEL_FROM_2D_SYMBOL"
+            for record in doors
+        ))
+        self.assertTrue(all(
+            len(record.psets["BIMPro_Opening"]["SourceEntityHandles"].split(",")) == 4
+            for record in doors
+        ))
+        self.assertEqual(stats["inferred_door_symbol_count"], 2)
+        self.assertEqual(stats["inferred_door_source_entity_count"], 8)
+
     def test_segments_source_walls_around_explicit_windows_and_doors(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
@@ -751,6 +812,33 @@ class DxfToBimProTests(unittest.TestCase):
                 window_psets["Pset_BIMPro_Opening"]["WallCutStatus"],
                 "SEGMENTED",
             )
+
+    def test_cuts_wall_segments_at_opening_endpoints_and_partial_overlap(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_line((0.15, 0.0), (1.5, 0.0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((3.0, 0.0), (5.0, 0.0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_lwpolyline(
+            [(1.2, -0.02), (2.8, -0.02), (2.8, 0.02), (1.2, 0.02)],
+            close=True,
+            dxfattribs={"layer": "A-PUERTAS"},
+        )
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        door = next(record for record in records if record.ifc_class == "IfcDoor")
+        self.assertEqual(stats["wall_openings_cut_count"], 1)
+        self.assertEqual(door.psets["BIMPro_Opening"]["WallCutStatus"], "SEGMENTED")
+        walls = [record for record in records if record.ifc_class == "IfcWall"]
+        self.assertFalse(any(
+            min(point[0] for point in wall.verts) < 1.5
+            and max(point[0] for point in wall.verts) > 1.2
+            and min(point[2] for point in wall.verts) < 1.0
+            and max(point[2] for point in wall.verts) > 1.0
+            for wall in walls
+        ))
 
     def test_does_not_cut_opening_when_multiple_walls_are_equally_compatible(self):
         document = ezdxf.new("R2018", setup=True)
