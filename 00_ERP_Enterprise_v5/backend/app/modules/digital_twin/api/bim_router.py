@@ -412,8 +412,7 @@ async def register_professional_identity(
                 VALUES(
                     :id, :tenant, :full_name, :matricula, :jurisdiction,
                     :discipline, :evidence,
-                    CASE WHEN :verification_reference IS NULL THEN 'NOT_VERIFIED' ELSE 'VERIFIED' END,
-                    CASE WHEN :verification_reference IS NULL THEN NULL ELSE CAST(:today AS date) END,
+                    :verification_status, CAST(:verification_date AS date),
                     :verification_reference, :evidence_sha,
                     CAST(NULLIF(:expires_at, '') AS date), :created_by
                 )
@@ -427,8 +426,9 @@ async def register_professional_identity(
                 "jurisdiction": body.jurisdiction,
                 "discipline": body.discipline,
                 "evidence": body.education_or_experience_evidence,
+                "verification_status": "NOT_VERIFIED",
+                "verification_date": None,
                 "verification_reference": body.copnia_verification_reference,
-                "today": date.today().isoformat(),
                 "evidence_sha": body.evidence_sha256,
                 "expires_at": body.expires_at or "",
                 "created_by": auth.subject_id,
@@ -437,9 +437,7 @@ async def register_professional_identity(
         await session.commit()
     return {
         "identity_id": str(identity_id),
-        "copnia_verification_status": (
-            "VERIFIED" if body.copnia_verification_reference else "NOT_VERIFIED"
-        ),
+        "copnia_verification_status": "NOT_VERIFIED",
         "construction_authorized": False,
         "warning": "COPNIA verification is documented but not assumed automatically.",
     }

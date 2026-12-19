@@ -206,13 +206,14 @@ def test_professional_signature_is_cryptographically_verified():
     assert response["certificate_fingerprint"] == fingerprint
 
 
-def test_professional_identity_requires_explicit_verification_evidence():
+def test_professional_identity_reference_does_not_claim_verification():
     identity = ProfessionalIdentityRecord(
         full_name="Ingeniera Responsable",
         copnia_matricula="COP-123",
         jurisdiction="Colombia",
         discipline="Ingenieria estructural",
         education_or_experience_evidence="Certificado de posgrado y experiencia",
+        copnia_verification_reference="Registro de consulta pendiente",
     )
     response = asyncio.run(register_professional_identity(identity, _Auth()))
 
