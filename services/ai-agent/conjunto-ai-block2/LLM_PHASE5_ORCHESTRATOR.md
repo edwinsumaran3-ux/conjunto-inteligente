@@ -15,5 +15,8 @@ The development Compose file offers a separate `cad-gemini` profile. Set `GEMINI
 
 The ChatGPT Free website account is not an API credential. OpenAI API access and billing are separate from ChatGPT subscriptions; browser automation of the free website is not a supported service integration. Use the existing Gemini API adapter or configure an API provider with its own API credentials and terms.
 
+## CAD evidence boundary
+The CAD endpoint parses the DXF locally and sends the provider a bounded evidence summary, not the original file. The summary prioritizes semantic layers, entity types, and text tags for doors, windows, furniture, sanitary fixtures, and MEP disciplines. The agents produce analysis only; DXF-to-IFC geometry is a separate converter step. Unlabeled 2D symbols may require inferred dimensions, which are marked for professional review. If the DXF has no explicit MEP route, the agent must report it as absent rather than inventing one.
+
 ## Important limitation
 The OpenAI and Anthropic adapters are real HTTP integrations, but external provider calls are not executed in the repository test suite. Tests use deterministic fake providers. Production validation still requires credentials, network access, provider quotas, and a controlled integration test.

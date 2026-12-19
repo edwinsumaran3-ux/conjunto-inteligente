@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import secrets
 from collections import Counter
 from uuid import UUID, uuid4
@@ -18,23 +19,28 @@ logger = logging.getLogger(__name__)
 
 MAX_DXF_BYTES = 10 * 1024 * 1024
 MAX_TEXT_LABELS = 40
+MAX_PRIORITY_TEXT_LABELS = 100
 MAX_COORDINATES = 100_000
+COMPACT_MAX_SEMANTIC_LAYERS = 40
+COMPACT_MAX_GENERAL_LAYERS = 10
+COMPACT_MAX_TEXT_LABELS = MAX_TEXT_LABELS + MAX_PRIORITY_TEXT_LABELS
+COMPACT_MAX_ENTITY_TYPES = 12
 
 AGENT_ROLES = (
     (
         "cad_drawing_analyst",
         "Analista CAD",
-        "Revisa unidades, capas, entidades, etiquetas, escala y calidad del DXF. Separa hechos medidos de inferencias y enumera las hojas o referencias faltantes.",
+        "Revisa unidades, capas, entidades, etiquetas, escala y calidad del DXF. Inspecciona explícitamente las capas y símbolos de puertas, ventanas, mobiliario, aparatos sanitarios y cada disciplina MEP. Separa hechos medidos de inferencias; indica nivel/planta, etiquetas y entidades que respaldan cada hallazgo, y enumera lo que no aparece en la evidencia.",
     ),
     (
         "bim_arch_structure",
         "Arquitectura y estructura",
-        "Propón únicamente candidatos de arquitectura y estructura sustentados por capas, entidades o textos de la evidencia. No infieras alturas, espesores, materiales, cargas ni dimensiones ausentes.",
+        "Haz un inventario explícito de muros, puertas, ventanas, mobiliario, aparatos sanitarios, escaleras, losas y elementos estructurales. Para cada puerta y ventana, busca capas, bloques, arcos, líneas, polilíneas y etiquetas; informa cantidad observada, nivel, etiqueta y dimensiones solo si son medibles. No cuentes cada trazo de un símbolo como un objeto distinto. Para mobiliario, agrupa mentalmente los trazos que forman un símbolo y distingue huellas 2D genéricas de objetos identificados por nombre o catálogo. Propón únicamente candidatos sustentados por la evidencia. No infieras alturas, espesores, materiales, cargas ni dimensiones ausentes.",
     ),
     (
         "bim_mep",
         "Sistemas MEP",
-        "Identifica evidencia explícita de redes eléctricas, sanitarias, gas, HVAC y protección contra incendios. No diseñes ni inventes rutas, capacidades, diámetros o equipos ausentes.",
+        "Revisa por separado agua potable, desagüe/sanitaria, electricidad (tableros, luminarias y tomas), gas, HVAC/ventilación y protección contra incendios. Para cada sistema, cita las capas, entidades y etiquetas encontradas; diferencia una ruta continua de tuberías, ductos o cableado de un aparato o punto terminal aislado. Declara explícitamente cuando no haya evidencia de la red en el DXF. No inventes rutas, conexiones, capacidades, diámetros, equipos ni sistemas ausentes.",
     ),
     (
         "bim_site",
@@ -44,10 +50,18 @@ AGENT_ROLES = (
 )
 
 DISCIPLINE_HINTS = {
-    "architecture": ("ARQ", "ARCH", "WALL", "DOOR", "WINDOW", "ROOM", "MURO", "PUERTA", "VENTANA"),
+    "architecture": (
+        "ARQ", "ARCH", "WALL", "DOOR", "WINDOW", "ROOM", "MURO", "PUERTA", "VENTANA",
+        "MOBILI", "MUEBLE", "FURNIT", "SANIT", "SANITARIO", "LAVABO", "DUCHA", "WC",
+    ),
     "structure": ("STR", "STRUCT", "BEAM", "COLUMN", "SLAB", "VIGA", "COLUM", "LOSA"),
-    "electrical": ("ELEC", "ELECT", "POWER", "LIGHT", "ELÉCT", "ELECTR"),
-    "sanitary": ("SAN", "PLUMB", "WATER", "DRAIN", "HIDR", "SANIT", "AGUA", "DESAG"),
+    "electrical": (
+        "ELEC", "ELECT", "POWER", "LIGHT", "LUM", "TOMA", "TOMACORRIENTE", "ELÉCT", "ELECTR",
+    ),
+    "sanitary": (
+        "SAN", "PLUMB", "WATER", "DRAIN", "HIDR", "SANIT", "AGUA", "DESAG",
+        "LAVABO", "DUCHA", "WC",
+    ),
     "gas": ("GAS", "FUEL"),
     "hvac": ("HVAC", "MECH", "DUCT", "AIR", "AIRE", "CLIMA"),
     "fire_safety": ("FIRE", "FIREPRO", "SPRINK", "INCEND", "ROCIAD"),
@@ -134,6 +148,8 @@ def extract_dxf_evidence(content: bytes) -> dict:
     entity_counts: Counter[str] = Counter()
     layer_counts: dict[str, Counter[str]] = {}
     labels: list[str] = []
+    priority_labels: list[str] = []
+    priority_label_set: set[str] = set()
     xs: list[float] = []
     ys: list[float] = []
     current_type: str | None = None
@@ -170,8 +186,13 @@ def extract_dxf_evidence(content: bytes) -> dict:
         if code == 8:
             current_layer = value or "0"
         elif code in (1, 3) and current_type in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"} and value:
-            if len(labels) < MAX_TEXT_LABELS:
-                labels.append(value[:200])
+            label = value[:200]
+            if re.search(r"\b(?:P|V|D|W|M|E|G|L)\s*[-_]?\s*\d+\b", label, re.IGNORECASE):
+                if label not in priority_label_set and len(priority_labels) < MAX_PRIORITY_TEXT_LABELS:
+                    priority_labels.append(label)
+                    priority_label_set.add(label)
+            elif len(labels) < MAX_TEXT_LABELS:
+                labels.append(label)
         elif code in range(10, 19):
             if x_count >= MAX_COORDINATES:
                 coordinate_truncated = True
@@ -230,7 +251,7 @@ def extract_dxf_evidence(content: bytes) -> dict:
             "y_min": min(ys) if ys else None,
             "y_max": max(ys) if ys else None,
         },
-        "text_labels": labels,
+        "text_labels": priority_labels + labels,
         "discipline_layer_hints": discipline_hints,
         "warnings": warnings,
     }
@@ -238,24 +259,74 @@ def extract_dxf_evidence(content: bytes) -> dict:
 
 def _compact_evidence(evidence: dict) -> dict:
     extent = evidence["coordinate_extent"]
+    semantic_layer_tokens = tuple(
+        token
+        for tokens in DISCIPLINE_HINTS.values()
+        for token in tokens
+    ) + (
+        "VENTANA", "WINDOW", "PUERTA", "DOOR", "MOBILIARIO", "FURNITURE",
+        "ELECTRICO", "ELECTRICIDAD", "GAS", "HVAC", "INCENDIO",
+    )
+    semantic_layers = [
+        layer for layer in evidence["layers"]
+        if any(token in layer["name"].upper() for token in semantic_layer_tokens)
+    ]
+    semantic_names = {layer["name"] for layer in semantic_layers}
+    general_layers = [
+        layer for layer in evidence["layers"]
+        if layer["name"] not in semantic_names
+    ]
+    selected_layers = (
+        semantic_layers[:COMPACT_MAX_SEMANTIC_LAYERS]
+        + general_layers[:COMPACT_MAX_GENERAL_LAYERS]
+    )
+
+    entity_types = list(evidence["entity_types"].items())
+    priority_types = (
+        "ARC", "CIRCLE", "INSERT", "LWPOLYLINE", "POLYLINE", "LINE",
+        "HATCH", "3DFACE", "SOLID", "MESH", "TEXT", "MTEXT",
+    )
+    selected_types = entity_types[:6]
+    selected_type_names = {name for name, _ in selected_types}
+    selected_types.extend(
+        (name, count)
+        for name in priority_types
+        for count in [evidence["entity_types"].get(name)]
+        if count is not None and name not in selected_type_names
+    )
+
+    tag_labels = [
+        label for label in evidence["text_labels"]
+        if re.search(r"\b(?:P|V|D|W|M|E|G|L)\s*[-_]?\s*\d+\b", label, re.IGNORECASE)
+    ]
+    selected_labels = tag_labels + [
+        label for label in evidence["text_labels"] if label not in tag_labels
+    ]
     return {
         "format": evidence["source_format"],
         "units": evidence["units"],
         "entity_count": evidence["entity_count"],
         "entity_types": [
             f"{name}:{count}"
-            for name, count in list(evidence["entity_types"].items())[:4]
+            for name, count in selected_types[:COMPACT_MAX_ENTITY_TYPES]
         ],
         "layers": [
-            f"{layer['name'][:24]}:{layer['entity_count']}"
-            for layer in evidence["layers"][:6]
+            f"{layer['name'][:40]}={layer['entity_count']}["
+            + ",".join(
+                f"{name}={count}"
+                for name, count in list(layer["types"].items())[:4]
+            )
+            + "]"
+            for layer in selected_layers
         ],
         "extent_xy": [
             round(extent[key], 2) if extent[key] is not None else None
             for key in ("x_min", "x_max", "y_min", "y_max")
         ],
-        "text_labels": [label[:48] for label in evidence["text_labels"][:4]],
-        "disciplines": list(evidence["discipline_layer_hints"])[:5],
+        "text_labels": [
+            label[:80] for label in selected_labels[:COMPACT_MAX_TEXT_LABELS]
+        ],
+        "disciplines": list(evidence["discipline_layer_hints"]),
         "warnings": evidence["warnings"][:2],
     }
 
