@@ -1,8 +1,11 @@
 from __future__ import annotations
 import json
+import logging
 from typing import Any
 import httpx
 from .base import LLMProvider
+
+logger = logging.getLogger(__name__)
 
 
 class ProviderError(RuntimeError):
@@ -31,7 +34,40 @@ class HTTPProvider(LLMProvider):
                 response = await client.post(url, json=payload, headers=headers)
                 response.raise_for_status()
                 return response.json()
-        except (httpx.HTTPError, ValueError) as exc:
+        except httpx.HTTPStatusError as exc:
+            logger.warning(
+                "%s provider returned HTTP %s",
+                self.name,
+                exc.response.status_code,
+            )
+            raise ProviderError(f"{self.name} provider request failed") from exc
+        except httpx.TimeoutException as exc:
+            logger.warning(
+                "%s provider request timed out (%s)",
+                self.name,
+                type(exc).__name__,
+            )
+            raise ProviderError(f"{self.name} provider request failed") from exc
+        except httpx.RequestError as exc:
+            logger.warning(
+                "%s provider transport failed (%s)",
+                self.name,
+                type(exc).__name__,
+            )
+            raise ProviderError(f"{self.name} provider request failed") from exc
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "%s provider HTTP failure (%s)",
+                self.name,
+                type(exc).__name__,
+            )
+            raise ProviderError(f"{self.name} provider request failed") from exc
+        except ValueError as exc:
+            logger.warning(
+                "%s provider returned invalid JSON (%s)",
+                self.name,
+                type(exc).__name__,
+            )
             raise ProviderError(f"{self.name} provider request failed") from exc
 
 
