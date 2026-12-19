@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     anthropic_model: str = Field(
         "claude-sonnet-4-5", validation_alias="ANTHROPIC_MODEL"
     )
-    gemini_model: str = Field("gemini-3.8-flash", validation_alias="GEMINI_MODEL")
+    gemini_model: str = Field("gemini-2.5-flash", validation_alias="GEMINI_MODEL")
     ollama_model: str = Field("llama3.2:3b", validation_alias="OLLAMA_MODEL")
     ollama_num_predict: int = Field(
         64, validation_alias="OLLAMA_NUM_PREDICT", ge=32, le=2048

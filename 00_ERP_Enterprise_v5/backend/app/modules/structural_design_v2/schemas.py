@@ -183,3 +183,50 @@ class DesignRecord(StructuralModel):
     signature: str | None = None
     signer_did: str | None = None
     signature_payload: str | None = None
+
+
+class ProposalRequirements(StructuralModel):
+    project_name: str = Field(min_length=1, max_length=240)
+    description: str = Field(min_length=1, max_length=8000)
+    site_location: str | None = Field(default=None, max_length=500)
+    building_use: str = Field(min_length=1, max_length=200)
+    floors: int = Field(ge=1, le=100)
+    floor_elevations_m: list[float] = Field(min_length=1, max_length=100)
+    units: str = Field(default="SI", pattern=r"^(SI|METRIC)$")
+    seismic_zone: str | None = Field(default=None, max_length=20)
+    soil_report_reference: str | None = Field(default=None, max_length=500)
+    architectural_reference_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    required_formats: list[str] = Field(default_factory=lambda: ["DXF", "IFC4"])
+    accepted_layers: dict[str, str] = Field(default_factory=dict, max_length=500)
+    required_tables: list[str] = Field(default_factory=list, max_length=500)
+    special_considerations: list[str] = Field(default_factory=list, max_length=1000)
+    professional_notes: str | None = Field(default=None, max_length=8000)
+
+    @model_validator(mode="after")
+    def _validate_elevations(self):
+        if len(self.floor_elevations_m) != self.floors:
+            raise ValueError("floor_elevations_m debe contener una elevacion por piso")
+        if any(not -1000.0 <= value <= 10000.0 for value in self.floor_elevations_m):
+            raise ValueError("Elevacion fuera de rango")
+        if any(current <= previous for previous, current in zip(self.floor_elevations_m, self.floor_elevations_m[1:])):
+            raise ValueError("Las elevaciones deben ser estrictamente crecientes")
+        for fmt in self.required_formats:
+            if fmt not in {"DXF", "IFC4", "PDF", "DXF_PDF", "IFC4_PDF"}:
+                raise ValueError(f"Formato requerido no soportado: {fmt}")
+        return self
+
+
+class CreateProposalRequest(StructuralModel):
+    project_id: uuid.UUID
+    title: str = Field(min_length=1, max_length=240)
+    requirements: ProposalRequirements
+
+
+class ProposalResponse(StructuralModel):
+    proposal_id: uuid.UUID
+    project_id: uuid.UUID
+    title: str
+    status: str
+    requirements: dict
+    construction_authorized: bool = False
+    professional_validation_required: bool = True

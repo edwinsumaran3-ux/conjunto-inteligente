@@ -44,8 +44,17 @@ describe("cliente del API del gemelo", () => {
     const f = mockFetch(200, {
       request_id: "r1",
       status: "analysis-only",
-      source: { filename: "plan.dxf", entity_count: 0, units: "unspecified", warnings: [] },
-      agents: [],
+      integrity_signature: "signed",
+      source: { filename: "plan.dxf", sha256: "a".repeat(64), entity_count: 0, units: "unspecified", warnings: [] },
+      agents: [{
+        agent: "cad_drawing_analyst",
+        label: "Analista CAD",
+        status: "analysis-only",
+        requires_human_review: true,
+        report: "Evidencia revisada.",
+        provider: "test",
+        model: null,
+      }],
       warnings: [],
       ifc_generated: false,
     });
@@ -60,6 +69,27 @@ describe("cliente del API del gemelo", () => {
     expect(new Headers(init?.headers).get("X-Filename")).toBe("plan.dxf");
     expect(new Headers(init?.headers).has("Authorization")).toBe(true);
     expect(result.ifc_generated).toBe(false);
+  });
+  it("adjunta los informes de agentes al reporte persistido de la conversión", async () => {
+    const analysis = {
+      request_id: "r1",
+      status: "analysis-only" as const,
+      integrity_signature: "signed",
+      source: { filename: "plan.dxf", sha256: "a".repeat(64), entity_count: 1, units: "metres", warnings: [] },
+      agents: [],
+      warnings: [],
+      ifc_generated: false as const,
+    };
+    const f = mockFetch(200, { conversion_id: "c1", report: { cad_agent_analysis: analysis } });
+    vi.stubGlobal("fetch", f);
+
+    await new Api("http://x", "tok").attachCadAgentAnalysis("c1", analysis);
+
+    const [url, init] = f.mock.calls[0];
+    expect(url).toBe("http://x/api/v1/digital-twin/bim/conversions/c1/cad-analysis");
+    expect(init?.method).toBe("PUT");
+    expect(JSON.parse(String(init?.body))).toEqual(analysis);
+    expect(new Headers(init?.headers).get("Content-Type")).toBe("application/json");
   });
   it("solicita la auditoría estructural del IFC seleccionado con su identificador codificado", async () => {
     const report = {

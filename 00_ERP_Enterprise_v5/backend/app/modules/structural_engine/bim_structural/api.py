@@ -32,6 +32,8 @@ class SectionIn(BaseModel):
     Iy: float = Field(gt=0)
     Iz: float = Field(gt=0)
     J: float = Field(gt=0)
+    Avy: Optional[float] = Field(default=None, gt=0)
+    Avz: Optional[float] = Field(default=None, gt=0)
 
 
 class NodeIn(BaseModel):
@@ -51,6 +53,8 @@ class MemberIn(BaseModel):
     releases_i: List[str] = []
     releases_j: List[str] = []
     q_local: Vec3 = (0.0, 0.0, 0.0)
+    rigid_offset_i: Vec3 = (0.0, 0.0, 0.0)
+    rigid_offset_j: Vec3 = (0.0, 0.0, 0.0)
 
 
 class SupportIn(BaseModel):
@@ -64,6 +68,7 @@ class LoadCaseIn(BaseModel):
     nodal: Dict[str, Vec6] = {}
     member_global_q: Dict[str, Vec3] = {}
     self_weight: bool = False
+    gravity: Vec3 = (0.0, 0.0, -9.80665)
 
 
 class SolveRequest(BaseModel):
@@ -97,7 +102,7 @@ def solve(req: SolveRequest) -> dict:
         by_role: Dict[str, list] = {}
         elemental = []
         for c in req.cases:
-            r = solver.solve_case(LoadCase(c.name, c.nodal, c.member_global_q, c.self_weight))
+            r = solver.solve_case(LoadCase(c.name, c.nodal, c.member_global_q, c.self_weight, c.gravity))
             by_role.setdefault(c.role, []).append(r)
             elemental.append(r)
         combos = build_combinations(by_role, l_reduced=req.l_reduced)

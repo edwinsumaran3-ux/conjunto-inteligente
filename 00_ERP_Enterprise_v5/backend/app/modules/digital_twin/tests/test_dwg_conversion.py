@@ -85,6 +85,8 @@ class DwgConversionTests(unittest.TestCase):
             "DWG_CONVERTER_TOKEN": "test-token",
             "DWG_CONVERSION_ENABLED": "true",
             "DWG_CONVERSION_GPL_REVIEWED": "true",
+            "CAD_AGENT_URL": "",
+            "CAD_AGENT_TOKEN": "",
         }
         with patch.dict(os.environ, variables), patch.object(
             dwg_conversion, "_converter_is_healthy", return_value=True

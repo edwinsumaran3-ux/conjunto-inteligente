@@ -2,6 +2,8 @@
 from __future__ import annotations
 import asyncio
 import math
+import base64
+import hashlib
 from datetime import date
 from io import StringIO
 from uuid import UUID, uuid4
@@ -11,6 +13,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.api.deps import AuthContext, get_auth_context, get_tenant_session
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from backend.app.modules.digital_twin.domain.timestamping import timestamp_sha256
 
 router = APIRouter(prefix='/digital-twin', tags=['digital-twin-bim'])
 
@@ -46,6 +53,28 @@ class ProfessionalValidationRecord(BaseModel):
     review_date: str = Field(min_length=10, max_length=32)
     valid_until: str | None = Field(default=None, max_length=32)
     signature_reference: str = Field(min_length=1, max_length=500)
+    signed_payload_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    signature_b64: str | None = Field(default=None, max_length=100000)
+    certificate_pem: str | None = Field(default=None, max_length=100000)
+    certificate_fingerprint: str | None = Field(default=None, max_length=128)
+    timestamp_reference: str | None = Field(default=None, max_length=500)
+
+
+class ProfessionalIdentityRecord(BaseModel):
+    full_name: str = Field(min_length=1, max_length=200)
+    copnia_matricula: str = Field(min_length=1, max_length=100)
+    jurisdiction: str = Field(min_length=1, max_length=200)
+    discipline: str = Field(min_length=1, max_length=200)
+    education_or_experience_evidence: str = Field(min_length=1, max_length=8000)
+    evidence_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    copnia_verification_reference: str | None = Field(default=None, max_length=500)
+    expires_at: str | None = Field(default=None, max_length=32)
+
+
+class TimestampRequest(BaseModel):
+    deliverable_id: str = Field(min_length=1, max_length=200)
+    deliverable_version: str = Field(min_length=1, max_length=200)
+    content_sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
 
 
 @router.post('/bim/design/generate')
@@ -228,6 +257,35 @@ async def generate_design_draft(
     )
 
 
+def _verify_professional_signature(body: ProfessionalValidationRecord) -> tuple[str, str | None]:
+    if not body.signature_b64 or not body.certificate_pem or not body.signed_payload_sha256:
+        return "NOT_VERIFIED", None
+    try:
+        cert = x509.load_pem_x509_certificate(body.certificate_pem.encode("utf-8"))
+        public_key = cert.public_key()
+        signature = base64.b64decode(body.signature_b64, validate=True)
+        digest = bytes.fromhex(body.signed_payload_sha256)
+        if rsa.RSAPublicKey and isinstance(public_key, rsa.RSAPublicKey):
+            public_key.verify(
+                signature,
+                digest,
+                padding.PKCS1v15(),
+                hashes.SHA256(),
+            )
+        elif isinstance(public_key, ec.EllipticCurvePublicKey):
+            public_key.verify(signature, digest, ec.ECDSA(hashes.SHA256()))
+        else:
+            return "INVALID_CERTIFICATE", None
+        fingerprint = cert.fingerprint(hashes.SHA256()).hex()
+        if body.certificate_fingerprint and body.certificate_fingerprint.lower() != fingerprint:
+            return "INVALID_CERTIFICATE", fingerprint
+        return "VERIFIED", fingerprint
+    except (InvalidSignature, ValueError, TypeError):
+        return "INVALID_SIGNATURE", None
+    except Exception:
+        return "INVALID_CERTIFICATE", None
+
+
 @router.post('/bim/design/professional-validation')
 async def record_professional_validation(
     body: ProfessionalValidationRecord,
@@ -257,6 +315,7 @@ async def record_professional_validation(
             status_code=422,
             detail="VALIDATED_WITH_CONDITIONS requires documented conditions.",
         )
+    cryptographic_status, certificate_fingerprint = _verify_professional_signature(body)
 
     record_id = None
     if hasattr(session, "execute"):
@@ -268,14 +327,18 @@ async def record_professional_validation(
                     id, tenant_id, project_id, deliverable_id, deliverable_version,
                     content_sha256, professional_name, professional_id, discipline,
                     jurisdiction, scope, criteria, conditions, status, review_date,
-                    valid_until, signature_reference, recorded_by
+                    valid_until, signature_reference, signed_payload_sha256,
+                    signature_b64, certificate_pem, certificate_fingerprint,
+                    timestamp_reference, cryptographic_verification_status, recorded_by
                 )
                 VALUES (
                     :id, :tenant_id, :project_id, :deliverable_id, :deliverable_version,
                     :content_sha256, :professional_name, :professional_id, :discipline,
                     :jurisdiction, :scope, :criteria, :conditions, :status,
                     CAST(:review_date AS date), CAST(NULLIF(:valid_until, '') AS date),
-                    :signature_reference, :recorded_by
+                    :signature_reference, :signed_payload_sha256,
+                    :signature_b64, :certificate_pem, :certificate_fingerprint,
+                    :timestamp_reference, :cryptographic_verification_status, :recorded_by
                 )
                 """
             ),
@@ -297,6 +360,12 @@ async def record_professional_validation(
                 "review_date": body.review_date,
                 "valid_until": body.valid_until or "",
                 "signature_reference": body.signature_reference,
+                "signed_payload_sha256": body.signed_payload_sha256,
+                "signature_b64": body.signature_b64,
+                "certificate_pem": body.certificate_pem,
+                "certificate_fingerprint": certificate_fingerprint,
+                "timestamp_reference": body.timestamp_reference,
+                "cryptographic_verification_status": cryptographic_status,
                 "recorded_by": auth.subject_id,
             },
         )
@@ -309,11 +378,129 @@ async def record_professional_validation(
         "deliverable_status": "PENDING_PROFESSIONAL_VALIDATION",
         "tenant_id": auth.tenant_id,
         "professional_validation": body.model_dump(),
+        "cryptographic_verification_status": cryptographic_status,
+        "certificate_fingerprint": certificate_fingerprint,
         "warning": (
             "The record is persisted only when a tenant database session is available. "
             "A persisted record does not authenticate the signature or promote the deliverable automatically."
         ),
     }
+
+@router.post('/bim/professional-identities')
+async def register_professional_identity(
+    body: ProfessionalIdentityRecord,
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession | None = Depends(get_tenant_session),
+):
+    if body.expires_at:
+        try:
+            date.fromisoformat(body.expires_at[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="expires_at must be YYYY-MM-DD") from exc
+    identity_id = uuid4()
+    if hasattr(session, "execute"):
+        await session.execute(
+            text(
+                """
+                INSERT INTO professional_identity_records(
+                    id, tenant_id, full_name, copnia_matricula, jurisdiction,
+                    discipline, education_or_experience_evidence,
+                    copnia_verification_status, copnia_verification_date,
+                    copnia_verification_reference, evidence_sha256, expires_at,
+                    created_by
+                )
+                VALUES(
+                    :id, :tenant, :full_name, :matricula, :jurisdiction,
+                    :discipline, :evidence,
+                    :verification_status, CAST(:verification_date AS date),
+                    :verification_reference, :evidence_sha,
+                    CAST(NULLIF(:expires_at, '') AS date), :created_by
+                )
+                """
+            ),
+            {
+                "id": identity_id,
+                "tenant": auth.tenant_id,
+                "full_name": body.full_name,
+                "matricula": body.copnia_matricula,
+                "jurisdiction": body.jurisdiction,
+                "discipline": body.discipline,
+                "evidence": body.education_or_experience_evidence,
+                "verification_status": "NOT_VERIFIED",
+                "verification_date": None,
+                "verification_reference": body.copnia_verification_reference,
+                "evidence_sha": body.evidence_sha256,
+                "expires_at": body.expires_at or "",
+                "created_by": auth.subject_id,
+            },
+        )
+        await session.commit()
+    return {
+        "identity_id": str(identity_id),
+        "copnia_verification_status": "NOT_VERIFIED",
+        "construction_authorized": False,
+        "warning": "COPNIA verification is documented but not assumed automatically.",
+    }
+
+
+@router.post('/bim/timestamp')
+async def request_rfc3161_timestamp(
+    body: TimestampRequest,
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession | None = Depends(get_tenant_session),
+):
+    result = timestamp_sha256(body.content_sha256)
+    timestamp_id = uuid4()
+    if hasattr(session, "execute"):
+        await session.execute(
+            text(
+                """
+                INSERT INTO timestamp_tokens(
+                    id, tenant_id, deliverable_id, deliverable_version,
+                    content_sha256, tsa_url, timestamp_token,
+                    timestamp_token_sha256, timestamped_at, verification_status,
+                    created_by
+                )
+                VALUES(
+                    :id, :tenant, :deliverable_id, :deliverable_version,
+                    :content_sha, :tsa_url, :token,
+                    :token_sha, CAST(NULLIF(:timestamped_at, '') AS timestamptz),
+                    :status, :created_by
+                )
+                """
+            ),
+            {
+                "id": timestamp_id,
+                "tenant": auth.tenant_id,
+                "deliverable_id": body.deliverable_id,
+                "deliverable_version": body.deliverable_version,
+                "content_sha": body.content_sha256,
+                "tsa_url": os.getenv("RFC3161_TSA_URL"),
+                "token": result.token,
+                "token_sha": (
+                    hashlib.sha256(result.token).hexdigest()
+                    if result.token
+                    else None
+                ),
+                "timestamped_at": (
+                    str(result.timestamped_at)
+                    if result.timestamped_at
+                    else ""
+                ),
+                "status": "VERIFIED" if result.verified else "NOT_VERIFIED",
+                "created_by": auth.subject_id,
+            },
+        )
+        await session.commit()
+    return {
+        "timestamp_id": str(timestamp_id),
+        "verification_status": "VERIFIED" if result.verified else "NOT_VERIFIED",
+        "timestamped_at": str(result.timestamped_at) if result.timestamped_at else None,
+        "policy_oid": result.policy_oid,
+        "error": result.error,
+        "construction_authorized": False,
+    }
+
 
 @router.get('/overview')
 async def overview(auth: AuthContext = Depends(get_auth_context), session: AsyncSession = Depends(get_tenant_session)):

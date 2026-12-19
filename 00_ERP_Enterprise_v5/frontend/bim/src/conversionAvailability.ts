@@ -23,6 +23,12 @@ export function cadConversionAvailability(
   if (!capabilities) {
     return { enabled: false, message: "El estado del conversor aún no se ha verificado. No se enviará el archivo." };
   }
+  if (!capabilities.cad_agent_configured) {
+    return {
+      enabled: false,
+      message: "El agente CAD no está configurado en este entorno. Configure CAD_AGENT_URL y CAD_AGENT_TOKEN; no se envió el archivo.",
+    };
+  }
 
   const isDwg = /\.dwg$/i.test(filename);
   const dxfReady = capabilities.converter_available && capabilities.dxf_to_ifc_enabled;

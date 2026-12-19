@@ -23,6 +23,7 @@ from dxf_to_bim_pro import (
     stable_guid,
     validate_mep_ifc_model,
     _gable_roof_mesh,
+    _floor_markers,
     _rule_for_element,
     _storeys_from_level_layers,
     _space_camera_views,
@@ -96,6 +97,20 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(model.by_type("IfcColumn")), 1)
         self.assertEqual(len(model.by_type("IfcFooting")), 1)
         self.assertEqual(len(model.by_type("IfcBeam")), 1)
+
+    def test_recognizes_common_second_floor_text_markers(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_text("PRIMER PISO", dxfattribs={"insert": (0, 0)})
+        modelspace.add_text("SEGUNDO PISO", dxfattribs={"insert": (10000, 10000)})
+
+        markers = _floor_markers(document, 0.001, default_storeys())
+
+        self.assertEqual(
+            {marker[2].name for marker in markers},
+            {"Planta Baja", "Planta Alta"},
+        )
 
     def test_semantic_level_layers_build_multistorey_ifc_with_shared_xy_alignment(self):
         document = ezdxf.new("R2018", setup=True)
@@ -676,6 +691,95 @@ class DxfToBimProTests(unittest.TestCase):
             build_ifc(records, default_storeys(), "Mixed layer windows", "Test", "Test", str(output), twin=False)
             model = ifcopenshell.open(str(output))
         self.assertEqual(len(model.by_type("IfcWindow")), 1)
+
+    def test_segments_source_walls_around_explicit_windows_and_doors(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_line((0, 0), (5, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_lwpolyline(
+            [(2.0, 0), (3.0, 0), (3.0, 0.08), (2.0, 0.08)],
+            close=True,
+            dxfattribs={"layer": "A-VENTANAS"},
+        )
+        modelspace.add_lwpolyline(
+            [(3.5, 0), (4.4, 0), (4.4, 0.08), (3.5, 0.08)],
+            close=True,
+            dxfattribs={"layer": "A-PUERTAS"},
+        )
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        walls = [record for record in records if record.category == "Muros"]
+        window = next(record for record in records if record.ifc_class == "IfcWindow")
+        door = next(record for record in records if record.ifc_class == "IfcDoor")
+        self.assertEqual(stats["wall_openings_cut_count"], 2)
+        self.assertEqual(window.psets["BIMPro_Opening"]["WallCutStatus"], "SEGMENTED")
+        self.assertEqual(door.psets["BIMPro_Opening"]["WallCutStatus"], "SEGMENTED")
+        self.assertAlmostEqual(min(point[2] for point in window.verts), 0.9)
+        self.assertAlmostEqual(max(point[2] for point in window.verts), 2.1)
+
+        def wall_contains(x, y, z):
+            return any(
+                min(point[0] for point in wall.verts) <= x <= max(point[0] for point in wall.verts)
+                and min(point[1] for point in wall.verts) <= y <= max(point[1] for point in wall.verts)
+                and min(point[2] for point in wall.verts) <= z <= max(point[2] for point in wall.verts)
+                for wall in walls
+            )
+
+        self.assertTrue(wall_contains(2.5, 0, 0.45))
+        self.assertTrue(wall_contains(2.5, 0, 2.4))
+        self.assertFalse(wall_contains(2.5, 0, 1.5))
+        self.assertFalse(wall_contains(3.95, 0, 1.0))
+        self.assertTrue(wall_contains(3.95, 0, 2.4))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "wall-openings.ifc"
+            build_ifc(
+                records, default_storeys(), "Wall openings", "Test", "Test",
+                str(output), twin=False,
+            )
+            model = ifcopenshell.open(str(output))
+            logger = json_logger()
+            validate(str(output), logger, express_rules=True)
+            self.assertEqual(logger.statements, [])
+            self.assertEqual(len(model.by_type("IfcWall")), len(walls))
+            window_psets = ifcopenshell.util.element.get_psets(
+                model.by_type("IfcWindow")[0],
+            )
+            self.assertEqual(
+                window_psets["Pset_BIMPro_Opening"]["WallCutStatus"],
+                "SEGMENTED",
+            )
+
+    def test_does_not_cut_opening_when_multiple_walls_are_equally_compatible(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_line((0, 0), (5, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0, 0.15), (5, 0.15), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_lwpolyline(
+            [(2.0, 0), (3.0, 0), (3.0, 0.08), (2.0, 0.08)],
+            close=True,
+            dxfattribs={"layer": "A-VENTANAS"},
+        )
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        windows = [record for record in records if record.ifc_class == "IfcWindow"]
+        walls = [record for record in records if record.category == "Muros"]
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(len(walls), 2)
+        self.assertEqual(stats["wall_openings_cut_count"], 0)
+        self.assertEqual(
+            windows[0].psets["BIMPro_Opening"]["WallCutStatus"],
+            "AMBIGUOUS_MULTIPLE_WALLS",
+        )
+        self.assertEqual(
+            stats["wall_openings_unapplied"][0]["reason"],
+            "AMBIGUOUS_MULTIPLE_WALLS",
+        )
 
     def test_keeps_mixed_layer_window_ambiguous_when_wall_gap_exceeds_ten_cm(self):
         document = ezdxf.new("R2018", setup=True)

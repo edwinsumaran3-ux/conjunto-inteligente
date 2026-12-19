@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest, urlopen
 
 from backend.app.api.deps import AuthContext, get_auth_context, get_tenant_session
+from backend.app.modules.digital_twin.api.cad_agent import verify_agent_analysis_signature
 
 router = APIRouter(prefix="/digital-twin/bim", tags=["digital-twin-bim-conversion"])
 logger = logging.getLogger(__name__)
@@ -28,8 +29,9 @@ MAX_DXF_BYTES = 100 * 1024 * 1024
 MAX_IFC_BYTES = 150 * 1024 * 1024
 MAX_BIM_PRO_BYTES = 200 * 1024 * 1024
 MAX_CONVERSION_REPORT_BYTES = 16 * 1024 * 1024
+MAX_CAD_AGENT_ANALYSIS_BYTES = 2 * 1024 * 1024
 CONVERTER_TIMEOUT_SECONDS = 300
-BIM_PRO_VERSION = "2.6.9"
+BIM_PRO_VERSION = "2.6.10"
 ROOF_CONFIGURATIONS = {
     "pitched",
     "residential-slabs-015",
@@ -67,6 +69,35 @@ def _model_version(
         f"-u{unit_codes[unit_override]}-s{selection_codes[unit_selection_mode]}"
     )
     return f"dxf-{source_sha256[:12]}-{conversion_version}"
+
+
+def _validate_cad_agent_analysis(analysis: object, source_sha256: str) -> dict:
+    if not isinstance(analysis, dict) or analysis.get("status") != "analysis-only":
+        raise HTTPException(status_code=422, detail="El análisis de agentes no cumple el contrato esperado.")
+    source = analysis.get("source")
+    if not isinstance(source, dict) or source.get("sha256") != source_sha256:
+        raise HTTPException(status_code=409, detail="El análisis de agentes no corresponde a este DXF.")
+    agents = analysis.get("agents")
+    if not isinstance(agents, list) or not agents:
+        raise HTTPException(status_code=422, detail="Faltan los informes de los agentes CAD.")
+    names = set()
+    for agent in agents:
+        if (
+            not isinstance(agent, dict)
+            or not isinstance(agent.get("agent"), str)
+            or not agent["agent"].strip()
+            or agent["agent"] in names
+            or agent.get("status") != "analysis-only"
+            or not isinstance(agent.get("report"), str)
+            or not agent["report"].strip()
+            or agent.get("requires_human_review") is not True
+            or agent.get("professional_validation_required") is not True
+        ):
+            raise HTTPException(status_code=422, detail="Falta un informe válido de un agente CAD.")
+        names.add(agent["agent"])
+    if analysis.get("ifc_generated") is not False:
+        raise HTTPException(status_code=422, detail="El análisis de agentes no cumple el contrato de solo análisis.")
+    return analysis
 
 
 def _converter_engine(
@@ -651,6 +682,22 @@ async def convert_dxf_to_ifc(
                 },
             )
 
+    await session.execute(
+        text(
+            """
+            UPDATE twin_bim_conversions
+            SET active_publication=false,
+                publication_lock_version=publication_lock_version+1
+            WHERE tenant_id=:tenant
+              AND model_version_id=:model_version
+              AND active_publication=true
+            """
+        ),
+        {
+            "tenant": tenant,
+            "model_version": model_version_id,
+        },
+    )
     conversion_id = (
         await session.execute(
             text(
@@ -706,6 +753,103 @@ async def convert_dxf_to_ifc(
         "idempotent": False,
         "created_at": now.isoformat(),
     }
+
+
+@router.put("/conversions/{conversion_id}/cad-analysis")
+async def attach_cad_agent_analysis(
+    conversion_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession = Depends(get_tenant_session),
+) -> dict:
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_CAD_AGENT_ANALYSIS_BYTES:
+            raise HTTPException(status_code=413, detail="Los informes de agentes superan el límite permitido.")
+    if not body:
+        raise HTTPException(status_code=400, detail="Faltan los informes de agentes CAD.")
+    try:
+        analysis_payload = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Los informes de agentes no contienen JSON válido.") from exc
+
+    signature = None
+    if isinstance(analysis_payload, dict):
+        signature = analysis_payload.pop("integrity_signature", None)
+    if not verify_agent_analysis_signature(
+        analysis_payload, os.getenv("CAD_AGENT_TOKEN", ""), auth.tenant_id, signature,
+    ):
+        raise HTTPException(status_code=403, detail="La firma de los informes de agentes no es válida.")
+
+    tenant = UUID(auth.tenant_id)
+    conversion = (
+        await session.execute(
+            text(
+                """
+                SELECT source_sha256, model_version_id, report
+                FROM twin_bim_conversions
+                WHERE tenant_id=:tenant AND id=:conversion_id
+                FOR UPDATE
+                """
+            ),
+            {"tenant": tenant, "conversion_id": conversion_id},
+        )
+    ).mappings().first()
+    if conversion is None:
+        raise HTTPException(status_code=404, detail="Conversión BIM no encontrada.")
+
+    analysis = _validate_cad_agent_analysis(analysis_payload, conversion["source_sha256"])
+    report = dict(conversion["report"] or {})
+    report["cad_agent_analysis"] = analysis
+    serialized_report = json.dumps(report, ensure_ascii=False)
+    await session.execute(
+        text(
+            """
+            UPDATE twin_bim_conversions
+            SET report=CAST(:report AS jsonb)
+            WHERE tenant_id=:tenant AND id=:conversion_id
+            """
+        ),
+        {"tenant": tenant, "conversion_id": conversion_id, "report": serialized_report},
+    )
+    if conversion["model_version_id"] is not None:
+        await session.execute(
+            text(
+                """
+                UPDATE twin_model_versions
+                SET metadata=jsonb_set(
+                    COALESCE(metadata, '{}'::jsonb), '{report}',
+                    CAST(:report AS jsonb), true
+                )
+                WHERE tenant_id=:tenant AND id=:model_version_id
+                """
+            ),
+            {
+                "tenant": tenant,
+                "model_version_id": conversion["model_version_id"],
+                "report": serialized_report,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                UPDATE twin_cde_documents
+                SET metadata=jsonb_set(
+                    COALESCE(metadata, '{}'::jsonb), '{report}',
+                    CAST(:report AS jsonb), true
+                )
+                WHERE tenant_id=:tenant AND model_version_id=:model_version_id
+                """
+            ),
+            {
+                "tenant": tenant,
+                "model_version_id": conversion["model_version_id"],
+                "report": serialized_report,
+            },
+        )
+    await session.commit()
+    return {"conversion_id": str(conversion_id), "report": report}
 
 
 @router.get("/conversions/{conversion_id}/viewer")

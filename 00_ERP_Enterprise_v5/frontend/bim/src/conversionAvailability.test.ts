@@ -6,7 +6,7 @@ const available: ConversionCapabilities = {
   converter_available: true,
   dxf_to_ifc_enabled: true,
   dwg_to_dxf_enabled: true,
-  cad_agent_configured: false,
+  cad_agent_configured: true,
   reason: null,
 };
 
@@ -34,6 +34,18 @@ describe("disponibilidad de conversión CAD", () => {
     }, null);
     expect(result.enabled).toBe(false);
     expect(result.message).toContain("no responde");
+  });
+
+  it("bloquea la carga si el agente CAD no está configurado", () => {
+    const result = cadConversionAvailability(
+      "plano.dxf",
+      true,
+      { ...available, cad_agent_configured: false },
+      null,
+    );
+    expect(result.enabled).toBe(false);
+    expect(result.message).toContain("CAD_AGENT_URL");
+    expect(result.message).toContain("no se envió");
   });
 
   it("permite DXF, pero no DWG, cuando el worker está disponible y DWG sigue apagado", () => {

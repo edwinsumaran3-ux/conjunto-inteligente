@@ -1,13 +1,23 @@
 import asyncio
 import hashlib
+import base64
+from datetime import datetime, timedelta, timezone
 
 import ezdxf
 import pytest
 from fastapi import HTTPException
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.x509.oid import NameOID
 
 from backend.app.modules.digital_twin.api.bim_router import (
     DesignDraftRequest,
     ProfessionalValidationRecord,
+    ProfessionalIdentityRecord,
+    TimestampRequest,
+    register_professional_identity,
+    request_rfc3161_timestamp,
     generate_design_draft,
     record_professional_validation,
 )
@@ -152,3 +162,77 @@ def test_validation_manifest_persists_when_tenant_session_is_available():
     assert session.params["tenant_id"] == _Auth.tenant_id
     assert session.params["recorded_by"] == _Auth.subject_id
     assert session.committed is True
+
+
+def test_professional_signature_is_cryptographically_verified():
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Professional")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
+        .not_valid_after(datetime.now(timezone.utc) + timedelta(days=365))
+        .sign(key, hashes.SHA256())
+    )
+    payload_hash = hashlib.sha256(b"professional-review-payload").digest()
+    signature = key.sign(payload_hash, padding.PKCS1v15(), hashes.SHA256())
+    fingerprint = cert.fingerprint(hashes.SHA256()).hex()
+    record = ProfessionalValidationRecord(
+        project_id="project-crypto",
+        deliverable_id="deliverable-crypto",
+        deliverable_version="v1",
+        content_sha256=hashlib.sha256(b"deliverable").hexdigest(),
+        professional_name="Profesional Responsable",
+        professional_id="REG-CRYPTO",
+        discipline="Ingenieria estructural",
+        jurisdiction="Neiva",
+        scope="Revision estructural",
+        criteria="Norma aplicable",
+        status="VALIDATED",
+        review_date="2026-12-18",
+        signature_reference="pkcs1-signature",
+        signed_payload_sha256=payload_hash.hex(),
+        signature_b64=base64.b64encode(signature).decode("ascii"),
+        certificate_pem=cert.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+        certificate_fingerprint=fingerprint,
+    )
+
+    response = asyncio.run(record_professional_validation(record, _Auth()))
+
+    assert response["cryptographic_verification_status"] == "VERIFIED"
+    assert response["certificate_fingerprint"] == fingerprint
+
+
+def test_professional_identity_reference_does_not_claim_verification():
+    identity = ProfessionalIdentityRecord(
+        full_name="Ingeniera Responsable",
+        copnia_matricula="COP-123",
+        jurisdiction="Colombia",
+        discipline="Ingenieria estructural",
+        education_or_experience_evidence="Certificado de posgrado y experiencia",
+        copnia_verification_reference="Registro de consulta pendiente",
+    )
+    response = asyncio.run(register_professional_identity(identity, _Auth()))
+
+    assert response["copnia_verification_status"] == "NOT_VERIFIED"
+    assert response["construction_authorized"] is False
+
+
+def test_rfc3161_timestamp_fails_closed_when_tsa_not_configured(monkeypatch):
+    monkeypatch.delenv("RFC3161_TSA_URL", raising=False)
+    response = asyncio.run(
+        request_rfc3161_timestamp(
+            TimestampRequest(
+                deliverable_id="proposal-1",
+                deliverable_version="v1",
+                content_sha256="a" * 64,
+            ),
+            _Auth(),
+        )
+    )
+
+    assert response["verification_status"] == "NOT_VERIFIED"
+    assert "RFC3161_TSA_URL" in response["error"]

@@ -64,6 +64,28 @@
         <span class="import-kicker">FLUJO DE IMPORTACIÓN BIM</span>
         <h2 id="import-title">Primero, selecciona tu archivo CAD</h2>
         <p id="import-description">El preanálisis verifica unidades, geometría, capas y evidencia disponible antes de crear un IFC de borrador.</p>
+        <nav class="service-workflow" aria-label="Servicios BIM disponibles">
+          <button type="button" class="service-card active" data-service="draft-zero" aria-pressed="true">
+            <b>1. Construir desde cero</b>
+            <span>Borrador DXF/IFC, presupuesto y gemelo demo</span>
+          </button>
+          <button type="button" class="service-card" data-service="draft-dxf" aria-pressed="false">
+            <b>2. Convertir DXF existente</b>
+            <span>IFC borrador y preanálisis comercial</span>
+          </button>
+          <button type="button" class="service-card" data-service="professional-dxf" aria-pressed="false">
+            <b>3. DXF profesional desde cero</b>
+            <span>Planos definitivos después de la propuesta aceptada</span>
+          </button>
+          <button type="button" class="service-card" data-service="professional-ifc" aria-pressed="false">
+            <b>4. IFC profesional definitivo</b>
+            <span>Expediente completo, firma y gemelo operativo</span>
+          </button>
+          <button type="button" class="service-card" data-service="digital-twin" aria-pressed="false">
+            <b>5. Gemelo digital</b>
+            <span>Demo comercial o activos reales autorizados</span>
+          </button>
+        </nav>
         <label class="import-file" for="cad-budget-country">País del presupuesto preliminar
           <select id="cad-budget-country" class="select" aria-label="País del presupuesto preliminar">
             <option value="" selected>Elige Perú o Colombia antes de calcular</option>
@@ -163,6 +185,28 @@
             <button id="start-another-cad" class="btn" type="button">Seleccionar otro CAD</button>
           </div>
         </div>
+        <section id="professional-documentation" class="professional-documentation" aria-labelledby="professional-documentation-title" hidden>
+          <h3 id="professional-documentation-title">Expediente profesional y planos de disciplinas</h3>
+          <p>Esta sección solo se usa para entregas definitivas. Los borradores no requieren matrícula, firma ni TSA.</p>
+          <div class="discipline-upload-grid">
+            <label>Plano arquitectónico <input id="plan-architecture" type="file" accept=".pdf,.dwg,.dxf,.ifc"></label>
+            <label>Plano estructural <input id="plan-structural" type="file" accept=".pdf,.dwg,.dxf,.ifc"></label>
+            <label>Plano eléctrico <input id="plan-electrical" type="file" accept=".pdf,.dwg,.dxf,.ifc"></label>
+            <label>Plano sanitario <input id="plan-sanitary" type="file" accept=".pdf,.dwg,.dxf,.ifc"></label>
+            <label>Plano de gas <input id="plan-gas" type="file" accept=".pdf,.dwg,.dxf,.ifc"></label>
+            <label>Seguridad contra incendios <input id="plan-fire" type="file" accept=".pdf,.dwg,.dxf,.ifc"></label>
+            <label>Estudio geotécnico <input id="plan-geotechnical" type="file" accept=".pdf,.doc,.docx"></label>
+            <label>Memoria de cálculo <input id="plan-memo" type="file" accept=".pdf,.doc,.docx"></label>
+            <label>Firma profesional y certificado <input id="plan-signature" type="file" accept=".pdf,.p7s,.p12,.pem,.crt"></label>
+            <label>Token de sello TSA <input id="plan-tsa" type="file" accept=".tsr,.der,.cer,.pem"></label>
+          </div>
+          <div class="professional-identity-grid">
+            <label>Número de matrícula COPNIA <input id="professional-copnia" type="text" maxlength="100" placeholder="Ej. COPNIA-000000"></label>
+            <label>Nombre del responsable <input id="professional-name" type="text" maxlength="200"></label>
+            <label>Vigencia de matrícula <input id="professional-expiry" type="date"></label>
+          </div>
+          <label class="design-check"><input id="professional-ack" type="checkbox"> Confirmo que los archivos son definitivos y que el responsable los revisó.</label>
+        </section>
         <section class="agent-team" aria-labelledby="agent-team-title">
           <div class="agent-team-heading">
             <h3 id="agent-team-title">Equipo de agentes BIM</h3>

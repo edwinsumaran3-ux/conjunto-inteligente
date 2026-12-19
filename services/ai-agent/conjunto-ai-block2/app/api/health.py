@@ -12,6 +12,10 @@ async def health():
         "status": "ok",
         "service": settings.service_name,
         "environment": settings.environment,
+        "llm_provider": settings.llm_provider,
+        "llm_allowed_providers": settings.llm_allowed_providers,
+        "gemini_model": settings.gemini_model if "gemini" in settings.llm_provider else None,
+        "gemini_configured": bool(settings.gemini_api_key) if "gemini" in settings.llm_provider else None,
     }
 
 

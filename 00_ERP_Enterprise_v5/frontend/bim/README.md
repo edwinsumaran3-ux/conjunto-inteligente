@@ -1,5 +1,19 @@
 # Visor BIM: demo de conjunto residencial
 
+## Servicios BIM independientes
+
+La pantalla de inicio separa cinco productos:
+
+1. **Construir desde cero — borrador**: genera DXF e IFC demostrativos, costos y gemelo comercial.
+2. **Convertir DXF existente — borrador**: procesa DXF y produce IFC demostrativo con advertencias.
+3. **DXF profesional desde cero — definitivo**: solo continúa con expediente completo después de aceptar la propuesta.
+4. **IFC profesional definitivo**: exige DXF, memorias, planos de disciplinas, firma y sello.
+5. **Gemelo digital**: ofrece DEMO comercial o modelo real vinculado a activos autorizados.
+
+Los documentos borradores llevan `DRAFT`, `NO CONSTRUIR` y presupuesto preliminar. No requieren acreditación profesional para pruebas comerciales.
+
+Para entregas definitivas se pueden adjuntar planos arquitectónicos, estructurales, eléctricos, sanitarios, gas, seguridad contra incendios, geotecnia, memorias, firma y TSA. El responsable, matrícula, vigencia y aceptación quedan trazados.
+
 ## Iniciar la importación
 
 **Construir plano desde cero** permite generar un DXF editable con capas

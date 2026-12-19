@@ -40,6 +40,13 @@ def test_gemini_is_available_only_when_selected_and_configured(monkeypatch):
     get_settings.cache_clear()
 
 
+def test_gemini_default_model_is_supported(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    get_settings.cache_clear()
+    assert get_settings().gemini_model == "gemini-2.5-flash"
+    get_settings.cache_clear()
+
+
 @pytest.mark.asyncio
 async def test_ollama_provider_bounds_generation_length(monkeypatch):
     provider = OllamaProvider(

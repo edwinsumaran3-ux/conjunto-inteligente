@@ -7,7 +7,8 @@ Convenciones
 * Flexión en el plano x-y usa Iz y (v, θz); flexión en el plano x-z usa Iy y (w, θy), con θy = -dw/dx.
 * `f = k d - fe` son las fuerzas que los nudos ejercen sobre la barra en sus extremos (ejes locales).
 
-Limitación declarada: no incluye deformación por cortante (Timoshenko) ni efectos P-Δ ni alabeo.
+Incluye una formulación Timoshenko opcional por áreas Avy/Avz. Los efectos P-Δ, alabeo y
+geometría no lineal deben habilitarse y validar explícitamente fuera de esta matriz lineal.
 Para vigas con luz/canto < ~5 (vigas de gran canto, muros) los desplazamientos están subestimados.
 """
 from __future__ import annotations
@@ -44,7 +45,17 @@ def local_axes(
     return np.vstack([ex, ey, ez]), L
 
 
-def k_local(E: float, G: float, A: float, Iy: float, Iz: float, J: float, L: float) -> np.ndarray:
+def k_local(
+    E: float,
+    G: float,
+    A: float,
+    Iy: float,
+    Iz: float,
+    J: float,
+    L: float,
+    Avy: Optional[float] = None,
+    Avz: Optional[float] = None,
+) -> np.ndarray:
     k = np.zeros((12, 12))
     a, t = E * A / L, G * J / L
     k[0, 0] = k[6, 6] = a
@@ -52,7 +63,14 @@ def k_local(E: float, G: float, A: float, Iy: float, Iz: float, J: float, L: flo
     k[3, 3] = k[9, 9] = t
     k[3, 9] = -t
     # plano x-y (v, θz) con Iz
-    c1, c2, c3, c4 = 12 * E * Iz / L**3, 6 * E * Iz / L**2, 4 * E * Iz / L, 2 * E * Iz / L
+    phi_y = 12 * E * Iz / (G * (Avy if Avy is not None else float("inf")) * L**2)
+    if Avy is None:
+        phi_y = 0.0
+    den_y = 1.0 + phi_y
+    c1 = 12 * E * Iz / (L**3 * den_y)
+    c2 = 6 * E * Iz / (L**2 * den_y)
+    c3 = (4.0 + phi_y) * E * Iz / (L * den_y)
+    c4 = (2.0 - phi_y) * E * Iz / (L * den_y)
     k[1, 1] = k[7, 7] = c1
     k[1, 7] = -c1
     k[1, 5] = k[1, 11] = c2
@@ -60,7 +78,14 @@ def k_local(E: float, G: float, A: float, Iy: float, Iz: float, J: float, L: flo
     k[5, 5] = k[11, 11] = c3
     k[5, 11] = c4
     # plano x-z (w, θy) con Iy (θy = -dw/dx -> cambian signos de los acoplamientos)
-    d1, d2, d3, d4 = 12 * E * Iy / L**3, 6 * E * Iy / L**2, 4 * E * Iy / L, 2 * E * Iy / L
+    phi_z = 12 * E * Iy / (G * (Avz if Avz is not None else float("inf")) * L**2)
+    if Avz is None:
+        phi_z = 0.0
+    den_z = 1.0 + phi_z
+    d1 = 12 * E * Iy / (L**3 * den_z)
+    d2 = 6 * E * Iy / (L**2 * den_z)
+    d3 = (4.0 + phi_z) * E * Iy / (L * den_z)
+    d4 = (2.0 - phi_z) * E * Iy / (L * den_z)
     k[2, 2] = k[8, 8] = d1
     k[2, 8] = -d1
     k[2, 4] = k[2, 10] = -d2
@@ -127,11 +152,17 @@ class ElementCalc:
 
 
 def build_element(model: Model, member: Member) -> ElementCalc:
+    if np.any(np.asarray(member.rigid_offset_i, dtype=float) != 0.0) or np.any(
+        np.asarray(member.rigid_offset_j, dtype=float) != 0.0
+    ):
+        raise ModelError(
+            f"Barra {member.id}: rígidos de extremo no implementados; use offsets iguales a cero"
+        )
     ni, nj = model.nodes[member.ni], model.nodes[member.nj]
     mat, sec = model.materials[member.material], model.sections[member.section]
     R, L = local_axes(ni.xyz, nj.xyz, member.ref_vector)
     T = block_rotation(R)
-    kf = k_local(mat.E, mat.G, sec.A, sec.Iy, sec.Iz, sec.J, L)
+    kf = k_local(mat.E, mat.G, sec.A, sec.Iy, sec.Iz, sec.J, L, sec.Avy, sec.Avz)
     rel = np.array(
         sorted([_REL_INDEX[r] for r in member.releases_i] + [6 + _REL_INDEX[r] for r in member.releases_j]),
         dtype=int,

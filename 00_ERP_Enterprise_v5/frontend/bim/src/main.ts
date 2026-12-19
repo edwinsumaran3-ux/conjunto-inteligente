@@ -91,6 +91,7 @@ let selectedDxfUnitOverride: DxfUnitSelection = "auto";
 let selectedDxfRoofConfiguration: DxfRoofConfiguration = "none";
 let autoCadProcessingAttemptedFor: File | null = null;
 let cadProcessingInProgress = false;
+let selectedService: "draft-zero" | "draft-dxf" | "professional-dxf" | "professional-ifc" | "digital-twin" = "draft-zero";
 function cadAvailability(file: File) {
   return cadConversionAvailability(file.name, connected(), conversionCapabilities, conversionCapabilitiesError);
 }
@@ -124,6 +125,70 @@ function readDxfRoofConfiguration(): DxfRoofConfiguration {
   ) return value;
   throw new Error("La configuración de losas y cubierta seleccionada no es válida.");
 }
+function isProfessionalService() {
+  return selectedService === "professional-dxf" || selectedService === "professional-ifc";
+}
+
+function professionalFilesMissing() {
+  const required = [
+    "plan-architecture",
+    "plan-structural",
+    "plan-memo",
+    "plan-signature",
+  ];
+  return required.filter((id) => {
+    const input = $(id) as HTMLInputElement;
+    return !input.files || input.files.length === 0;
+  });
+}
+
+function selectService(service: typeof selectedService) {
+  selectedService = service;
+  document.querySelectorAll<HTMLElement>(".service-card").forEach((card) => {
+    const active = card.dataset.service === service;
+    card.classList.toggle("active", active);
+    card.setAttribute("aria-pressed", String(active));
+  });
+  $("professional-documentation").hidden = !isProfessionalService();
+  const descriptions: Record<typeof selectedService, string> = {
+    "draft-zero": "Crear propuesta desde cero con DXF e IFC borrador, presupuesto estimado y gemelo demostrativo.",
+    "draft-dxf": "Subir DXF existente para generar un IFC borrador; las unidades y omisiones deben revisarse.",
+    "professional-dxf": "Entregar DXF estructural definitivo desde cero después de aceptar la propuesta y adjuntar el expediente.",
+    "professional-ifc": "Cargar IFC profesional y vincular DXF, memorias, planos, responsable, firma y TSA.",
+    "digital-twin": "Abrir demo comercial o importar activos reales únicamente desde un expediente autorizado.",
+  };
+  $("import-description").textContent = descriptions[service];
+  $("import-title").textContent =
+    service === "professional-dxf"
+      ? "Genera el DXF profesional desde cero"
+      : service === "professional-ifc"
+        ? "Carga el IFC profesional definitivo"
+        : service === "draft-dxf"
+          ? "Convierte un DXF existente a IFC borrador"
+          : service === "digital-twin"
+            ? "Elige demo o gemelo autorizado"
+            : "Construye una propuesta desde cero";
+  setMsg(descriptions[service]);
+}
+
+function validateProfessionalSubmission() {
+  if (!isProfessionalService()) return true;
+  const copnia = $<HTMLInputElement>("professional-copnia").value.trim();
+  const name = $<HTMLInputElement>("professional-name").value.trim();
+  const expiry = $<HTMLInputElement>("professional-expiry").value;
+  const acknowledged = $<HTMLInputElement>("professional-ack").checked;
+  const missing = professionalFilesMissing();
+  if (!copnia || !name || !expiry || !acknowledged) {
+    toast("Completa identidad profesional, vigencia y confirmación definitiva.", "bad", 6000);
+    return false;
+  }
+  if (missing.length) {
+    toast("Faltan documentos obligatorios para la entrega definitiva.", "bad", 6000);
+    return false;
+  }
+  return true;
+}
+
 function updateCadConversionButton() {
   const button = $<HTMLButtonElement>("convert-dwg");
   if (!button) return;
@@ -743,21 +808,13 @@ async function processSelectedCad(force = false) {
       return;
     }
 
-    let analysis: CadAgentAnalysis | null = null;
-    let analysisWarning = "";
-    if (conversionCapabilities?.cad_agent_configured) {
-      setMsg("Analizando la evidencia previa con los agentes CAD…");
-      try {
-        analysis = await api.analyzeDxf(dxf, filename);
-        if (selectedCadFile !== file) return;
-        renderCadAgentResults(analysis);
-      } catch (error) {
-        analysisWarning = "El análisis opcional de agentes CAD no se completó; la conversión continuará.";
-        console.warn(analysisWarning, error);
-      }
-    } else {
-      analysisWarning = "Análisis opcional de agentes CAD no configurado; se continuará con la conversión geométrica.";
+    setMsg("Analizando la evidencia previa con los agentes locales…");
+    const analysis: CadAgentAnalysis = await api.analyzeDxf(dxf, filename);
+    if (analysis.agents.length === 0) {
+      throw new Error("La conversión se detuvo porque ningún agente CAD devolvió un informe.");
     }
+    if (selectedCadFile !== file) return;
+    renderCadAgentResults(analysis);
     if (selectedCadFile !== file) return;
 
     setMsg("Creando IFC4 3D desde el DXF y registrando el modelo…");
@@ -769,6 +826,8 @@ async function processSelectedCad(force = false) {
       selectedDxfRoofConfiguration,
       unitSelectionMode,
     );
+    const attachedAnalysis = await api.attachCadAgentAnalysis(conversion.conversion_id, analysis);
+    conversion.report = attachedAnalysis.report;
     renderDxfConversionSummary(conversion.report);
     if (takeoffSelection) {
       void startCs05DiagnosticTakeoff(conversion, file, takeoffSelection).catch((error) => {
@@ -836,7 +895,8 @@ async function processSelectedCad(force = false) {
     }
     setMsg(ifcMessage);
     toast(ifcMessage, "info", 7000);
-    const result = `${ifcMessage}${analysis ? ` Análisis CAD previo completado · ${analysis.agents.length} roles` : ` ${analysisWarning}`} · ${warningCount} advertencia(s) DWG→DXF.`;
+    const result = `${ifcMessage} Análisis CAD incorporado al reporte de conversión · ${analysis.agents.length} roles` +
+      ` · ${warningCount} advertencia(s) DWG→DXF.`;
     statusText.textContent = result;
     setMsg(result);
     toast(result, "info", 7000);
@@ -1984,14 +2044,35 @@ $<HTMLButtonElement>("report-xlsx").addEventListener("click", () => { void downl
 $("mv").addEventListener("change", loadSelected); $("up").addEventListener("click", () => $("file").click());
 $("up-cad").addEventListener("click", () => $("cad-file").click());
 $("start-cad").addEventListener("click", () => $("cad-file").click());
-$("start-ifc").addEventListener("click", () => $("file").click());
-$("start-result-ifc").addEventListener("click", () => $("file").click());
+$("start-ifc").addEventListener("click", () => {
+  selectService("draft-dxf");
+  $("file").click();
+});
+$("start-result-ifc").addEventListener("click", () => {
+  if (!validateProfessionalSubmission()) return;
+  $("file").click();
+});
 $("start-another-cad").addEventListener("click", () => $("cad-file").click());
+document.querySelectorAll<HTMLElement>(".service-card").forEach((card) => {
+  card.addEventListener("click", () => {
+    const service = card.dataset.service;
+    if (
+      service === "draft-zero"
+      || service === "draft-dxf"
+      || service === "professional-dxf"
+      || service === "professional-ifc"
+      || service === "digital-twin"
+    ) {
+      selectService(service);
+    }
+  });
+});
 $("start-demo").addEventListener("click", () => {
   $<HTMLSelectElement>("mv").value = "community";
   void loadSelected();
 });
 $<HTMLButtonElement>("convert-dwg").addEventListener("click", async () => {
+  if (!validateProfessionalSubmission()) return;
   if (!connected()) {
     const message = "Inicia sesión para procesar el archivo CAD.";
     $("convert-dwg-status").textContent = message;
@@ -2003,6 +2084,7 @@ $<HTMLButtonElement>("convert-dwg").addEventListener("click", async () => {
 $<HTMLInputElement>("file").addEventListener("change", async (e) => {
   const input = e.target as HTMLInputElement, f = input.files?.[0]; if (!f) return; input.value = "";
   if (!/\.ifc$/i.test(f.name)) { const message = "Formato no compatible. Selecciona un archivo IFC."; setMsg(message); toast(message, "bad"); return; }
+  if (!validateProfessionalSubmission()) return;
   try { const takeoffSelection = selectedTakeoffRuleset(f.name); const bytes = new Uint8Array(await f.arrayBuffer()); await showModel(bytes, f.name); if (!connected()) { toast("Modelo cargado solo en el visor. Inicia sesión para importarlo al gemelo.", "info"); return; }
     setMsg("Importando al gemelo digital…"); const imported = await api.importIfc(new TextDecoder().decode(bytes), f.name); toast("IFC importado al gemelo", "ok"); await refreshModels(true); await Promise.all([loadGraph(), kpis()]);
     if (takeoffSelection) {
@@ -2015,6 +2097,11 @@ $<HTMLInputElement>("cad-file").addEventListener("change", (e) => {
   if (!file) return;
   input.value = "";
   if (!/\.(?:dwg|dxf)$/i.test(file.name)) { const message = "Formato no compatible. Selecciona un archivo DWG o DXF."; setMsg(message); toast(message, "bad"); return; }
+  if (isProfessionalService() && /\.dwg$/i.test(file.name)) {
+    const message = "Para entrega profesional usa DXF; convierte o conserva el DWG solo como archivo fuente adjunto.";
+    setMsg(message);
+    toast(message, "bad", 7000);
+  }
   showImportStart(file);
 });
 $<HTMLInputElement>("tree-search").addEventListener("input", (e) => {

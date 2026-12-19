@@ -1,3 +1,5 @@
+import pytest
+
 from backend.app.modules.structural_engine.api import (
     ConcreteBeamRequest,
     FootingRequest,
@@ -30,3 +32,18 @@ def test_preliminary_steel_and_concrete_remain_draft():
     assert concrete["phiMn_kNm"] > 0
     assert footing["area_m2"] == 500 / 150
     assert steel["delivery_state"] == concrete["delivery_state"] == footing["delivery_state"] == "DRAFT"
+
+
+def test_preliminary_steel_asd_uses_distinct_resistance_factors():
+    lrfd = preliminary_steel_tension(
+        SteelTensionRequest(fy_MPa=250, fu_MPa=400, Ag_mm2=5000, LRFD=True),
+        _Auth(),
+    )
+    asd = preliminary_steel_tension(
+        SteelTensionRequest(fy_MPa=250, fu_MPa=400, Ag_mm2=5000, LRFD=False),
+        _Auth(),
+    )
+    assert lrfd["tension_yield_kN"] == 1125.0
+    assert lrfd["tension_fracture_kN"] == 1500.0
+    assert asd["tension_yield_kN"] == pytest.approx(250 * 5000 / 1000 / 1.67)
+    assert asd["tension_fracture_kN"] == pytest.approx(400 * 5000 / 1000 / 2.0)

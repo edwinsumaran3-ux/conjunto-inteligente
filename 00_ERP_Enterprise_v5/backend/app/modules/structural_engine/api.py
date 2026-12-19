@@ -21,6 +21,8 @@ from .bim_structural import (
     build_combinations,
     envelope_member,
 )
+from .bim_structural.opensees_backend import OpenSeesBackend
+from .bim_structural.verification import run_verification_benchmarks
 
 router = APIRouter(prefix="/structural", tags=["structural-engine"])
 
@@ -41,6 +43,8 @@ class SectionIn(BaseModel):
     Iy: float = Field(gt=0)
     Iz: float = Field(gt=0)
     J: float = Field(gt=0)
+    Avy: Optional[float] = Field(default=None, gt=0)
+    Avz: Optional[float] = Field(default=None, gt=0)
 
 
 class NodeIn(BaseModel):
@@ -60,6 +64,8 @@ class MemberIn(BaseModel):
     releases_i: List[str] = Field(default_factory=list)
     releases_j: List[str] = Field(default_factory=list)
     q_local: Vec3 = (0.0, 0.0, 0.0)
+    rigid_offset_i: Vec3 = (0.0, 0.0, 0.0)
+    rigid_offset_j: Vec3 = (0.0, 0.0, 0.0)
 
 
 class SupportIn(BaseModel):
@@ -73,6 +79,7 @@ class LoadCaseIn(BaseModel):
     nodal: Dict[str, Vec6] = Field(default_factory=dict)
     member_global_q: Dict[str, Vec3] = Field(default_factory=dict)
     self_weight: bool = False
+    gravity: Vec3 = (0.0, 0.0, -9.80665)
 
 
 class SolveRequest(BaseModel):
@@ -85,6 +92,9 @@ class SolveRequest(BaseModel):
     cases: List[LoadCaseIn]
     l_reduced: bool = False
     diagram_stations: int = Field(default=11, ge=2, le=201)
+    p_delta: bool = False
+    modal_modes: int = Field(default=0, ge=0, le=100)
+    opensees_crosscheck: bool = False
 
 
 class SteelTensionRequest(BaseModel):
@@ -130,7 +140,7 @@ def solve(
         for item in req.supports:
             model.add_support(Support(item.node, item.fixed))
 
-        solver = Solver(model)
+        solver = Solver(model, p_delta=req.p_delta)
         by_role: Dict[str, list] = {}
         elemental = []
         for item in req.cases:
@@ -139,16 +149,53 @@ def solve(
                 item.nodal,
                 item.member_global_q,
                 item.self_weight,
+                item.gravity,
             ))
             by_role.setdefault(item.role, []).append(result)
             elemental.append(result)
 
         combos = build_combinations(by_role, l_reduced=req.l_reduced)
+        opensees_crosschecks = []
+        if req.opensees_crosscheck:
+            try:
+                crosscheck_solver = OpenSeesBackend(model)
+                for item in req.cases:
+                    opensees_case = LoadCase(
+                        item.name,
+                        item.nodal,
+                        item.member_global_q,
+                        item.self_weight,
+                        item.gravity,
+                    )
+                    result = crosscheck_solver.solve_static(
+                        opensees_case,
+                        nonlinear=req.p_delta,
+                    )
+                    opensees_crosschecks.append({
+                        "name": item.name,
+                        "backend": result.backend,
+                        "converged": result.converged,
+                        "displacements": result.displacements,
+                        "reactions": result.reactions,
+                        "warnings": list(result.warnings),
+                    })
+            except (ModelError, RuntimeError, ImportError) as exc:
+                opensees_crosschecks.append({
+                    "name": "*",
+                    "backend": "openseespy",
+                    "converged": False,
+                    "warnings": [str(exc)],
+                })
         payload = {
             "tenant_id": auth.tenant_id,
             "project_id": req.project_id,
             "units": model.units,
-            "analysis_type": "FIRST_ORDER_LINEAR_ELASTIC_PRELIMINARY",
+            "solver": solver.provenance(),
+            "analysis_type": (
+                "P_DELTA_PRELIMINARY_LINEARIZED"
+                if req.p_delta
+                else "FIRST_ORDER_LINEAR_ELASTIC_PRELIMINARY"
+            ),
             "professional_validation_required": True,
             "professional_validation_status": "PENDING_PROFESSIONAL_VALIDATION",
             "delivery_state": "DRAFT",
@@ -157,6 +204,15 @@ def solve(
                 "estructural; requiere revisión y firma del profesional competente."
             ),
             "stability_checked": solver.stability_checked,
+            "advanced_analysis": {
+                "p_delta": req.p_delta,
+                "timoshenko": any(
+                    (item.Avy is not None or item.Avz is not None)
+                    for item in req.sections
+                ),
+                "modal": solver.modal_analysis(req.modal_modes) if req.modal_modes else None,
+                "opensees_crosscheck": opensees_crosschecks,
+            },
             "cases": [
                 {
                     "name": result.name,
@@ -188,6 +244,15 @@ def solve(
     response.headers["x-delivery-state"] = "DRAFT"
     response.headers["x-structural-result-sha256"] = hashlib.sha256(canonical).hexdigest()
     return payload
+
+
+@router.get("/verification-benchmarks")
+def verification_benchmarks(auth: AuthContext = Depends(get_auth_context)) -> dict:
+    report = run_verification_benchmarks()
+    report["tenant_id"] = auth.tenant_id
+    report["professional_validation_required"] = True
+    report["construction_authorized"] = False
+    return report
 
 
 @router.get("/capabilities")
@@ -228,7 +293,7 @@ def capabilities(auth: AuthContext = Depends(get_auth_context)) -> dict:
 @router.post("/preliminary/steel-tension")
 def preliminary_steel_tension(req: SteelTensionRequest, auth: AuthContext = Depends(get_auth_context)) -> dict:
     phi_y = 0.90 if req.LRFD else 1.0 / 1.67
-    phi_u = 0.90 if req.LRFD else 1.0 / 1.67
+    phi_u = 0.75 if req.LRFD else 1.0 / 2.0
     yield_kN = phi_y * req.fy_MPa * req.Ag_mm2 / 1000
     fracture_kN = phi_u * req.fu_MPa * req.Ag_mm2 / 1000
     return {

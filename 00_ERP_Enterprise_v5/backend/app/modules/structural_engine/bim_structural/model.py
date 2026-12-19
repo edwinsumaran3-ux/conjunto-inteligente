@@ -27,6 +27,8 @@ class Material:
     density: float = 0.0  # masa por volumen (para peso propio)
 
     def __post_init__(self) -> None:
+        if not np.all(np.isfinite([self.E, self.nu, self.density])):
+            raise ModelError(f"Material {self.name!r}: E, nu y densidad deben ser finitos")
         if self.E <= 0:
             raise ModelError(f"Material {self.name!r}: E debe ser > 0")
         if not (-1.0 < self.nu < 0.5):
@@ -46,11 +48,20 @@ class Section:
     Iy: float  # inercia respecto al eje local y (flexión en plano x-z)
     Iz: float  # inercia respecto al eje local z (flexión en plano x-y)
     J: float  # constante torsional de St. Venant
+    Avy: Optional[float] = None  # área efectiva a cortante en plano local x-y
+    Avz: Optional[float] = None  # área efectiva a cortante en plano local x-z
 
     def __post_init__(self) -> None:
+        if not np.all(np.isfinite([self.A, self.Iy, self.Iz, self.J])):
+            raise ModelError(f"Sección {self.name!r}: las propiedades deben ser finitas")
         for k in ("A", "Iy", "Iz", "J"):
             if getattr(self, k) <= 0:
                 raise ModelError(f"Sección {self.name!r}: {k} debe ser > 0")
+        for k in ("Avy", "Avz"):
+            value = getattr(self, k)
+            if value is not None:
+                if not np.isfinite(value) or value <= 0:
+                    raise ModelError(f"Sección {self.name!r}: {k} debe ser > 0")
 
     @staticmethod
     def rectangular(name: str, b: float, h: float) -> "Section":
@@ -105,6 +116,9 @@ class Member:
     releases_j: Tuple[str, ...] = ()
     # Carga distribuida uniforme en ejes LOCALES (fuerza/longitud): (qx, qy, qz)
     q_local: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # Rígidos desde los nudos hacia el inicio/fin real de la barra (ejes locales).
+    rigid_offset_i: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rigid_offset_j: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -178,8 +192,24 @@ class Model:
             raise ModelError("El modelo no tiene barras")
         if not self.supports:
             raise ModelError("El modelo no tiene apoyos (mecanismo de cuerpo rígido)")
+        for node in self.nodes.values():
+            if not np.all(np.isfinite(node.xyz)):
+                raise ModelError(f"Nodo {node.id}: las coordenadas deben ser finitas")
         allowed = {"rx", "ry", "rz"}
         for m in self.members.values():
+            if len(m.releases_i) not in (0, 1, 2, 3) or len(m.releases_j) not in (0, 1, 2, 3):
+                raise ModelError(f"Barra {m.id}: liberaciones de extremo inválidas")
+            for offset_name in ("rigid_offset_i", "rigid_offset_j"):
+                offset = np.asarray(getattr(m, offset_name), dtype=float)
+                if offset.shape != (3,) or not np.all(np.isfinite(offset)):
+                    raise ModelError(f"Barra {m.id}: {offset_name} debe tener 3 componentes finitas")
+            q = np.asarray(m.q_local, dtype=float)
+            if q.shape != (3,) or not np.all(np.isfinite(q)):
+                raise ModelError(f"Barra {m.id}: q_local debe tener 3 componentes finitas")
+            if m.ref_vector is not None:
+                r = np.asarray(m.ref_vector, dtype=float)
+                if r.shape != (3,) or not np.all(np.isfinite(r)):
+                    raise ModelError(f"Barra {m.id}: ref_vector debe tener 3 componentes finitas")
             for n in (m.ni, m.nj):
                 if n not in self.nodes:
                     raise ModelError(f"Barra {m.id}: nodo inexistente {n}")
@@ -201,6 +231,8 @@ class Model:
                 raise ModelError(f"Apoyo en nodo inexistente {s.node}")
             if len(s.fixed) != 6:
                 raise ModelError(f"Apoyo {s.node}: se requieren 6 restricciones")
+            if not all(isinstance(v, (bool, np.bool_)) for v in s.fixed):
+                raise ModelError(f"Apoyo {s.node}: las restricciones deben ser booleanas")
             if s.node in seen:
                 raise ModelError(f"Apoyo duplicado en nodo {s.node}")
             seen.add(s.node)
