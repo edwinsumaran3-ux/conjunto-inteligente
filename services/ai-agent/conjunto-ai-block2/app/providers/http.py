@@ -220,17 +220,46 @@ class GeminiProvider(HTTPProvider):
         payload = {
             "system_instruction": {"parts": [{"text": system}]},
             "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"maxOutputTokens": 1200},
+            "generationConfig": {"maxOutputTokens": 4096},
         }
+        if self.model.startswith(("gemini-3", "gemini-4", "gemini-helium")):
+            payload["generationConfig"]["thinkingConfig"] = {
+                "thinkingLevel": "LOW"
+            }
         data = await self._post(
             f"{self.base_url}/models/{self.model}:generateContent",
             payload,
             {"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
         )
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        candidates = data.get("candidates")
+        candidate = (
+            candidates[0]
+            if isinstance(candidates, list)
+            and candidates
+            and isinstance(candidates[0], dict)
+            else {}
+        )
+        content = candidate.get("content")
+        parts = content.get("parts", []) if isinstance(content, dict) else []
         text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+        finish_reason = candidate.get("finishReason")
+        if (
+            not isinstance(finish_reason, str)
+            or not finish_reason.isascii()
+            or not finish_reason.replace("_", "").isalnum()
+        ):
+            finish_reason = "missing"
         if not text.strip():
+            logger.warning(
+                "gemini returned no text (finish_reason=%s)",
+                finish_reason,
+            )
             raise ProviderError("gemini returned no text")
+        if finish_reason not in ("missing", "STOP"):
+            logger.warning(
+                "gemini response finished (finish_reason=%s)",
+                finish_reason,
+            )
         return {"text": text.strip(), "provider": self.name, "model": self.model}
 
 
