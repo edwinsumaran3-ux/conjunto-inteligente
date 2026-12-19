@@ -23,6 +23,7 @@ from dxf_to_bim_pro import (
     stable_guid,
     validate_mep_ifc_model,
     _gable_roof_mesh,
+    _floor_markers,
     _rule_for_element,
     _storeys_from_level_layers,
     _space_camera_views,
@@ -96,6 +97,20 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(model.by_type("IfcColumn")), 1)
         self.assertEqual(len(model.by_type("IfcFooting")), 1)
         self.assertEqual(len(model.by_type("IfcBeam")), 1)
+
+    def test_recognizes_common_second_floor_text_markers(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        modelspace.add_text("PRIMER PISO", dxfattribs={"insert": (0, 0)})
+        modelspace.add_text("SEGUNDO PISO", dxfattribs={"insert": (10000, 10000)})
+
+        markers = _floor_markers(document, 0.001, default_storeys())
+
+        self.assertEqual(
+            {marker[2].name for marker in markers},
+            {"Planta Baja", "Planta Alta"},
+        )
 
     def test_semantic_level_layers_build_multistorey_ifc_with_shared_xy_alignment(self):
         document = ezdxf.new("R2018", setup=True)

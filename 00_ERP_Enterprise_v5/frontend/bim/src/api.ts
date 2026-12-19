@@ -7,6 +7,7 @@ export interface ConversionCapabilities {
   converter_available: boolean;
   dxf_to_ifc_enabled: boolean;
   dwg_to_dxf_enabled: boolean;
+  cad_agent_configured: boolean;
   reason: ConversionCapabilityReason;
 }
 

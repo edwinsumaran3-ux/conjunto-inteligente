@@ -11,6 +11,7 @@ describe("cliente del API del gemelo", () => {
       converter_available: false,
       dxf_to_ifc_enabled: false,
       dwg_to_dxf_enabled: false,
+      cad_agent_configured: false,
       reason: "not_configured",
     });
     vi.stubGlobal("fetch", f);
@@ -21,6 +22,7 @@ describe("cliente del API del gemelo", () => {
     expect(new Headers(f.mock.calls[0][1]?.headers).get("Authorization")).toBe("Bearer tok");
     expect(result.reason).toBe("not_configured");
     expect(result.dxf_to_ifc_enabled).toBe(false);
+    expect(result.cad_agent_configured).toBe(false);
   });
 
   it("envía el DWG en bruto al conversor experimental y conserva la respuesta DXF", async () => {

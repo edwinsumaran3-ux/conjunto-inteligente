@@ -158,7 +158,7 @@ services:
       AI__LLM_ALLOWED_PROVIDERS: gemini
       AI__LLM_TIMEOUT_SECONDS: ${CAD_AGENT_LLM_TIMEOUT_SECONDS:-180}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
       AI__INTERNAL_SERVICE_TOKEN: ${CAD_AGENT_TOKEN:?set in .env}
     mem_limit: 768m
     cpus: 1

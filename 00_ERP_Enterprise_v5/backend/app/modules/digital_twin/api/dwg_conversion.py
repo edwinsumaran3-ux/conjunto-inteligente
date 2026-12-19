@@ -85,11 +85,16 @@ def _post_to_converter(url: str, token: str, content: bytes) -> tuple[bytes, int
 async def conversion_capabilities() -> dict[str, bool | str | None]:
     converter_url = os.getenv("DWG_CONVERTER_URL", "").rstrip("/")
     converter_token = os.getenv("DWG_CONVERTER_TOKEN", "")
+    cad_agent_configured = bool(
+        os.getenv("CAD_AGENT_URL", "").strip()
+        and os.getenv("CAD_AGENT_TOKEN", "")
+    )
     if not converter_url or not converter_token:
         return {
             "converter_available": False,
             "dxf_to_ifc_enabled": False,
             "dwg_to_dxf_enabled": False,
+            "cad_agent_configured": cad_agent_configured,
             "reason": "not_configured",
         }
 
@@ -99,6 +104,7 @@ async def conversion_capabilities() -> dict[str, bool | str | None]:
             "converter_available": False,
             "dxf_to_ifc_enabled": False,
             "dwg_to_dxf_enabled": False,
+            "cad_agent_configured": cad_agent_configured,
             "reason": "unavailable",
         }
 
@@ -114,6 +120,7 @@ async def conversion_capabilities() -> dict[str, bool | str | None]:
         "converter_available": True,
         "dxf_to_ifc_enabled": True,
         "dwg_to_dxf_enabled": dwg_enabled and gpl_reviewed,
+        "cad_agent_configured": cad_agent_configured,
         "reason": reason,
     }
 

@@ -337,9 +337,21 @@ def _floor_markers(doc, scale: float, storeys: list) -> list:
     for entity in doc.modelspace().query("TEXT MTEXT"):
         text = entity.plain_text() if entity.dxftype() == "MTEXT" else entity.dxf.text
         normalized = re.sub(r"[^A-Z0-9]+", " ", text.upper())
-        if "PLANTA BAJA" in normalized or re.search(r"\b(?:PLANTA|PISO|NIVEL)\s*1\b", normalized):
+        if (
+            "PLANTA BAJA" in normalized
+            or "PRIMER PISO" in normalized
+            or "FIRST FLOOR" in normalized
+            or re.search(r"\b(?:PLANTA|PISO|NIVEL|LEVEL)\s*0*1\b", normalized)
+        ):
             name = "Planta Baja"
-        elif "PLANTA ALTA" in normalized or re.search(r"\b(?:PLANTA|PISO|NIVEL)\s*2\b", normalized):
+        elif (
+            "PLANTA ALTA" in normalized
+            or "SEGUNDO PISO" in normalized
+            or "SEGUNDO NIVEL" in normalized
+            or "SECOND FLOOR" in normalized
+            or "UPPER FLOOR" in normalized
+            or re.search(r"\b(?:PLANTA|PISO|NIVEL|LEVEL)\s*0*2\b", normalized)
+        ):
             name = "Planta Alta"
         else:
             continue
