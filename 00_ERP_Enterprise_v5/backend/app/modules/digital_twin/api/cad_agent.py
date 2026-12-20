@@ -5,9 +5,11 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 from pathlib import PurePosixPath
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest, urlopen
 
@@ -23,12 +25,31 @@ MAX_AGENT_RESPONSE_BYTES = 1024 * 1024
 AGENT_TIMEOUT_SECONDS = 300
 
 
+def _normalize_signature_value(value: Any) -> Any:
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("CAD agent analysis contains a non-finite number.")
+        return int(value) if value.is_integer() else value
+    if isinstance(value, dict):
+        return {key: _normalize_signature_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_signature_value(item) for item in value]
+    return value
+
+
 def sign_agent_analysis(analysis: dict, token: str, tenant_id: str) -> str:
+    unsigned_analysis = {
+        key: value for key, value in analysis.items() if key != "integrity_signature"
+    }
     payload = json.dumps(
-        {"analysis": analysis, "tenant_id": tenant_id},
+        {
+            "analysis": _normalize_signature_value(unsigned_analysis),
+            "tenant_id": tenant_id,
+        },
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
+        allow_nan=False,
     ).encode("utf-8")
     return hmac.new(token.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
@@ -38,7 +59,10 @@ def verify_agent_analysis_signature(
 ) -> bool:
     if not token or not isinstance(signature, str):
         return False
-    expected = sign_agent_analysis(analysis, token, tenant_id)
+    try:
+        expected = sign_agent_analysis(analysis, token, tenant_id)
+    except (TypeError, ValueError):
+        return False
     return hmac.compare_digest(expected, signature)
 
 

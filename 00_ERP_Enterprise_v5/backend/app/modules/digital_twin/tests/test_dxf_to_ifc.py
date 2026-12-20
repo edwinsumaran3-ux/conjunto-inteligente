@@ -1,13 +1,17 @@
 import base64
+import hashlib
 import io
 import json
 import zipfile
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
-from backend.app.modules.digital_twin.api import dxf_to_ifc
+from backend.app.api.deps import AuthContext, get_auth_context, get_tenant_session
+from backend.app.modules.digital_twin.api import cad_agent, dxf_to_ifc
 
 
 class FakeResponse:
@@ -110,6 +114,85 @@ def test_cad_agent_analysis_requires_matching_source_and_complete_unique_reports
     with pytest.raises(HTTPException) as missing:
         dxf_to_ifc._validate_cad_agent_analysis(incomplete, source_sha256)
     assert missing.value.status_code == 422
+
+
+def test_attach_cad_agent_analysis_accepts_browser_normalized_integral_coordinates(monkeypatch):
+    tenant_id = str(uuid4())
+    subject_id = str(uuid4())
+    conversion_id = uuid4()
+    source_sha256 = hashlib.sha256(b"plan.dxf").hexdigest()
+    analysis = {
+        "request_id": str(uuid4()),
+        "status": "analysis-only",
+        "source": {
+            "filename": "plan.dxf",
+            "sha256": source_sha256,
+            "extent_xy": [0.0, 1.0, 12.5, 2.0],
+        },
+        "agents": [{
+            "agent": "cad_drawing_analyst",
+            "status": "analysis-only",
+            "report": "Evidencia revisada.",
+            "requires_human_review": True,
+            "professional_validation_required": True,
+        }],
+        "warnings": [],
+        "ifc_generated": False,
+    }
+    token = "internal-token"
+    signature = cad_agent.sign_agent_analysis(analysis, token, tenant_id)
+    browser_analysis = {
+        **analysis,
+        "source": {
+            **analysis["source"],
+            "extent_xy": [0, 1, 12.5, 2],
+        },
+        "integrity_signature": signature,
+    }
+
+    class FakeResult:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {
+                "source_sha256": source_sha256,
+                "model_version_id": None,
+                "report": {"status": "DRAFT"},
+            }
+
+    class FakeSession:
+        async def execute(self, statement, _params):
+            if "SELECT source_sha256" in str(statement):
+                return FakeResult()
+            return None
+
+        async def commit(self):
+            return None
+
+    session = FakeSession()
+
+    async def override_session():
+        yield session
+
+    test_app = FastAPI()
+    test_app.include_router(dxf_to_ifc.router, prefix="/api/v1")
+    test_app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+        tenant_id, subject_id,
+    )
+    test_app.dependency_overrides[get_tenant_session] = override_session
+    monkeypatch.setenv("CAD_AGENT_TOKEN", token)
+
+    response = TestClient(test_app).put(
+        f"/api/v1/digital-twin/bim/conversions/{conversion_id}/cad-analysis",
+        json=browser_analysis,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["conversion_id"] == str(conversion_id)
+    assert response.json()["report"]["cad_agent_analysis"]["source"]["extent_xy"] == [
+        0, 1, 12.5, 2,
+    ]
 
 
 def test_post_to_converter_pro_returns_ifc_viewer_and_report():
