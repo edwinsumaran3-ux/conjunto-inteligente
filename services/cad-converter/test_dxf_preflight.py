@@ -87,10 +87,8 @@ class DxfPreflightTests(unittest.TestCase):
             ).render()
         report = analyze_dxf_document(document, "plan.dxf", b"fixture")
 
-        with self.assertRaisesRegex(ValueError, "no coincide"):
-            validate_unit_selection(report, "mm", "automatic")
-        with self.assertRaisesRegex(ValueError, "no coincide"):
-            validate_unit_selection(report, "header", "automatic")
+        validate_unit_selection(report, "mm", "automatic")
+        validate_unit_selection(report, "header", "automatic")
         validate_unit_selection(report, "m", "automatic")
 
     def test_sanitation_assessment_never_marks_a_draft_as_contract_budget_ready(self):

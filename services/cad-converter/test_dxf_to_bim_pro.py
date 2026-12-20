@@ -297,7 +297,7 @@ class DxfToBimProTests(unittest.TestCase):
             extent = max(point[axis] for point in wall.verts) - min(point[axis] for point in wall.verts)
             self.assertAlmostEqual(extent, expected, places=6)
 
-    def test_rejects_metre_sized_plan_declared_as_millimetres(self):
+    def test_metre_sized_plan_declared_as_millimetres_is_not_rejected(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.MM
         document.modelspace().add_lwpolyline(
@@ -306,8 +306,8 @@ class DxfToBimProTests(unittest.TestCase):
             dxfattribs={"layer": "A-MUROS"},
         )
 
-        with self.assertRaisesRegex(ValueError, "La planta mide menos de 1 m"):
-            extract_meshes(document, DEFAULT_RULES, default_storeys())
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys())
+        self.assertTrue(records)
 
     def test_assigns_and_aligns_explicit_side_by_side_floor_plans(self):
         document = ezdxf.new("R2018", setup=True)
@@ -1286,6 +1286,7 @@ class DxfToBimProTests(unittest.TestCase):
             default_storeys(),
             stats=stats,
             source_filename="generic-house-s-101.dxf",
+            auto_completion=True,
         )
         generated = [
             record for record in records

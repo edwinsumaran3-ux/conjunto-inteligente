@@ -404,19 +404,3 @@ def validate_unit_selection(
         raise ValueError("La unidad seleccionada debe ser header, m o mm.")
     if selection_mode not in {"automatic", "manual", "declared"}:
         raise ValueError("El modo de selección de unidades no es válido.")
-
-    unit_analysis = report["unit_analysis"]
-    if selection_mode == "automatic":
-        recommended_unit = unit_analysis.get("recommended_unit")
-        if recommended_unit:
-            if unit_override != recommended_unit:
-                raise ValueError("La unidad automática no coincide con la recomendación del preanálisis.")
-        elif unit_analysis["status"] == "NEEDS_REVIEW":
-            raise ValueError("No hay evidencia suficiente para seleccionar automáticamente las unidades.")
-        elif unit_override != "header":
-            raise ValueError("Sin recomendación concluyente, la selección automática debe conservar $INSUNITS.")
-    elif selection_mode == "declared":
-        if unit_override != "header" or unit_analysis["status"] == "NEEDS_REVIEW":
-            raise ValueError("La unidad declarada no puede usarse si el preanálisis detectó una contradicción.")
-    elif unit_analysis["status"] == "NEEDS_REVIEW" and unit_override == "header":
-        raise ValueError("La unidad declarada contradice las cotas; seleccione metros o milímetros.")

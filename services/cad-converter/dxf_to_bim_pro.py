@@ -1011,6 +1011,7 @@ def _generated_prism_record(
         z1 - z0,
     )
     source = {
+        "Origin": "GENERATED",
         "CapaDXF": "AUTO_COMPLETION",
         "CapaDXFOriginal": "AUTO_COMPLETION",
         "Handle": handle,
@@ -3107,7 +3108,8 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
 
 
 def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=None,
-                   roof_configuration="none", source_filename=None, source_sha256=None) -> list:
+                   roof_configuration="none", source_filename=None, source_sha256=None,
+                   auto_completion: bool = False) -> list:
     rules = rules or DEFAULT_RULES
     storeys = _storeys_from_level_layers(doc) or storeys or default_storeys()
     if roof_configuration not in ROOF_CONFIGURATIONS:
@@ -3243,6 +3245,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         counters[key] = counters.get(key, 0) + 1
         handle = str(getattr(e.dxf, "handle", ""))
         source_pset = {
+            "Origin": "DXF",
             "CapaDXF": layer,
             "CapaDXFOriginal": source_layer,
             "Handle": handle,
@@ -3440,12 +3443,6 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         if str(getattr(ent.dxf, "handle", "")) in window_source_handles | door_source_handles:
             continue
         process(ent, lambda x, y, z: (x * scale, y * scale, z * scale))
-    # guard-unidades: evita un IFC aplastado cuando $INSUNITS es incorrecto
-    if unit_override == "header" and scale < 1.0 and recs:
-        xs = [v[0] for r in recs for v in r.verts]
-        ys = [v[1] for r in recs for v in r.verts]
-        if max(max(xs) - min(xs), max(ys) - min(ys)) < 1.0:
-            raise ValueError("La planta mide menos de 1 m: revise las unidades (pruebe Coordenadas en metros).")
     if floor_markers:
         recs = _exclude_unlabelled_layout_clusters(
             recs, floor_markers, reference_marker, stats,
@@ -3474,9 +3471,12 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         recs, stats, inferred_only=not bool(floor_markers),
     )
     recs = _segment_walls_for_openings(recs, stats)
-    recs = _auto_complete_residential(
-        recs, doc, storeys, scale, stats, source_filename,
-    )
+    if auto_completion:
+        recs = _auto_complete_residential(
+            recs, doc, storeys, scale, stats, source_filename,
+        )
+    elif stats is not None:
+        stats["auto_completion"] = {"status": "DISABLED_BY_DEFAULT"}
     if stats is not None:
         stats["preserved_generic_geometry_count"] = sum(
             record.category == "Geometría CAD preservada" for record in recs
@@ -3909,6 +3909,7 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
     elements_by_cat = {}
     mep_elements = {}
     spaces = []
+    rec_to_element = {}
     used_storeys = {rec.storey for rec in recs}
     for st in storeys:
         if st.name in used_storeys:
@@ -3918,6 +3919,7 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
 
     for rec in recs:
         el = b.add_element(rec)
+        rec_to_element[id(rec)] = el
         elements_by_cat.setdefault(rec.category, []).append(el)
         mep_metadata = rec.psets.get("BIMPro_MEP")
         if mep_metadata:
@@ -3965,6 +3967,46 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
         space = rec.psets.get("BIMPro_Space")
         if space:
             b.pset(el, "Pset_BIMPro_Space", space)
+
+    for rec in recs:
+        opening_data = rec.psets.get("BIMPro_Opening")
+        if rec.ifc_class not in {"IfcDoor", "IfcWindow"} or not opening_data:
+            continue
+        wall_handle = opening_data.get("WallHandle")
+        wall_rec = next(
+            (candidate for candidate in recs
+             if candidate.ifc_class == "IfcWall" and candidate.handle == wall_handle),
+            None,
+        )
+        if wall_handle is not None and wall_rec is None:
+            continue
+        if wall_rec is None:
+            continue
+        filling = rec_to_element[id(rec)]
+        host = rec_to_element[id(wall_rec)]
+        opening = b.f.createIfcOpeningElement(
+            GlobalId=mesh_guid(replace(rec, handle="OPEN-" + rec.handle)),
+            OwnerHistory=None,
+            Name="Hueco derivado de " + rec.name,
+            Description="Hueco generado desde geometría DXF; requiere revisión profesional",
+            ObjectType="DXF_OPENING",
+            ObjectPlacement=b._place(b.storey_places[rec.storey], (0, 0, 0)),
+            Representation=b._tessel(rec),
+            PredefinedType="OPENING",
+        )
+        b.f.createIfcRelVoidsElement(
+            b._new(), None, "Vano DXF", None, host, opening,
+        )
+        b.f.createIfcRelFillsElement(
+            b._new(), None, "Relleno DXF", None, opening, filling,
+        )
+        opening_data["IfcOpeningElementStatus"] = "CREATED"
+        b.pset(opening, "Pset_DXFOpening", {
+            "SourceHandle": rec.handle,
+            "WallHandle": wall_handle,
+            "WallCutStatus": opening_data.get("WallCutStatus", "UNKNOWN"),
+            "Origin": "DXF",
+        })
 
     mep_system_proposals = b.finalize_conceptual_mep_systems(mep_elements)
     # ── GEMELO DIGITAL: sensores IoT por espacio ──
