@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import io
 import json
@@ -31,6 +32,7 @@ from dxf_to_bim_pro import (
 from dxf_preflight import analyze_dxf_document, validate_unit_selection
 from dxf_to_ifc import convert_dxf_to_ifc
 from sanitation_assessment import build_sanitation_assessment
+from conversion_review import create_human_approval
 
 try:
     import resource
@@ -91,7 +93,7 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(200, "ok")
 
     def do_POST(self) -> None:
-        if self.path not in {"/convert", "/convert-ifc", "/convert-ifc-pro", "/preflight"}:
+        if self.path not in {"/convert", "/convert-ifc", "/convert-ifc-pro", "/preflight", "/approve"}:
             self._reply(404, "not found")
             return
         if not TOKEN or not hmac.compare_digest(self.headers.get("X-Worker-Token", ""), TOKEN):
@@ -107,6 +109,40 @@ class Handler(BaseHTTPRequestHandler):
             return
         if content_length <= 0:
             self._reply(400, "empty input")
+            return
+        if self.path == "/approve":
+            content = self.rfile.read(content_length)
+            try:
+                request_data = json.loads(content.decode("utf-8"))
+                who = str(request_data["who"]).strip()
+                report_version = str(request_data["report_version"])
+                ifc_sha256 = str(request_data["ifc_sha256"]).lower()
+                ifc_path = str(request_data["ifc_path"])
+            except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                self._reply(400, "invalid approval payload")
+                return
+            try:
+                actual_hash = hashlib.sha256(Path(ifc_path).read_bytes()).hexdigest()
+            except OSError:
+                self._reply(404, "approved IFC not found")
+                return
+            if actual_hash != ifc_sha256:
+                self._reply(409, "El hash del IFC no coincide con el archivo aprobado.")
+                return
+            approval_dir = Path(os.getenv("CAD_APPROVAL_STORE", "/tmp/cad-approvals"))
+            approval_dir.mkdir(parents=True, exist_ok=True)
+            approval_path = approval_dir / f"{actual_hash}.approval.json"
+            approval = create_human_approval(
+                str(approval_path), who, report_version, ifc_path,
+            )
+            payload = json.dumps(approval, ensure_ascii=False).encode("utf-8")
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            self.close_connection = True
             return
         limit = MAX_DXF_BYTES if self.path in {"/convert-ifc", "/convert-ifc-pro", "/preflight"} else MAX_INPUT_BYTES
         if content_length > limit:
@@ -157,6 +193,7 @@ class Handler(BaseHTTPRequestHandler):
                     unit_override = self.headers.get("X-Unit-Override", "header")
                     roof_configuration = self.headers.get("X-Roof-Configuration", "none")
                     unit_selection_mode = self.headers.get("X-Unit-Selection-Mode", "manual")
+                    auto_completion = self.headers.get("X-Auto-Completion", "false").lower() == "true"
                     source_filename = self.headers.get("X-Filename", "source.dxf")
                     if unit_selection_mode not in {"automatic", "manual", "declared"}:
                         self._reply(400, "invalid unit selection mode")
@@ -179,6 +216,7 @@ class Handler(BaseHTTPRequestHandler):
                         roof_configuration=roof_configuration,
                         source_filename=source_filename,
                         source_sha256=preflight_report["source"]["sha256"],
+                        auto_completion=auto_completion,
                     )
                     if not records:
                         self._reply(422, "No se encontró geometría BIM compatible.")
@@ -247,6 +285,19 @@ class Handler(BaseHTTPRequestHandler):
                             "Los grupos MEP y sus trazados/componentes, cuando se autogeneran, son conceptuales y no están habilitados para control.",
                             "El IFC es un borrador; los elementos autogenerados requieren revisión profesional antes de construcción o control.",
                         ],
+                    }
+                    pending_count = len(conversion_stats.get("wall_openings_unapplied", []))
+                    pending_count += (
+                        1 if conversion_stats.get("auto_completion", {}).get(
+                            "status"
+                        ) == "GENERATED_CONCEPTUAL_REVIEW_REQUIRED"
+                        else 0
+                    )
+                    report["quality_gate"] = {
+                        "state": "BORRADOR" if pending_count or preflight_report["status"] == "NEEDS_REVIEW" else "LISTO_PARA_REVISION",
+                        "pending_count": pending_count,
+                        "requires_professional_review": True,
+                        "control_ready": False,
                     }
                     if report["auto_completion"]["status"] == "GENERATED_CONCEPTUAL_REVIEW_REQUIRED":
                         report["warnings"].append(
