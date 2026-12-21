@@ -28,8 +28,9 @@ from dxf_to_bim_pro import (
     render_viewer_html,
     stable_guid,
     validate_mep_ifc_model,
-    _gable_roof_mesh,
+    _add_interfloor_support_beams_for_storeys,
     _add_provisional_residential_slabs,
+    _gable_roof_mesh,
     _floor_markers,
     _rule_for_element,
     _storeys_from_level_layers,
@@ -1215,6 +1216,44 @@ class DxfToBimProTests(unittest.TestCase):
             for item in beam_items
         ))
 
+    def test_generates_support_beams_for_floor_layers_with_roof_inference_disabled(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
+        for level in (1, 2):
+            layer = f"A-MUROS-FLOOR{level}"
+            for index, start in enumerate(corners):
+                modelspace.add_line(
+                    start,
+                    corners[(index + 1) % len(corners)],
+                    dxfattribs={"layer": layer},
+                )
+        stats = {}
+
+        records = extract_meshes(
+            document,
+            DEFAULT_RULES,
+            storeys_from_dxf(document, default_storeys()),
+            unit_override="m",
+            stats=stats,
+            roof_configuration="none",
+        )
+
+        beams = [
+            record for record in records
+            if record.ifc_class == "IfcBeam"
+            and record.psets["BIMPro_Source"]["CapaDXF"]
+            == "INFERRED_INTERFLOOR_SUPPORT_BEAM"
+        ]
+        self.assertGreater(len(beams), 0)
+        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], len(beams))
+        self.assertEqual(
+            stats["inferred_interfloor_beams"]["wall_storeys"],
+            ["Planta Baja", "Planta Alta"],
+        )
+        self.assertFalse(any(record.ifc_class == "IfcSlab" for record in records))
+
     def test_existing_interfloor_beam_prevents_duplicate_inference(self):
         def wall_record(name, storey, bounds, bottom_z, top_z):
             x0, y0, x1, y1 = bounds
@@ -1267,12 +1306,14 @@ class DxfToBimProTests(unittest.TestCase):
         ]
         stats = {}
 
+        storeys = [Storey("Planta Baja", 0, 3), Storey("Planta Alta", 3, 6)]
         _add_provisional_residential_slabs(
             records,
-            [Storey("Planta Baja", 0, 3), Storey("Planta Alta", 3, 6)],
+            storeys,
             stats,
             generate_roof=False,
         )
+        _add_interfloor_support_beams_for_storeys(records, storeys, stats)
 
         self.assertEqual(
             sum(record.ifc_class == "IfcBeam" for record in records),
