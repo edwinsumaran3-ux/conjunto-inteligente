@@ -709,6 +709,13 @@ class Handler(BaseHTTPRequestHandler):
                                 "La losa entre pisos es una geometría provisional de 0,15 m; diseño "
                                 "estructural, refuerzo, especificación y costos están pendientes."
                             )
+                        elif inferred_slabs.get("status") == (
+                            "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS"
+                        ):
+                            report["warnings"].append(
+                                "Se solicitó generar losas residenciales, pero no se identificaron "
+                                "muros asignados a dos o más plantas; no se inventó una losa entre pisos."
+                            )
                     if len({record.storey for record in records}) > 1:
                         report["warnings"].append(
                             "La asignación y alineación de plantas inferidas deben cotejarse con los planos fuente."

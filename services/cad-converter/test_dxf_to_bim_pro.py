@@ -1114,6 +1114,92 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(walls), 7)
         self.assertEqual(len(stats["assumed_2d_wall_handles"]), 8)
 
+    def test_generates_interfloor_slab_for_level_layer_walls_without_plan_markers(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
+        for level in (1, 2):
+            layer = f"A-MUROS-PISO{level}"
+            for index, start in enumerate(corners):
+                modelspace.add_line(
+                    start,
+                    corners[(index + 1) % len(corners)],
+                    dxfattribs={"layer": layer},
+                )
+        storeys = storeys_from_dxf(document, default_storeys())
+        stats = {}
+
+        records = extract_meshes(
+            document,
+            DEFAULT_RULES,
+            storeys,
+            unit_override="m",
+            stats=stats,
+            roof_configuration="residential-slabs-015",
+        )
+
+        slabs = [record for record in records if record.ifc_class == "IfcSlab"]
+        interfloor = next(
+            record for record in slabs
+            if record.psets["BIMPro_Construction"]["SystemType"]
+            == "STRUCTURAL_CONCRETE_INTERFLOOR_SLAB"
+        )
+        self.assertEqual(
+            {record.storey for record in records if record.category == "Muros"},
+            {"Planta Baja", "Planta Alta"},
+        )
+        self.assertEqual(stats["inferred_interfloor_slabs"]["generated"], 1)
+        self.assertEqual(interfloor.storey, "Planta Baja")
+        self.assertAlmostEqual(min(point[2] for point in interfloor.verts), 3.2)
+        self.assertAlmostEqual(max(point[2] for point in interfloor.verts), 3.35)
+        self.assertTrue(stats["inferred_roof"]["generated"])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "two-level-layers.ifc"
+            build_ifc(
+                records,
+                storeys,
+                "Two-level wall layers",
+                "Test",
+                "Test",
+                str(output),
+                twin=False,
+            )
+            model = ifcopenshell.open(str(output))
+        self.assertEqual(len(model.by_type("IfcSlab")), 3)
+
+    def test_reports_when_residential_slabs_cannot_be_inferred_from_one_wall_storey(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
+        for index, start in enumerate(corners):
+            modelspace.add_line(
+                start,
+                corners[(index + 1) % len(corners)],
+                dxfattribs={"layer": "A-MUROS"},
+            )
+        stats = {}
+
+        records = extract_meshes(
+            document,
+            DEFAULT_RULES,
+            storeys_from_dxf(document, default_storeys()),
+            unit_override="m",
+            stats=stats,
+            roof_configuration="residential-slabs-015",
+        )
+
+        self.assertEqual(
+            stats["inferred_interfloor_slabs"]["status"],
+            "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS",
+        )
+        self.assertEqual(
+            stats["inferred_interfloor_slabs"]["wall_storeys"],
+            ["Planta Baja"],
+        )
+        self.assertFalse(any(record.ifc_class == "IfcSlab" for record in records))
+
     def test_assumes_opening_to_wall_association_only_within_sixty_centimeters(self):
         records = make_opening_wall_records(window_center_y=0.45)
         stats = {}
