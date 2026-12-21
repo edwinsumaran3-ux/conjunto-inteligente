@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.7.2"
+APP_VERSION = "2.7.3"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -1714,6 +1714,217 @@ def _flat_slab_mesh(hull: list, bottom_z: float, thickness: float) -> tuple:
     return verts, tris
 
 
+INTERFLOOR_BEAM_DEPTH_M = 0.30
+
+
+def _wall_support_run(record: MeshRec) -> dict | None:
+    if len(record.verts) < 8:
+        return None
+    base_z = min(point[2] for point in record.verts)
+    base_points = [
+        point for point in record.verts
+        if abs(point[2] - base_z) <= 0.01
+    ]
+    hull = _convex_hull_xy(base_points)
+    if len(hull) < 4:
+        return None
+
+    edges = [
+        (math.hypot(
+            hull[(index + 1) % len(hull)][0] - point[0],
+            hull[(index + 1) % len(hull)][1] - point[1],
+        ), point, hull[(index + 1) % len(hull)])
+        for index, point in enumerate(hull)
+    ]
+    edge_length, edge_start, edge_end = max(edges, key=lambda edge: edge[0])
+    if edge_length <= 1e-6:
+        return None
+    axis = (
+        (edge_end[0] - edge_start[0]) / edge_length,
+        (edge_end[1] - edge_start[1]) / edge_length,
+    )
+    normal = (-axis[1], axis[0])
+    along = [point[0] * axis[0] + point[1] * axis[1] for point in hull]
+    across = [point[0] * normal[0] + point[1] * normal[1] for point in hull]
+    length = max(along) - min(along)
+    thickness = max(across) - min(across)
+    if (
+        length < 0.60
+        or thickness < 0.04
+        or thickness > 1.0
+        or length < thickness * 1.5
+    ):
+        return None
+    return {
+        "base_z": base_z,
+        "axis": axis,
+        "normal": normal,
+        "u_min": min(along),
+        "u_max": max(along),
+        "v_min": min(across),
+        "v_max": max(across),
+        "length": length,
+        "thickness": thickness,
+    }
+
+
+def _wall_run_center(run: dict) -> tuple[float, float]:
+    u = (run["u_min"] + run["u_max"]) / 2
+    v = (run["v_min"] + run["v_max"]) / 2
+    return (
+        run["axis"][0] * u + run["normal"][0] * v,
+        run["axis"][1] * u + run["normal"][1] * v,
+    )
+
+
+def _beam_already_supports_wall(
+    beams: list[MeshRec],
+    wall_run: dict,
+    beam_width: float,
+) -> bool:
+    wall_base = wall_run["base_z"]
+    wall_bottom = wall_base - INTERFLOOR_BEAM_DEPTH_M
+    wall_center = _wall_run_center(wall_run)
+    wall_axis = wall_run["axis"]
+    wall_normal = wall_run["normal"]
+    for beam in beams:
+        beam_run = _wall_support_run(beam)
+        if beam_run is None:
+            continue
+        beam_bottom = min(point[2] for point in beam.verts)
+        beam_top = max(point[2] for point in beam.verts)
+        if min(beam_top, wall_base) - max(beam_bottom, wall_bottom) < 0.05:
+            continue
+        if abs(
+            wall_axis[0] * beam_run["axis"][0]
+            + wall_axis[1] * beam_run["axis"][1]
+        ) < 0.98:
+            continue
+        beam_center = _wall_run_center(beam_run)
+        across_distance = abs(
+            (beam_center[0] - wall_center[0]) * wall_normal[0]
+            + (beam_center[1] - wall_center[1]) * wall_normal[1]
+        )
+        if across_distance > (beam_width + beam_run["thickness"]) / 2 + 0.05:
+            continue
+        beam_endpoints = [
+            (
+                beam_center[0] + beam_run["axis"][0] * endpoint,
+                beam_center[1] + beam_run["axis"][1] * endpoint,
+            )
+            for endpoint in (-beam_run["length"] / 2, beam_run["length"] / 2)
+        ]
+        beam_projection = [
+            point[0] * wall_axis[0] + point[1] * wall_axis[1]
+            for point in beam_endpoints
+        ]
+        overlap = max(
+            0.0,
+            min(wall_run["u_max"], max(beam_projection))
+            - max(wall_run["u_min"], min(beam_projection)),
+        )
+        if overlap / wall_run["length"] >= 0.75:
+            return True
+    return False
+
+
+def _add_interfloor_support_beams(
+    recs: list,
+    lower: Storey,
+    upper: Storey,
+    source_beams: list[MeshRec],
+) -> tuple[list[dict], int]:
+    beam_rule = next(rule for rule in DEFAULT_RULES if rule.ifc_class == "IfcBeam")
+    generated = []
+    skipped_existing = 0
+    upper_walls = [
+        record for record in recs
+        if record.category == "Muros" and record.storey == upper.name
+    ]
+    for wall in upper_walls:
+        run = _wall_support_run(wall)
+        if run is None:
+            continue
+        beam_width = min(max(run["thickness"] + 0.08, 0.20), 0.45)
+        if _beam_already_supports_wall(source_beams, run, beam_width):
+            skipped_existing += 1
+            continue
+
+        bottom_z = run["base_z"] - INTERFLOOR_BEAM_DEPTH_M
+        u_extension = min(beam_width / 2, 0.15)
+        v_center = (run["v_min"] + run["v_max"]) / 2
+        corners_uv = (
+            (run["u_min"] - u_extension, v_center - beam_width / 2),
+            (run["u_max"] + u_extension, v_center - beam_width / 2),
+            (run["u_max"] + u_extension, v_center + beam_width / 2),
+            (run["u_min"] - u_extension, v_center + beam_width / 2),
+        )
+        corners = [
+            (
+                run["axis"][0] * u + run["normal"][0] * v,
+                run["axis"][1] * u + run["normal"][1] * v,
+            )
+            for u, v in corners_uv
+        ]
+        verts, tris = _flat_slab_mesh(
+            corners, bottom_z, INTERFLOOR_BEAM_DEPTH_M,
+        )
+        name = f"Viga provisional bajo muro de {upper.name} {len(generated) + 1:02d}"
+        psets = {
+            "BIMPro_Source": {
+                "CapaDXF": "INFERRED_INTERFLOOR_SUPPORT_BEAM",
+                "CapaDXFOriginal": "",
+                "Handle": "",
+                "Regla": "Wall footprint on upper storey",
+                "UnitOverride": "inferred",
+                "UnitScaleToMeters": 1.0,
+                "Conversor": APP_NAME + " " + APP_VERSION,
+                "Revision": "DRAFT",
+            },
+            "BIMPro_Construction": {
+                "SystemType": "PROVISIONAL_INTERFLOOR_SUPPORT_BEAM",
+                "MemberRole": "SUPPORT_BEAM_UNDER_UPPER_STOREY_WALL",
+                "GeometryStatus": "INFERRED_FROM_UPPER_STOREY_WALL_FOOTPRINT",
+                "SupportStorey": lower.name,
+                "SupportedStorey": upper.name,
+                "BeamWidth_m": round(beam_width, 3),
+                "BeamDepth_m": INTERFLOOR_BEAM_DEPTH_M,
+                "StructuralDesignStatus": "NOT_DESIGNED",
+                "RequiresProfessionalReview": True,
+                "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
+            },
+        }
+        recs.append(MeshRec(
+            name=name,
+            category="Vigas",
+            ifc_class="IfcBeam",
+            storey=lower.name,
+            elev=bottom_z,
+            color=beam_rule.color,
+            verts=verts,
+            tris=tris,
+            psets=psets,
+            handle="",
+            is_space=False,
+            center=(
+                sum(point[0] for point in corners) / len(corners),
+                sum(point[1] for point in corners) / len(corners),
+                bottom_z + INTERFLOOR_BEAM_DEPTH_M / 2,
+            ),
+        ))
+        generated.append({
+            "name": name,
+            "source_wall": wall.name,
+            "support_storey": lower.name,
+            "supported_storey": upper.name,
+            "length_m": round(run["length"], 3),
+            "width_m": round(beam_width, 3),
+            "depth_m": INTERFLOOR_BEAM_DEPTH_M,
+            "status": "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING",
+        })
+    return generated, skipped_existing
+
+
 def _bounds_gap(first: tuple, second: tuple) -> float:
     dx = max(first[0] - second[1], second[0] - first[1], 0.0)
     dy = max(first[2] - second[3], second[2] - first[3], 0.0)
@@ -3151,7 +3362,10 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
         if any(record.category == "Muros" and record.storey == storey.name for record in recs)
     ]
     generated_interfloor = []
+    generated_interfloor_beams = []
+    skipped_existing_beams = 0
     generated_ground_floor = []
+    source_beams = [record for record in recs if record.ifc_class == "IfcBeam"]
 
     def append_slab(storey: Storey, next_storey: Storey | None, name: str,
                     category: str, system_type: str, material_status: str,
@@ -3298,6 +3512,11 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
             "CONCRETE_GRADE_AND_REINFORCEMENT_PENDING",
             False,
         )
+        beams, skipped = _add_interfloor_support_beams(
+            recs, lower, upper, source_beams,
+        )
+        generated_interfloor_beams.extend(beams)
+        skipped_existing_beams += skipped
 
     roof_generated = False
     if wall_storeys and generate_roof:
@@ -3329,6 +3548,18 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
             "generated": len(generated_interfloor),
             "items": generated_interfloor,
             "thickness_m": thickness,
+        }
+        stats["inferred_interfloor_beams"] = {
+            "generated": len(generated_interfloor_beams),
+            "items": generated_interfloor_beams,
+            "skipped_existing": skipped_existing_beams,
+            "depth_m": INTERFLOOR_BEAM_DEPTH_M,
+            "status": (
+                "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING"
+                if generated_interfloor_beams else
+                "SOURCE_BEAMS_PRESENT" if skipped_existing_beams else
+                "NO_VALID_UPPER_WALL_RUNS"
+            ),
         }
         stats["inferred_ground_floor_slab"] = {
             "generated": len(generated_ground_floor),
@@ -4241,6 +4472,14 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 "generated": 0,
                 "items": [],
                 "thickness_m": 0.15,
+                "status": "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS",
+                "wall_storeys": sorted(wall_storeys),
+            }
+            stats["inferred_interfloor_beams"] = {
+                "generated": 0,
+                "items": [],
+                "skipped_existing": 0,
+                "depth_m": INTERFLOOR_BEAM_DEPTH_M,
                 "status": "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS",
                 "wall_storeys": sorted(wall_storeys),
             }
