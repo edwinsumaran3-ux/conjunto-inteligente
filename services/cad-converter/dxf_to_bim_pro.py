@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.7.3"
+APP_VERSION = "2.7.4"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -1885,10 +1885,16 @@ def _add_interfloor_support_beams(
                 "SystemType": "PROVISIONAL_INTERFLOOR_SUPPORT_BEAM",
                 "MemberRole": "SUPPORT_BEAM_UNDER_UPPER_STOREY_WALL",
                 "GeometryStatus": "INFERRED_FROM_UPPER_STOREY_WALL_FOOTPRINT",
+                "MaterialStatus": "STRUCTURAL_SPECIFICATION_PENDING",
+                "MaterialSpecification": "PENDING_PROJECT_SPECIFICATION",
+                "Thickness_m": INTERFLOOR_BEAM_DEPTH_M,
+                "FootprintArea_m2": round(run["length"] * beam_width, 3),
                 "SupportStorey": lower.name,
                 "SupportedStorey": upper.name,
                 "BeamWidth_m": round(beam_width, 3),
                 "BeamDepth_m": INTERFLOOR_BEAM_DEPTH_M,
+                "CostStatus": "PENDING_BUDGET_AND_MARKET_REFERENCE",
+                "RequestedCostSources": "APPROVED_BUDGET_AND_DATED_MARKET_REFERENCE",
                 "StructuralDesignStatus": "NOT_DESIGNED",
                 "RequiresProfessionalReview": True,
                 "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
