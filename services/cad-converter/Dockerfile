@@ -29,7 +29,7 @@ WORKDIR /app
 COPY requirements.lock /app/requirements.lock
 RUN python3 -m venv /opt/cad-converter \
     && /opt/cad-converter/bin/pip install --require-hashes --no-cache-dir --only-binary=:all: -r /app/requirements.lock
-COPY server.py dxf_to_ifc.py dxf_to_bim_pro.py dxf_preflight.py sanitation_assessment.py /app/
+COPY server.py dxf_to_ifc.py dxf_to_bim_pro.py dxf_preflight.py sanitation_assessment.py conversion_review.py /app/
 COPY vendor/three-r128.min.js /app/vendor/three-r128.min.js
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV HOME=/tmp

@@ -199,13 +199,16 @@ def test_attach_cad_agent_analysis_accepts_signed_envelope_and_rejects_tampering
 
     legacy_analysis = {
         **analysis,
+        "source": {
+            **analysis["source"],
+            "extent_xy": [0, 1, 12.5, 2],
+        },
         "integrity_signature": cad_agent.sign_agent_analysis(
             analysis, token, tenant_id,
         ),
     }
     legacy_response = client.put(endpoint, json=legacy_analysis)
     assert legacy_response.status_code == 200
-
 
 def test_post_to_converter_pro_returns_ifc_viewer_and_report():
     report = {

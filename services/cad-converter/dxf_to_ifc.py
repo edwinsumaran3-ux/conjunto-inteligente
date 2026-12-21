@@ -791,7 +791,7 @@ def convert_dxf_to_ifc(content: bytes, filename: str, options: ConversionOptions
     }
     report["quality_gate"] = {
         "state": "BORRADOR" if geometry_validation_failures or preflight_report["status"] == "NEEDS_REVIEW" else "LISTO_PARA_REVISION",
-        "pending_count": len(geometry_validation_failures),
+        "pending_count": geometry_validation_failures,
         "requires_professional_review": True,
         "control_ready": False,
     }

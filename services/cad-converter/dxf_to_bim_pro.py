@@ -415,10 +415,11 @@ def _storeys_from_level_layers(doc) -> list[Storey] | None:
         for entity in doc.modelspace()
         if (number := _layer_level_number(str(entity.dxf.get("layer", "")))) is not None
     }
-    if not numbers:
-        return None
-    highest = max(numbers)
     elevation_overrides = _level_elevation_overrides(doc)
+    if not numbers and not elevation_overrides:
+        return None
+    numbers.update(elevation_overrides)
+    highest = max(numbers)
     elevations = {
         number: elevation_overrides.get(number, (number - 1) * 3.2)
         for number in range(1, highest + 1)
@@ -438,6 +439,10 @@ def _storeys_from_level_layers(doc) -> list[Storey] | None:
     last_interval = elevations[highest] - elevations[highest - 1] if highest > 1 else 3.2
     storeys.append(Storey("Azotea", elevations[highest] + last_interval, 1e9))
     return storeys
+
+
+def storeys_from_dxf(doc, fallback: list[Storey] | None = None) -> list[Storey]:
+    return _storeys_from_level_layers(doc) or fallback or default_storeys()
 
 
 def unit_scale_to_meters(doc, unit_override: str = "header") -> float:
@@ -763,11 +768,20 @@ def planar_loops(e, curve_tolerance: float = 0.01) -> list:
         log.debug("Entidad %s omitida: %s", t, ex)
     return []
 
+def _point_coordinates(point) -> tuple[float, float, float]:
+    if hasattr(point, "x"):
+        return float(point.x), float(point.y), float(point.z)
+    values = tuple(float(value) for value in point)
+    if len(values) < 2:
+        raise ValueError("A geometry vertex must have at least two coordinates.")
+    return values[0], values[1], values[2] if len(values) > 2 else 0.0
+
+
 def geometry_of(e, rule, xf, curve_tolerance: float = 0.01) -> tuple:
     """Convierte una entidad DXF en (verts, tris) con transformación xf."""
     t = e.dxftype()
     if t == "SOLID":
-        vs = [xf(v.x, v.y, v.z) for v in e.wcs_vertices()]
+        vs = [xf(*_point_coordinates(v)) for v in e.wcs_vertices()]
         if len(vs) == 4:
             vs = [vs[0], vs[1], vs[3], vs[2]]
         if len(vs) > 1 and math.dist(vs[0], vs[-1]) <= 1e-9:
@@ -779,13 +793,13 @@ def geometry_of(e, rule, xf, curve_tolerance: float = 0.01) -> tuple:
             tris.append((0, 2, 3))
         return vs, tris
     if t == "3DFACE":
-        vs = [xf(v.x, v.y, v.z) for v in (e.vtx0, e.vtx1, e.vtx2, e.vtx3)]
+        vs = [xf(*_point_coordinates(v)) for v in (e.vtx0, e.vtx1, e.vtx2, e.vtx3)]
         tris = [(0, 1, 2)]
         if vs[2] != vs[3]:
             tris.append((0, 2, 3))
         return vs, tris
     if t == "MESH":
-        vs = [xf(v.x, v.y, v.z) for v in e.vertices]
+        vs = [xf(*_point_coordinates(v)) for v in e.vertices]
         tris = []
         for f in e.faces:
             tris.append((f[0], f[1], f[2]))
@@ -2232,7 +2246,11 @@ def _rectangular_wall_profile(record: MeshRec) -> dict | None:
     }
 
 
-def _opening_cut_plan(opening: MeshRec, wall: dict) -> dict | None:
+def _opening_cut_plan(
+    opening: MeshRec,
+    wall: dict,
+    max_center_offset: float | None = None,
+) -> dict | None:
     z_values = [point[2] for point in opening.verts]
     if not z_values or max(z_values) - min(z_values) < 0.6:
         return None
@@ -2261,12 +2279,17 @@ def _opening_cut_plan(opening: MeshRec, wall: dict) -> dict | None:
     wall_overlap = cut_end - cut_start
     depth = max(normal) - min(normal)
     center_offset = abs((max(normal) + min(normal)) / 2)
+    center_offset_limit = (
+        wall["thickness"] / 2 + 0.12
+        if max_center_offset is None
+        else max_center_offset
+    )
     if not (
         0.35 <= width <= 4.0
         and wall_overlap >= min(0.35, width * 0.15)
         and depth <= max(0.35, wall["thickness"] * 2.5)
         and width >= max(depth, 0.02) * 2.5
-        and center_offset <= wall["thickness"] / 2 + 0.12
+        and center_offset <= center_offset_limit
     ):
         return None
 
@@ -2299,6 +2322,7 @@ def _opening_cut_plan(opening: MeshRec, wall: dict) -> dict | None:
         "top": min(wall["z_top"], opening_top),
         "sill": max(0.0, sill),
         "height": height,
+        "center_offset": center_offset,
     }
 
 
@@ -2317,24 +2341,79 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
 
     plans_by_wall = {}
     unapplied = []
+    review_required = []
     for opening in openings:
-        candidates = []
+        same_storey_candidates = []
+        nearby_candidates = []
         for wall_record, profile in walls:
-            if wall_record.storey != opening.storey:
-                continue
-            plan = _opening_cut_plan(opening, profile)
+            plan = _opening_cut_plan(opening, profile, max_center_offset=0.60)
             if plan is not None:
-                candidates.append((wall_record, profile, plan))
-        if len(candidates) != 1:
-            reason = "NO_COMPATIBLE_WALL" if not candidates else "AMBIGUOUS_MULTIPLE_WALLS"
-            opening.psets.setdefault("BIMPro_Opening", {})["WallCutStatus"] = reason
+                candidate = (wall_record, profile, plan)
+                nearby_candidates.append(candidate)
+                if (
+                    wall_record.storey == opening.storey
+                    and plan["center_offset"] <= profile["thickness"] / 2 + 0.12
+                ):
+                    same_storey_candidates.append(candidate)
+
+        if same_storey_candidates:
+            candidates = same_storey_candidates
+            association_status = "SAME_STOREY"
+        else:
+            close_candidates = [
+                candidate for candidate in nearby_candidates
+                if candidate[2]["center_offset"] <= 0.30
+            ]
+            if close_candidates:
+                candidates = close_candidates
+                association_status = "CORRECTED_NEAREST_WALL"
+            else:
+                candidates = [
+                    candidate for candidate in nearby_candidates
+                    if candidate[2]["center_offset"] <= 0.60
+                ]
+                association_status = "ASSUMED_WITHIN_0_60M"
+
+        if not candidates:
+            reason = "NO_COMPATIBLE_WALL"
+            opening_data = opening.psets.setdefault("BIMPro_Opening", {})
+            opening_data["WallCutStatus"] = reason
+            opening_data["WallAssociationStatus"] = "PENDING"
             unapplied.append({
                 "handle": opening.handle,
                 "name": opening.name,
                 "reason": reason,
             })
             continue
+
+        candidates.sort(
+            key=lambda item: (
+                item[2]["center_offset"],
+                item[0].handle or "",
+            ),
+        )
         wall_record, profile, plan = candidates[0]
+        if len(candidates) > 1 and (
+            candidates[1][2]["center_offset"] - plan["center_offset"] < 0.05
+        ):
+            association_status = "AMBIGUOUS_NEAREST_WALL"
+            review_required.append({
+                "handle": opening.handle,
+                "name": opening.name,
+                "reason": "AMBIGUOUS_MULTIPLE_WALLS",
+                "wall_handle": wall_record.handle,
+            })
+        elif association_status == "ASSUMED_WITHIN_0_60M":
+            review_required.append({
+                "handle": opening.handle,
+                "name": opening.name,
+                "reason": "ASSUMED_WALL_WITHIN_0_60M",
+                "wall_handle": wall_record.handle,
+            })
+
+        opening.psets.setdefault("BIMPro_Opening", {})[
+            "WallAssociationStatus"
+        ] = association_status
         plans_by_wall.setdefault(id(wall_record), []).append(
             (opening, profile, plan),
         )
@@ -2430,8 +2509,11 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
         stats["wall_openings_cut_count"] = applied_count
         stats["wall_openings_generated_segment_count"] = generated_segment_count
         stats["wall_openings_unapplied"] = unapplied[:500]
+        stats["wall_openings_review_required"] = review_required[:500]
         if len(unapplied) > 500:
             stats["wall_openings_unapplied_truncated"] = True
+        if len(review_required) > 500:
+            stats["wall_openings_review_required_truncated"] = True
     if unapplied:
         log.warning(
             "No se cortaron %d aberturas DXF por asociación geométrica insuficiente o ambigua",
@@ -3111,7 +3193,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                    roof_configuration="none", source_filename=None, source_sha256=None,
                    auto_completion: bool = False) -> list:
     rules = rules or DEFAULT_RULES
-    storeys = _storeys_from_level_layers(doc) or storeys or default_storeys()
+    storeys = storeys_from_dxf(doc, storeys)
     if roof_configuration not in ROOF_CONFIGURATIONS:
         raise ValueError("La configuración de cubiertas seleccionada no es válida.")
     scale = unit_scale_to_meters(doc, unit_override)
@@ -3716,17 +3798,31 @@ class IFCBuilder:
         """IfcTriangulatedFaceSet — geometría teselada moderna (IFC4)."""
         f = self.f
         idx, coords = {}, []
+        z_values = [float(vertex[2]) for vertex in rec.verts]
+        z_offset = (
+            rec.elev
+            if rec.verts and rec.elev > 0 and min(z_values) >= rec.elev - 0.05
+            else 0.0
+        )
+
+        def coordinate_key(vertex):
+            return (
+                round(vertex[0], 4),
+                round(vertex[1], 4),
+                round(vertex[2] - z_offset, 4),
+            )
+
         for v in rec.verts:
-            k = (round(v[0], 4), round(v[1], 4), round(v[2], 4))
+            k = coordinate_key(v)
             if k not in idx:
                 idx[k] = len(coords)
                 coords.append(k)
         pl = f.createIfcCartesianPointList3D(tuple(coords))
         tfs = f.createIfcTriangulatedFaceSet(
             pl, None, None,
-            tuple((idx[(round(rec.verts[a][0],4), round(rec.verts[a][1],4), round(rec.verts[a][2],4))] + 1,
-                   idx[(round(rec.verts[b][0],4), round(rec.verts[b][1],4), round(rec.verts[b][2],4))] + 1,
-                   idx[(round(rec.verts[c][0],4), round(rec.verts[c][1],4), round(rec.verts[c][2],4))] + 1)
+            tuple((idx[coordinate_key(rec.verts[a])] + 1,
+                   idx[coordinate_key(rec.verts[b])] + 1,
+                   idx[coordinate_key(rec.verts[c])] + 1)
                   for a, b, c in rec.tris))
         key = tuple(round(float(channel), 4) for channel in rec.color)
         assignment = self.style_cache.get(key)
@@ -4723,7 +4819,7 @@ def main(argv=None):
     import ezdxf
     log.info("Leyendo %s …", src)
     doc = ezdxf.readfile(str(src))
-    storeys = default_storeys()
+    storeys = storeys_from_dxf(doc, default_storeys())
     recs = extract_meshes(doc, DEFAULT_RULES, storeys)
     if not recs:
         log.error("No se extrajo geometría. Revisa las reglas de capas en DEFAULT_RULES.")

@@ -3,21 +3,27 @@ import json
 import struct
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import ezdxf
 import ifcopenshell
 import ifcopenshell.util.element
+import ifcopenshell.util.placement
+import numpy
 from ifcopenshell.validate import json_logger, validate, validate_guid
 
 from dxf_to_bim_pro import (
     DEFAULT_RULES,
     MeshRec,
+    Storey,
     build_ifc,
     build_takeoff,
     build_viewer_payload,
     default_storeys,
     extract_meshes,
+    geometry_of,
     mesh_guid,
     render_viewer_html,
     stable_guid,
@@ -27,7 +33,9 @@ from dxf_to_bim_pro import (
     _rule_for_element,
     _storeys_from_level_layers,
     _space_camera_views,
+    _segment_walls_for_openings,
     _spiral_stair_geometry,
+    storeys_from_dxf,
     unit_scale_to_meters,
 )
 
@@ -56,6 +64,52 @@ def make_dxf(directory: str) -> Path:
     with path.open("w", encoding="cp1252") as stream:
         document.write(stream)
     return path
+
+
+def make_opening_wall_records(wall_centers_y=(0.0,), window_center_y=0.04):
+    records = []
+    for index, center_y in enumerate(wall_centers_y):
+        half_thickness = 0.06
+        y0, y1 = center_y - half_thickness, center_y + half_thickness
+        records.append(MeshRec(
+            name=f"Wall {index + 1}",
+            category="Muros",
+            ifc_class="IfcWall",
+            storey="Planta Baja",
+            elev=0.0,
+            color=(1.0, 1.0, 1.0, 0.0),
+            verts=[
+                (0.0, y0, 0.0), (5.0, y0, 0.0),
+                (5.0, y1, 0.0), (0.0, y1, 0.0),
+                (0.0, y0, 2.7), (5.0, y0, 2.7),
+                (5.0, y1, 2.7), (0.0, y1, 2.7),
+            ],
+            tris=[],
+            psets={"BIMPro_Source": {"CapaDXF": "A-MUROS"}},
+            handle=f"WALL-{index + 1}",
+        ))
+    records.append(MeshRec(
+        name="Window",
+        category="Ventanas",
+        ifc_class="IfcWindow",
+        storey="Planta Baja",
+        elev=0.0,
+        color=(1.0, 1.0, 1.0, 0.0),
+        verts=[
+            (2.0, window_center_y - 0.04, 0.9),
+            (3.0, window_center_y - 0.04, 0.9),
+            (3.0, window_center_y + 0.04, 0.9),
+            (2.0, window_center_y + 0.04, 0.9),
+            (2.0, window_center_y - 0.04, 2.1),
+            (3.0, window_center_y - 0.04, 2.1),
+            (3.0, window_center_y + 0.04, 2.1),
+            (2.0, window_center_y + 0.04, 2.1),
+        ],
+        tris=[],
+        psets={"BIMPro_Opening": {"OpeningType": "WINDOW"}},
+        handle="WINDOW-1",
+    ))
+    return records
 
 
 class DxfToBimProTests(unittest.TestCase):
@@ -153,6 +207,63 @@ class DxfToBimProTests(unittest.TestCase):
             [("Planta Baja", 0.0), ("Planta Alta", 4.15)],
         )
 
+    def test_explicit_level_elevations_apply_without_numbered_layers(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.modelspace().add_text("BIM_LEVEL_ELEVATION:01=0.000")
+        document.modelspace().add_text("BIM_LEVEL_ELEVATION:02=2.700")
+
+        storeys = storeys_from_dxf(document, default_storeys())
+
+        self.assertEqual(
+            [(storey.name, storey.elev) for storey in storeys],
+            [("Planta Baja", 0.0), ("Planta Alta", 2.7), ("Azotea", 5.4)],
+        )
+
+    def test_ifc_places_absolute_upper_floor_geometry_at_declared_elevation(self):
+        storeys = [
+            Storey("Planta Baja", 0.0, 2.7),
+            Storey("Planta Alta", 2.7, 5.4),
+        ]
+        vertices = [
+            (0.0, 0.0, 2.7), (5.0, 0.0, 2.7),
+            (5.0, 0.12, 2.7), (0.0, 0.12, 2.7),
+            (0.0, 0.0, 5.4), (5.0, 0.0, 5.4),
+            (5.0, 0.12, 5.4), (0.0, 0.12, 5.4),
+        ]
+        triangles = [
+            (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+            (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
+        ]
+        wall = MeshRec(
+            name="Upper wall",
+            category="Muros",
+            ifc_class="IfcWall",
+            storey="Planta Alta",
+            elev=2.7,
+            color=(1.0, 1.0, 1.0, 0.0),
+            verts=vertices,
+            tris=triangles,
+            psets={"BIMPro_Source": {"CapaDXF": "NIVEL-02-MURO"}},
+            handle="UPPER-WALL",
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "upper-floor.ifc"
+            build_ifc([wall], storeys, "Upper floor", "Test", "Test", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+
+        element = model.by_type("IfcWall")[0]
+        placement = ifcopenshell.util.placement.get_local_placement(
+            element.ObjectPlacement,
+        )
+        shape = element.Representation.Representations[0].Items[0]
+        world_z = [
+            float(coordinate[2]) + placement[2][3]
+            for coordinate in shape.Coordinates.CoordList
+        ]
+        self.assertAlmostEqual(min(world_z), 2.7)
+        self.assertAlmostEqual(max(world_z), 5.4)
+
     def test_ignores_wall_hatch_patterns_as_annotation_geometry(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.MM
@@ -228,6 +339,45 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertAlmostEqual(max(point[0] for point in wall.verts) - min(point[0] for point in wall.verts), 5.0)
         self.assertAlmostEqual(max(point[1] for point in wall.verts) - min(point[1] for point in wall.verts), 0.12)
         self.assertAlmostEqual(max(point[2] for point in wall.verts) - min(point[2] for point in wall.verts), 2.7)
+
+    def test_mesh_geometry_accepts_numpy_array_vertices(self):
+        entity = SimpleNamespace(
+            dxftype=lambda: "MESH",
+            vertices=numpy.array([
+                (0.0, 0.0, 0.0),
+                (2.0, 0.0, 0.0),
+                (2.0, 1.0, 0.0),
+                (0.0, 1.0, 0.0),
+            ]),
+            faces=[(0, 1, 2, 3)],
+        )
+
+        vertices, triangles = geometry_of(
+            entity,
+            None,
+            lambda x, y, z: (x, y, z),
+        )
+
+        self.assertEqual(vertices[2], (2.0, 1.0, 0.0))
+        self.assertEqual(triangles, [(0, 1, 2), (0, 2, 3)])
+
+    def test_3d_face_geometry_accepts_numpy_array_vertices(self):
+        entity = SimpleNamespace(
+            dxftype=lambda: "3DFACE",
+            vtx0=numpy.array((0.0, 0.0, 0.0)),
+            vtx1=numpy.array((2.0, 0.0, 0.0)),
+            vtx2=numpy.array((2.0, 1.0, 1.0)),
+            vtx3=numpy.array((0.0, 1.0, 1.0)),
+        )
+
+        vertices, triangles = geometry_of(
+            entity,
+            None,
+            lambda x, y, z: (x, y, z),
+        )
+
+        self.assertEqual(vertices[2], (2.0, 1.0, 1.0))
+        self.assertEqual(triangles, [(0, 1, 2), (0, 2, 3)])
 
     def test_explicit_metre_override_takes_precedence_over_dxf_header(self):
         document = ezdxf.new("R2018", setup=True)
@@ -753,6 +903,63 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(stats["inferred_door_symbol_count"], 2)
         self.assertEqual(stats["inferred_door_source_entity_count"], 8)
 
+    def test_associates_opening_with_wall_when_storey_labels_differ(self):
+        records = make_opening_wall_records(window_center_y=0.20)
+        opening = next(record for record in records if record.ifc_class == "IfcWindow")
+        records = [
+            replace(record, storey="Planta Alta", elev=3.0)
+            if record is opening else record
+            for record in records
+        ]
+        stats = {}
+
+        result = _segment_walls_for_openings(records, stats)
+        associated = next(record for record in result if record.ifc_class == "IfcWindow")
+
+        self.assertEqual(stats["wall_openings_cut_count"], 1)
+        self.assertEqual(
+            associated.psets["BIMPro_Opening"]["WallAssociationStatus"],
+            "CORRECTED_NEAREST_WALL",
+        )
+        self.assertEqual(
+            associated.psets["BIMPro_Opening"]["WallCutStatus"],
+            "SEGMENTED",
+        )
+
+    def test_assumes_opening_to_wall_association_only_within_sixty_centimeters(self):
+        records = make_opening_wall_records(window_center_y=0.45)
+        stats = {}
+
+        result = _segment_walls_for_openings(records, stats)
+        opening = next(record for record in result if record.ifc_class == "IfcWindow")
+
+        self.assertEqual(stats["wall_openings_cut_count"], 1)
+        self.assertEqual(
+            opening.psets["BIMPro_Opening"]["WallAssociationStatus"],
+            "ASSUMED_WITHIN_0_60M",
+        )
+        self.assertEqual(
+            stats["wall_openings_review_required"][0]["reason"],
+            "ASSUMED_WALL_WITHIN_0_60M",
+        )
+
+    def test_leaves_opening_pending_when_no_wall_is_within_sixty_centimeters(self):
+        records = make_opening_wall_records(wall_centers_y=(1.0,))
+        stats = {}
+
+        result = _segment_walls_for_openings(records, stats)
+        opening = next(record for record in result if record.ifc_class == "IfcWindow")
+
+        self.assertEqual(stats["wall_openings_cut_count"], 0)
+        self.assertEqual(
+            opening.psets["BIMPro_Opening"]["WallCutStatus"],
+            "NO_COMPATIBLE_WALL",
+        )
+        self.assertEqual(
+            stats["wall_openings_unapplied"][0]["reason"],
+            "NO_COMPATIBLE_WALL",
+        )
+
     def test_segments_source_walls_around_explicit_windows_and_doors(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
@@ -805,6 +1012,15 @@ class DxfToBimProTests(unittest.TestCase):
             validate(str(output), logger, express_rules=True)
             self.assertEqual(logger.statements, [])
             self.assertEqual(len(model.by_type("IfcWall")), len(walls))
+            openings = model.by_type("IfcOpeningElement")
+            self.assertEqual(len(openings), 2)
+            self.assertEqual(len(model.by_type("IfcRelVoidsElement")), 2)
+            self.assertEqual(len(model.by_type("IfcRelFillsElement")), 2)
+            self.assertTrue(all(
+                len(opening.VoidsElements) == 1
+                and len(opening.HasFillings) == 1
+                for opening in openings
+            ))
             window_psets = ifcopenshell.util.element.get_psets(
                 model.by_type("IfcWindow")[0],
             )
@@ -840,32 +1056,44 @@ class DxfToBimProTests(unittest.TestCase):
             for wall in walls
         ))
 
-    def test_does_not_cut_opening_when_multiple_walls_are_equally_compatible(self):
-        document = ezdxf.new("R2018", setup=True)
-        document.units = ezdxf.units.M
-        modelspace = document.modelspace()
-        modelspace.add_line((0, 0), (5, 0), dxfattribs={"layer": "A-MUROS"})
-        modelspace.add_line((0, 0.15), (5, 0.15), dxfattribs={"layer": "A-MUROS"})
-        modelspace.add_lwpolyline(
-            [(2.0, 0), (3.0, 0), (3.0, 0.08), (2.0, 0.08)],
-            close=True,
-            dxfattribs={"layer": "A-VENTANAS"},
-        )
+    def test_selects_nearest_wall_when_multiple_walls_are_compatible(self):
+        records = make_opening_wall_records((0.0, 0.15))
         stats = {}
 
-        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
-
         windows = [record for record in records if record.ifc_class == "IfcWindow"]
-        walls = [record for record in records if record.category == "Muros"]
+        result = _segment_walls_for_openings(records, stats)
+        window = next(record for record in result if record.ifc_class == "IfcWindow")
         self.assertEqual(len(windows), 1)
-        self.assertEqual(len(walls), 2)
-        self.assertEqual(stats["wall_openings_cut_count"], 0)
+        self.assertEqual(stats["wall_openings_cut_count"], 1)
         self.assertEqual(
-            windows[0].psets["BIMPro_Opening"]["WallCutStatus"],
-            "AMBIGUOUS_MULTIPLE_WALLS",
+            window.psets["BIMPro_Opening"]["WallCutStatus"],
+            "SEGMENTED",
         )
         self.assertEqual(
-            stats["wall_openings_unapplied"][0]["reason"],
+            window.psets["BIMPro_Opening"]["WallHandle"],
+            "WALL-1",
+        )
+        self.assertEqual(stats["wall_openings_unapplied"], [])
+
+    def test_ambiguous_nearest_wall_is_cut_and_marked_for_review(self):
+        records = make_opening_wall_records()
+        wall = next(record for record in records if record.ifc_class == "IfcWall")
+        duplicate_wall = replace(wall, name="Duplicate wall", handle="DUPLICATE-WALL")
+        stats = {}
+
+        result = _segment_walls_for_openings(
+            [*records, duplicate_wall],
+            stats,
+        )
+        window = next(record for record in result if record.ifc_class == "IfcWindow")
+
+        self.assertEqual(stats["wall_openings_cut_count"], 1)
+        self.assertEqual(
+            window.psets["BIMPro_Opening"]["WallAssociationStatus"],
+            "AMBIGUOUS_NEAREST_WALL",
+        )
+        self.assertEqual(
+            stats["wall_openings_review_required"][0]["reason"],
             "AMBIGUOUS_MULTIPLE_WALLS",
         )
 
