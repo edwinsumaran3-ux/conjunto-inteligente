@@ -40,6 +40,26 @@ from dxf_to_bim_pro import (
 )
 
 
+def add_rectangle_wall_pairs(modelspace, x, y, width, height, thickness=120, layer="A-MUROS"):
+    corners = [
+        (x, y),
+        (x + width, y),
+        (x + width, y + height),
+        (x, y + height),
+    ]
+    for index, start in enumerate(corners):
+        end = corners[(index + 1) % len(corners)]
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length = (dx * dx + dy * dy) ** 0.5
+        offset = (-dy / length * thickness, dx / length * thickness)
+        modelspace.add_line(start, end, dxfattribs={"layer": layer})
+        modelspace.add_line(
+            (start[0] + offset[0], start[1] + offset[1]),
+            (end[0] + offset[0], end[1] + offset[1]),
+            dxfattribs={"layer": layer},
+        )
+
+
 def make_dxf(directory: str) -> Path:
     document = ezdxf.new("R2018", setup=True)
     document.units = ezdxf.units.MM
@@ -219,6 +239,36 @@ class DxfToBimProTests(unittest.TestCase):
             [("Planta Baja", 0.0), ("Planta Alta", 2.7), ("Azotea", 5.4)],
         )
 
+    def test_no_level_evidence_uses_one_storey_instead_of_default_three(self):
+        document = ezdxf.new("R2018", setup=True)
+
+        storeys = storeys_from_dxf(document, default_storeys())
+
+        self.assertEqual(
+            [(storey.name, storey.elev) for storey in storeys],
+            [("Planta Baja", 0.0)],
+        )
+        self.assertEqual(storeys[0].source, "SINGLE_LEVEL_ASSUMPTION")
+
+    def test_spatial_floor_labels_split_side_by_side_layouts(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.modelspace().add_text(
+            "PLANTA BAJA", dxfattribs={"insert": (0, 0)},
+        )
+        document.modelspace().add_text(
+            "PLANTA ALTA", dxfattribs={"insert": (20, 0)},
+        )
+
+        storeys = storeys_from_dxf(document)
+        markers = _floor_markers(document, 1.0, storeys)
+
+        self.assertEqual(
+            [storey.name for storey in storeys],
+            ["Planta Baja", "Planta Alta"],
+        )
+        self.assertEqual({marker[2].name for marker in markers}, {"Planta Baja", "Planta Alta"})
+        self.assertEqual(storeys[1].source, "TEXT_LABEL_HEIGHT_ASSUMPTION")
+
     def test_ifc_places_absolute_upper_floor_geometry_at_declared_elevation(self):
         storeys = [
             Storey("Planta Baja", 0.0, 2.7),
@@ -276,6 +326,10 @@ class DxfToBimProTests(unittest.TestCase):
             (1000, 0), (2500, 0),
             dxfattribs={"layer": "A-WALL"},
         )
+        document.modelspace().add_line(
+            (1000, 120), (2500, 120),
+            dxfattribs={"layer": "A-WALL"},
+        )
 
         records = extract_meshes(document, DEFAULT_RULES, default_storeys())
 
@@ -330,6 +384,9 @@ class DxfToBimProTests(unittest.TestCase):
         document.modelspace().add_line(
             (0, 0), (5000, 0), dxfattribs={"layer": "A-MUROS"}
         )
+        document.modelspace().add_line(
+            (0, 120), (5000, 120), dxfattribs={"layer": "A-MUROS"}
+        )
 
         records = extract_meshes(document, DEFAULT_RULES, default_storeys())
 
@@ -338,7 +395,7 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(wall.category, "Muros")
         self.assertAlmostEqual(max(point[0] for point in wall.verts) - min(point[0] for point in wall.verts), 5.0)
         self.assertAlmostEqual(max(point[1] for point in wall.verts) - min(point[1] for point in wall.verts), 0.12)
-        self.assertAlmostEqual(max(point[2] for point in wall.verts) - min(point[2] for point in wall.verts), 2.7)
+        self.assertAlmostEqual(max(point[2] for point in wall.verts) - min(point[2] for point in wall.verts), 3.0)
 
     def test_mesh_geometry_accepts_numpy_array_vertices(self):
         entity = SimpleNamespace(
@@ -384,6 +441,9 @@ class DxfToBimProTests(unittest.TestCase):
         document.units = ezdxf.units.MM
         document.modelspace().add_line(
             (0, 0), (12, 0), dxfattribs={"layer": "A-MUROS"}
+        )
+        document.modelspace().add_line(
+            (0, 0.12), (12, 0.12), dxfattribs={"layer": "A-MUROS"}
         )
 
         records = extract_meshes(document, DEFAULT_RULES, default_storeys(), "m")
@@ -631,14 +691,9 @@ class DxfToBimProTests(unittest.TestCase):
         modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2500, 5000)})
         modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (17500, 5000)})
 
-        def add_rectangle(x, y, layer):
-            corners = [(x, y), (x + 5000, y), (x + 5000, y + 4000), (x, y + 4000)]
-            for index, start in enumerate(corners):
-                modelspace.add_line(start, corners[(index + 1) % len(corners)], dxfattribs={"layer": layer})
-
-        add_rectangle(0, 0, "A-MUROS")
-        add_rectangle(15000, 0, "A-MUROS")
-        add_rectangle(30000, 0, "A-MUROS")
+        add_rectangle_wall_pairs(modelspace, 0, 0, 5000, 4000)
+        add_rectangle_wall_pairs(modelspace, 15000, 0, 5000, 4000)
+        add_rectangle_wall_pairs(modelspace, 30000, 0, 5000, 4000)
         modelspace.add_line((1000, 2000), (1300, 2200), dxfattribs={"layer": "A-JARDINERIA"})
         modelspace.add_lwpolyline(
             [(31000, 1000), (31500, 1000), (31500, 1500), (31000, 1500)],
@@ -712,13 +767,8 @@ class DxfToBimProTests(unittest.TestCase):
         modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2500, 5000)})
         modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (17500, 5000)})
 
-        def add_rectangle_walls(x):
-            corners = [(x, 0), (x + 5000, 0), (x + 5000, 4000), (x, 4000)]
-            for index, start in enumerate(corners):
-                modelspace.add_line(start, corners[(index + 1) % len(corners)], dxfattribs={"layer": "A-MUROS"})
-
-        add_rectangle_walls(0)
-        add_rectangle_walls(15000)
+        add_rectangle_wall_pairs(modelspace, 0, 0, 5000, 4000)
+        add_rectangle_wall_pairs(modelspace, 15000, 0, 5000, 4000)
         modelspace.add_lwpolyline(
             [(0, 1500), (100, 1500), (100, 2400), (0, 2400)],
             close=True,
@@ -736,6 +786,12 @@ class DxfToBimProTests(unittest.TestCase):
         windows = [record for record in records if record.category == "Ventanas"]
         self.assertEqual(len(windows), 1)
         self.assertEqual(stats["unattached_windows_excluded"], 1)
+        self.assertEqual(stats["wall_openings_detected_count"], 2)
+        self.assertTrue(stats["unattached_windows_excluded_records"][0]["handle"])
+        self.assertEqual(
+            stats["unattached_windows_excluded_records"][0]["reason"],
+            "WINDOW_NOT_ATTACHED_TO_WALL",
+        )
 
     def test_merges_window_geometry_from_each_insert(self):
         document = ezdxf.new("R2018", setup=True)
@@ -751,11 +807,9 @@ class DxfToBimProTests(unittest.TestCase):
         modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (2500, 5000)})
         modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (17500, 5000)})
         for x in (0, 15000):
-            corners = [(x, 0), (x + 5000, 0), (x + 5000, 4000), (x, 4000)]
-            for index, start in enumerate(corners):
-                modelspace.add_line(start, corners[(index + 1) % len(corners)], dxfattribs={"layer": "A-MUROS"})
+            add_rectangle_wall_pairs(modelspace, x, 0, 5000, 4000)
         insert = modelspace.add_blockref(
-            "puerta 0.90", (-450, 1500), dxfattribs={"layer": "A-PUERTASVENTANAS"},
+            "puerta 0.90", (1050, 20), dxfattribs={"layer": "A-PUERTASVENTANAS"},
         )
 
         records = extract_meshes(document, DEFAULT_RULES, default_storeys())
@@ -782,8 +836,10 @@ class DxfToBimProTests(unittest.TestCase):
 
         modelspace = document.modelspace()
         modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (0, 0)})
-        modelspace.add_line((2.075, 0.0), (2.075, 1.0), dxfattribs={"layer": "A-MUROS"})
-        modelspace.add_line((2.075, 1.9), (2.075, 3.0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((-0.5, -0.06), (1.5, -0.06), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((-0.5, 0.06), (1.5, 0.06), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((2.015, 0.0), (2.015, 3.0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((2.135, 0.0), (2.135, 3.0), dxfattribs={"layer": "A-MUROS"})
         modelspace.add_lwpolyline(
             [(2.0, 1.0), (2.05, 1.0), (2.05, 1.9), (2.0, 1.9)],
             close=True,
@@ -826,7 +882,7 @@ class DxfToBimProTests(unittest.TestCase):
             "MIXED_LAYER_WINDOW_SYMBOL:entities=7",
             window.psets["BIMPro_Source"]["ClassificationEvidence"],
         )
-        self.assertEqual(window.psets["BIMPro_Window"]["WallGap_m"], 0.0)
+        self.assertEqual(window.psets["BIMPro_Window"]["WallGap_m"], 0.05)
         self.assertEqual(window.psets["BIMPro_Window"]["Width_m"], 0.9)
         self.assertEqual(window.psets["BIMPro_Window"]["SillHeight_m"], 0.9)
         self.assertEqual(window.psets["BIMPro_Window"]["Height_m"], 1.2)
@@ -847,6 +903,7 @@ class DxfToBimProTests(unittest.TestCase):
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
         modelspace.add_line((0.0, 0.05), (5.0, 0.05), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0.0, 0.17), (5.0, 0.17), dxfattribs={"layer": "A-MUROS"})
         modelspace.add_lwpolyline(
             [(2.0, 0.0), (3.0, 0.0), (3.0, 0.2), (2.0, 0.2)],
             close=True,
@@ -881,6 +938,10 @@ class DxfToBimProTests(unittest.TestCase):
         modelspace.add_line((3.6, 0.9), (3.6, 1.1), dxfattribs={"layer": layer})
         modelspace.add_line((2.05, 0.96), (3.35, 0.96), dxfattribs={"layer": layer})
         modelspace.add_line((2.25, 1.04), (3.55, 1.04), dxfattribs={"layer": layer})
+        modelspace.add_line((-0.5, -0.06), (1.5, -0.06), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((-0.5, 0.06), (1.5, 0.06), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((1.5, 0.94), (4.1, 0.94), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((1.5, 1.06), (4.1, 1.06), dxfattribs={"layer": "A-MUROS"})
         stats = {}
 
         records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
@@ -926,6 +987,133 @@ class DxfToBimProTests(unittest.TestCase):
             "SEGMENTED",
         )
 
+    def test_pairs_parallel_2d_wall_lines_into_measured_wall(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_line((0, 0), (5, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0, 0.2), (5, 0.2), dxfattribs={"layer": "A-MUROS"})
+        stats = {}
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), "m", stats,
+        )
+
+        walls = [record for record in records if record.ifc_class == "IfcWall"]
+        self.assertEqual(len(walls), 1)
+        self.assertAlmostEqual(
+            walls[0].psets["BIMPro_Wall"]["Thickness_m"],
+            0.2,
+        )
+        self.assertAlmostEqual(
+            walls[0].psets["BIMPro_Wall"]["CenterlineLength_m"],
+            5.0,
+        )
+        self.assertEqual(stats["paired_2d_wall_count"], 1)
+        self.assertEqual(stats["unpaired_2d_wall_lines"], [])
+
+    def test_excludes_unpaired_2d_wall_line_with_review_reason(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        document.modelspace().add_line(
+            (0, 0), (5, 0), dxfattribs={"layer": "A-MUROS"},
+        )
+        stats = {}
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), "m", stats,
+        )
+
+        self.assertFalse(any(record.ifc_class == "IfcWall" for record in records))
+        self.assertEqual(len(stats["unpaired_2d_wall_lines"]), 1)
+        self.assertEqual(
+            stats["excluded_entity_reason_counts"]["UNPAIRED_2D_WALL_LINE"],
+            1,
+        )
+
+    def test_closed_2d_wall_plan_infers_centerlines_and_cuts_openings(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (0.5, 4.3)})
+        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
+        for index, start in enumerate(corners):
+            modelspace.add_line(
+                start,
+                corners[(index + 1) % len(corners)],
+                dxfattribs={"layer": "A-MUROS"},
+            )
+        modelspace.add_line((3, 0), (3, 4), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_lwpolyline(
+            [(1.5, 0), (2.5, 0), (2.5, 0.08), (1.5, 0.08)],
+            close=True,
+            dxfattribs={"layer": "A-VENTANAS"},
+        )
+        modelspace.add_lwpolyline(
+            [(4.0, 0), (4.9, 0), (4.9, 0.08), (4.0, 0.08)],
+            close=True,
+            dxfattribs={"layer": "A-PUERTAS"},
+        )
+        stats = {}
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), stats=stats,
+        )
+
+        self.assertEqual(stats["assumed_2d_wall_count"], 5)
+        self.assertEqual(stats["wall_openings_cut_count"], 2)
+        self.assertEqual(stats["wall_openings_unapplied"], [])
+        self.assertEqual(
+            sum(record.ifc_class == "IfcWall" for record in records),
+            stats["assumed_2d_wall_count"] - 1
+            + stats["wall_openings_generated_segment_count"],
+        )
+        self.assertTrue(all(
+            record.psets["BIMPro_Wall"]["ThicknessSource"] == "DEFAULT_ASSUMPTION"
+            for record in records if record.ifc_class == "IfcWall"
+        ))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "closed-2d-plan.ifc"
+            build_ifc(
+                records,
+                storeys_from_dxf(document, default_storeys()),
+                "Closed 2D plan",
+                "Test",
+                "Test",
+                str(output),
+                twin=False,
+            )
+            model = ifcopenshell.open(str(output))
+        self.assertEqual(len(model.by_type("IfcOpeningElement")), 2)
+        self.assertEqual(len(model.by_type("IfcRelVoidsElement")), 2)
+        self.assertEqual(len(model.by_type("IfcRelFillsElement")), 2)
+
+    def test_closed_2d_wall_network_handles_shared_edges_without_duplicates(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        rooms = [
+            [(0, 0), (3, 0), (3, 4), (0, 4)],
+            [(3, 0), (6, 0), (6, 4), (3, 4)],
+        ]
+        for corners in rooms:
+            for index, start in enumerate(corners):
+                modelspace.add_line(
+                    start,
+                    corners[(index + 1) % len(corners)],
+                    dxfattribs={"layer": "A-MUROS"},
+                )
+        stats = {}
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), "m", stats,
+        )
+
+        walls = [record for record in records if record.ifc_class == "IfcWall"]
+        self.assertEqual(stats["assumed_2d_wall_count"], 7)
+        self.assertEqual(len(walls), 7)
+        self.assertEqual(len(stats["assumed_2d_wall_handles"]), 8)
+
     def test_assumes_opening_to_wall_association_only_within_sixty_centimeters(self):
         records = make_opening_wall_records(window_center_y=0.45)
         stats = {}
@@ -948,13 +1136,9 @@ class DxfToBimProTests(unittest.TestCase):
         stats = {}
 
         result = _segment_walls_for_openings(records, stats)
-        opening = next(record for record in result if record.ifc_class == "IfcWindow")
 
         self.assertEqual(stats["wall_openings_cut_count"], 0)
-        self.assertEqual(
-            opening.psets["BIMPro_Opening"]["WallCutStatus"],
-            "NO_COMPATIBLE_WALL",
-        )
+        self.assertFalse(any(record.ifc_class == "IfcWindow" for record in result))
         self.assertEqual(
             stats["wall_openings_unapplied"][0]["reason"],
             "NO_COMPATIBLE_WALL",
@@ -965,6 +1149,7 @@ class DxfToBimProTests(unittest.TestCase):
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
         modelspace.add_line((0, 0), (5, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0, 0.12), (5, 0.12), dxfattribs={"layer": "A-MUROS"})
         modelspace.add_lwpolyline(
             [(2.0, 0), (3.0, 0), (3.0, 0.08), (2.0, 0.08)],
             close=True,
@@ -1033,10 +1218,10 @@ class DxfToBimProTests(unittest.TestCase):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
-        modelspace.add_line((0.15, 0.0), (1.5, 0.0), dxfattribs={"layer": "A-MUROS"})
-        modelspace.add_line((3.0, 0.0), (5.0, 0.0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0.0, 0.0), (5.0, 0.0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0.0, 0.12), (5.0, 0.12), dxfattribs={"layer": "A-MUROS"})
         modelspace.add_lwpolyline(
-            [(1.2, -0.02), (2.8, -0.02), (2.8, 0.02), (1.2, 0.02)],
+            [(1.2, 0.04), (2.8, 0.04), (2.8, 0.08), (1.2, 0.08)],
             close=True,
             dxfattribs={"layer": "A-PUERTAS"},
         )
@@ -1049,8 +1234,10 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(door.psets["BIMPro_Opening"]["WallCutStatus"], "SEGMENTED")
         walls = [record for record in records if record.ifc_class == "IfcWall"]
         self.assertFalse(any(
-            min(point[0] for point in wall.verts) < 1.5
-            and max(point[0] for point in wall.verts) > 1.2
+            min(
+                max(point[0] for point in wall.verts),
+                2.8,
+            ) - max(min(point[0] for point in wall.verts), 1.2) > 0.01
             and min(point[2] for point in wall.verts) < 1.0
             and max(point[2] for point in wall.verts) > 1.0
             for wall in walls
@@ -1179,6 +1366,12 @@ class DxfToBimProTests(unittest.TestCase):
     def test_builds_ifc_spiral_stair_from_named_dxf_block(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.MM
+        document.modelspace().add_text(
+            "PLANTA BAJA", dxfattribs={"insert": (5000, 7000)},
+        )
+        document.modelspace().add_text(
+            "PLANTA ALTA", dxfattribs={"insert": (15000, 7000)},
+        )
         block = document.blocks.new("ESCALERA_CARACOL")
         block.add_circle((0, 0), 1000, dxfattribs={"layer": "0"})
         document.modelspace().add_blockref(
@@ -1238,7 +1431,7 @@ class DxfToBimProTests(unittest.TestCase):
         furniture = next(record for record in records if record.category == "Mobiliario")
         self.assertAlmostEqual(max(point[2] for point in furniture.verts), 0.85)
 
-    def test_rejects_missing_dxf_units(self):
+    def test_missing_dxf_units_uses_meter_fallback_for_review(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = 0
         document.modelspace().add_lwpolyline(
@@ -1247,8 +1440,13 @@ class DxfToBimProTests(unittest.TestCase):
             dxfattribs={"layer": "A-MUROS"},
         )
 
-        with self.assertRaisesRegex(ValueError, "unidades compatibles"):
-            unit_scale_to_meters(document)
+        self.assertEqual(unit_scale_to_meters(document), 1.0)
+
+    def test_centimetre_and_inch_unit_overrides_are_supported(self):
+        document = ezdxf.new("R2018", setup=True)
+
+        self.assertAlmostEqual(unit_scale_to_meters(document, "cm"), 0.01)
+        self.assertAlmostEqual(unit_scale_to_meters(document, "in"), 0.0254)
 
     def test_converts_ellipse_layer_geometry(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1313,13 +1511,8 @@ class DxfToBimProTests(unittest.TestCase):
             self.assertGreater(len(model.by_type("IfcSensor")), 0)
             self.assertEqual(len(result["sensors"]), len(result["spaces"]) * 3)
             mep_systems = model.by_type("IfcDistributionSystem")
-            self.assertEqual(len(mep_systems), 5)
-            self.assertEqual(len(result["mep_system_proposals"]), 5)
-            for system in mep_systems:
-                proposal = ifcopenshell.util.element.get_psets(system)["Pset_BIMPro_ConceptualSystem"]
-                self.assertEqual(proposal["Status"], "CONCEPTUAL_PENDING_REVIEW")
-                self.assertFalse(proposal["ControlReady"])
-                self.assertFalse(system.IsGroupedBy)
+            self.assertEqual(len(mep_systems), 0)
+            self.assertEqual(result["mep_system_proposals"], [])
             wall = model.by_type("IfcWall")[0]
             body_item = wall.Representation.Representations[0].Items[0]
             style_item = next(item for item in model.by_type("IfcStyledItem") if item.Item == body_item)
@@ -1501,8 +1694,8 @@ class DxfToBimProTests(unittest.TestCase):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.MM
         modelspace = document.modelspace()
-        modelspace.add_line((0, 0), (11000, 0), dxfattribs={"layer": "A-WALL"})
-        modelspace.add_line((0, 0), (0, 9000), dxfattribs={"layer": "A-WALL"})
+        modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (5500, 5000)})
+        modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (20500, 5000)})
         paper = document.paperspace()
         paper.add_text("Generic two-storey house")
         paper.add_text("11000")
@@ -1743,7 +1936,9 @@ class DxfToBimProTests(unittest.TestCase):
         modelspace.add_text("PLANTA BAJA", dxfattribs={"insert": (0, 1000)})
         modelspace.add_text("PLANTA ALTA", dxfattribs={"insert": (20000, 1000)})
         modelspace.add_line((0, 0), (5000, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0, 120), (5000, 120), dxfattribs={"layer": "A-MUROS"})
         modelspace.add_line((20000, 0), (25000, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((20000, 120), (25000, 120), dxfattribs={"layer": "A-MUROS"})
         storeys = default_storeys()
         records = extract_meshes(document, DEFAULT_RULES, storeys)
         geo, _ = build_viewer_payload(records, storeys, [], "Two floors")
@@ -1758,13 +1953,13 @@ class DxfToBimProTests(unittest.TestCase):
         upper = decode_points("Planta Alta")
         self.assertAlmostEqual(min(point[1] for point in lower), 0.0)
         self.assertAlmostEqual(min(point[1] for point in upper), 3.0)
-        self.assertAlmostEqual(max(point[1] for point in lower), 2.7, places=2)
-        self.assertAlmostEqual(max(point[1] for point in upper), 5.7, places=2)
+        self.assertAlmostEqual(max(point[1] for point in lower), 3.0, places=2)
+        self.assertAlmostEqual(max(point[1] for point in upper), 6.0, places=2)
         self.assertAlmostEqual(
             (min(point[0] for point in lower) + max(point[0] for point in lower)) / 2,
             (min(point[0] for point in upper) + max(point[0] for point in upper)) / 2,
         )
-        self.assertLess(max(abs(point[2]) for point in lower + upper), 0.1)
+        self.assertLess(max(abs(point[2]) for point in lower + upper), 0.13)
 
 
 if __name__ == "__main__":

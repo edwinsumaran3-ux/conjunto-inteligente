@@ -24,6 +24,7 @@ from dxf_to_bim_pro import (
     build_ifc,
     build_viewer_payload,
     default_storeys,
+    embed_conversion_review,
     extract_meshes,
     render_viewer_html,
     storeys_from_dxf,
@@ -33,7 +34,24 @@ from dxf_to_bim_pro import (
 from dxf_preflight import analyze_dxf_document, validate_unit_selection
 from dxf_to_ifc import convert_dxf_to_ifc
 from sanitation_assessment import build_sanitation_assessment
-from conversion_review import create_human_approval
+from conversion_review import (
+    add_finding,
+    build_markdown_report,
+    build_report,
+    create_human_approval,
+    evaluate_gate,
+    new_review,
+    review_ifc_file,
+    review_geometry,
+    review_invented_elements,
+    review_levels,
+    review_openings,
+    review_preflight,
+    review_scale,
+    review_walls,
+    sign_report,
+    verify_report_signature,
+)
 
 try:
     import resource
@@ -42,6 +60,9 @@ except ImportError:
 
 MAX_INPUT_BYTES = 25 * 1024 * 1024
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
+MAX_APPROVAL_BYTES = MAX_OUTPUT_BYTES + MAX_INPUT_BYTES
+MAX_REPORT_BYTES = 10 * 1024 * 1024
+MAX_VIEWER_BYTES = 20 * 1024 * 1024
 MAX_DXF_BYTES = 100 * 1024 * 1024
 CONVERSION_TIMEOUT_SECONDS = 90
 DWG2DXF = os.getenv("DWG2DXF_BIN", "/usr/local/bin/dwg2dxf")
@@ -60,6 +81,49 @@ def _looks_like_dxf(content: bytes) -> bool:
 def _warning_count(stderr_path: Path) -> int:
     with stderr_path.open("rb") as stderr:
         return sum(1 for line in stderr if line.lstrip().startswith(b"Warning:"))
+
+
+def _approver_identity(token: str) -> str | None:
+    if not token:
+        return None
+    raw_mapping = os.getenv("CAD_APPROVER_TOKENS_JSON", "")
+    if not raw_mapping:
+        raise RuntimeError("CAD_APPROVER_TOKENS_JSON no está configurado.")
+    try:
+        mapping = json.loads(raw_mapping)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("CAD_APPROVER_TOKENS_JSON no contiene JSON válido.") from exc
+    if not isinstance(mapping, dict) or not mapping:
+        raise RuntimeError("CAD_APPROVER_TOKENS_JSON debe mapear tokens individuales a nombres.")
+    for known_token, name in mapping.items():
+        if (
+            not isinstance(known_token, str)
+            or not known_token.strip()
+            or not isinstance(name, str)
+            or not name.strip()
+        ):
+            raise RuntimeError("La lista de aprobadores configurada no es válida.")
+        if hmac.compare_digest(token, known_token):
+            return name.strip()
+    return None
+
+
+def _approval_store_path() -> Path:
+    raw_path = os.getenv("CAD_APPROVAL_STORE", "")
+    if not raw_path:
+        raise RuntimeError("CAD_APPROVAL_STORE no está configurado.")
+    configured = Path(raw_path)
+    if not configured.is_absolute():
+        raise RuntimeError("CAD_APPROVAL_STORE debe ser una ruta absoluta del volumen persistente.")
+    resolved = configured.resolve()
+    temporary_root = Path(tempfile.gettempdir()).resolve()
+    try:
+        common_root = Path(os.path.commonpath((str(resolved), str(temporary_root))))
+    except ValueError:
+        common_root = None
+    if common_root == temporary_root or resolved == Path(resolved.anchor):
+        raise RuntimeError("CAD_APPROVAL_STORE no puede apuntar a almacenamiento temporal o a la raíz.")
+    return resolved
 
 
 def _limit_child_resources() -> None:
@@ -81,6 +145,16 @@ class Handler(BaseHTTPRequestHandler):
         body = message.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def _reply_json(self, status: int, value: dict) -> None:
+        body = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -112,38 +186,184 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(400, "empty input")
             return
         if self.path == "/approve":
+            if content_length > MAX_APPROVAL_BYTES:
+                self._reply(413, "approval bundle exceeds limit")
+                return
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/zip":
+                self._reply(415, "approval requires the original conversion ZIP bundle")
+                return
+            try:
+                approver = _approver_identity(
+                    self.headers.get("X-Approver-Token", ""),
+                )
+                approval_dir = _approval_store_path()
+            except RuntimeError as exc:
+                logging.error("Human approval is not configured: %s", exc)
+                self._reply(503, "Human approval is not configured for persistent storage and named approvers.")
+                return
+            if approver is None:
+                self._reply(403, "approver token is not authorized")
+                return
             content = self.rfile.read(content_length)
-            try:
-                request_data = json.loads(content.decode("utf-8"))
-                who = str(request_data["who"]).strip()
-                report_version = str(request_data["report_version"])
-                ifc_sha256 = str(request_data["ifc_sha256"]).lower()
-                ifc_path = str(request_data["ifc_path"])
-            except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
-                self._reply(400, "invalid approval payload")
+            if len(content) != content_length:
+                self._reply(400, "incomplete approval bundle")
                 return
             try:
-                actual_hash = hashlib.sha256(Path(ifc_path).read_bytes()).hexdigest()
-            except OSError:
-                self._reply(404, "approved IFC not found")
+                with zipfile.ZipFile(io.BytesIO(content)) as bundle:
+                    entries = bundle.infolist()
+                    names = [entry.filename for entry in entries]
+                    allowed_names = {
+                        "model.ifc", "viewer.html", "report.json", "report.md",
+                        "approval.json",
+                    }
+                    if (
+                        len(names) != len(set(names))
+                        or not {"model.ifc", "report.json", "approval.json"} <= set(names)
+                        or any(name not in allowed_names for name in names)
+                        or any(entry.flag_bits & 1 for entry in entries)
+                    ):
+                        self._reply(400, "invalid approval bundle contents")
+                        return
+                    model_info = bundle.getinfo("model.ifc")
+                    report_info = bundle.getinfo("report.json")
+                    if (
+                        not 0 < model_info.file_size <= MAX_OUTPUT_BYTES
+                        or not 0 < report_info.file_size <= MAX_REPORT_BYTES
+                        or any(
+                            entry.file_size < 0
+                            or (
+                                entry.filename == "viewer.html"
+                                and entry.file_size > MAX_VIEWER_BYTES
+                            )
+                            for entry in entries
+                        )
+                        or sum(entry.file_size for entry in entries)
+                        > MAX_OUTPUT_BYTES + MAX_REPORT_BYTES + MAX_VIEWER_BYTES
+                    ):
+                        self._reply(413, "approval bundle content exceeds size limits")
+                        return
+                    ifc_content = bundle.read("model.ifc")
+                    report_content = bundle.read("report.json")
+                    approval_content = bundle.read("approval.json")
+            except (zipfile.BadZipFile, KeyError, OSError, RuntimeError):
+                self._reply(400, "approval bundle is not a valid conversion ZIP")
                 return
-            if actual_hash != ifc_sha256:
-                self._reply(409, "El hash del IFC no coincide con el archivo aprobado.")
+            try:
+                report = json.loads(report_content.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._reply(400, "conversion report is not valid UTF-8 JSON")
                 return
-            approval_dir = Path(os.getenv("CAD_APPROVAL_STORE", "/tmp/cad-approvals"))
-            approval_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                approval_request = json.loads(approval_content.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._reply(400, "approval decisions are not valid UTF-8 JSON")
+                return
+            if not isinstance(approval_request, dict):
+                self._reply(400, "approval decisions must be a JSON object")
+                return
+            if not isinstance(report, dict) or not verify_report_signature(report, TOKEN):
+                self._reply(403, "conversion report signature is invalid")
+                return
+            conversion_report = report.get("conversion_review")
+            if not isinstance(conversion_report, dict):
+                self._reply(400, "conversion report is missing its review record")
+                return
+            actual_hash = hashlib.sha256(ifc_content).hexdigest()
+            if conversion_report.get("ifc_sha256") != actual_hash:
+                self._reply(409, "El hash del IFC no coincide con el informe firmado.")
+                return
+            report_hash = hashlib.sha256(report_content).hexdigest()
+            report_version = conversion_report.get("header", {}).get("converter_version")
+            if (
+                approval_request.get("ifc_sha256") != actual_hash
+                or approval_request.get("report_sha256") != report_hash
+                or approval_request.get("report_version") != report_version
+            ):
+                self._reply(409, "Las decisiones no corresponden a este IFC y su informe.")
+                return
+            gate_data = conversion_report.get("gate", {})
+            verifications = conversion_report.get("verifications", {})
+            findings = conversion_report.get("findings", [])
+            if (
+                not isinstance(gate_data, dict)
+                or not isinstance(verifications, dict)
+                or not isinstance(findings, list)
+                or any(not isinstance(finding, dict) for finding in findings)
+            ):
+                self._reply(400, "conversion review structure is invalid")
+                return
+            pending_findings = [
+                finding for finding in findings
+                if finding.get("final_status") == "PENDIENTE"
+            ]
+            pending_ids = {
+                finding.get("id") for finding in pending_findings
+                if isinstance(finding.get("id"), str) and finding.get("id")
+            }
+            decisions = approval_request.get("decisions")
+            if not isinstance(decisions, list):
+                self._reply(400, "approval decisions must be a list")
+                return
+            decision_ids = set()
+            for decision in decisions:
+                if (
+                    not isinstance(decision, dict)
+                    or decision.get("decision") != "ACCEPT_AS_IS"
+                    or not isinstance(decision.get("finding_id"), str)
+                    or not isinstance(decision.get("justification"), str)
+                    or not decision["justification"].strip()
+                    or len(decision["justification"]) > 2000
+                ):
+                    self._reply(400, "each decision needs a finding id and justification")
+                    return
+                finding_id = decision["finding_id"]
+                if finding_id in decision_ids or finding_id not in pending_ids:
+                    self._reply(409, "approval decisions contain duplicate or unknown findings")
+                    return
+                decision_ids.add(finding_id)
+            if (
+                gate_data.get("state") == "BLOQUEADO"
+                or gate_data.get("pending_findings") != len(pending_ids)
+                or decision_ids != pending_ids
+                or any(
+                    finding.get("severity") == "BLOQUEANTE"
+                    for finding in pending_findings
+                )
+                or not verifications
+                or any(status != "pass" for status in verifications.values())
+            ):
+                self._reply(409, "El IFC tiene bloqueos o verificaciones sin aprobar.")
+                return
+            if not isinstance(report_version, str) or not report_version:
+                self._reply(400, "conversion report version is missing")
+                return
             approval_path = approval_dir / f"{actual_hash}.approval.json"
-            approval = create_human_approval(
-                str(approval_path), who, report_version, ifc_path,
-            )
-            payload = json.dumps(approval, ensure_ascii=False).encode("utf-8")
-            self.send_response(201)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(payload)
-            self.close_connection = True
+            try:
+                approval = create_human_approval(
+                    str(approval_path),
+                    approver,
+                    report_version,
+                    ifc_content,
+                    report_hash,
+                    decisions,
+                )
+            except OSError as exc:
+                logging.error("Unable to persist human approval: %s", exc)
+                self._reply(500, "human approval could not be persisted")
+                return
+            approval_review = {
+                "source": conversion_report["header"],
+                "findings": conversion_report["findings"],
+                "verifications": conversion_report["verifications"],
+                "ifc_sha256": actual_hash,
+                "report_sha256": report_hash,
+                "approval": approval,
+            }
+            response = {
+                **approval,
+                "quality_gate": evaluate_gate(approval_review),
+            }
+            self._reply_json(201, response)
             return
         limit = MAX_DXF_BYTES if self.path in {"/convert-ifc", "/convert-ifc-pro", "/preflight"} else MAX_INPUT_BYTES
         if content_length > limit:
@@ -200,14 +420,24 @@ class Handler(BaseHTTPRequestHandler):
                         self._reply(400, "invalid unit selection mode")
                         return
                     preflight_report = analyze_dxf_document(document, source_filename, content)
-                    storeys = storeys_from_dxf(document, storeys)
                     try:
-                        validate_unit_selection(
+                        unit_override = validate_unit_selection(
                             preflight_report, unit_override, unit_selection_mode,
                         )
                     except ValueError as exc:
                         self._reply(409, str(exc))
                         return
+                    conversion_review = new_review(content, source_filename)
+                    review_preflight(preflight_report, conversion_review)
+                    scale_decision = review_scale(
+                        document,
+                        conversion_review,
+                        preflight_report,
+                        unit_override,
+                        unit_selection_mode,
+                    )
+                    unit_override = scale_decision["unit_override"]
+                    storeys = storeys_from_dxf(document, storeys)
                     conversion_stats = {}
                     records = extract_meshes(
                         document,
@@ -221,8 +451,32 @@ class Handler(BaseHTTPRequestHandler):
                         auto_completion=auto_completion,
                     )
                     if not records:
-                        self._reply(422, "No se encontró geometría BIM compatible.")
+                        conversion_review["blocked"] = True
+                        conversion_review["summary"]["entities_read"] = len(document.modelspace())
+                        add_finding(
+                            conversion_review,
+                            "CONVERSION-BLOCKED-001",
+                            "conversion",
+                            "BLOQUEANTE",
+                            {"entity": "modelspace", "layer": None, "handle": None},
+                            "No se encontró geometría BIM compatible para producir el IFC.",
+                            {"entities_read": len(document.modelspace())},
+                            "SIN_ACCION",
+                            None,
+                            None,
+                            "PENDIENTE",
+                        )
+                        self._reply_json(422, build_report(conversion_review))
                         return
+                    conversion_review["summary"] = {
+                        "entities_read": len(document.modelspace()),
+                        "elements_created": len(records),
+                    }
+                    review_geometry(conversion_stats, conversion_review)
+                    review_walls(document, records, conversion_review, conversion_stats)
+                    review_openings(records, conversion_stats, conversion_review)
+                    review_levels(storeys, conversion_review)
+                    review_invented_elements(records, conversion_review)
                     output_path = workdir / "pro.ifc"
                     ifc_info = build_ifc(
                         records,
@@ -232,6 +486,19 @@ class Handler(BaseHTTPRequestHandler):
                         "Conjunto Inteligente",
                         str(output_path),
                         twin=True,
+                    )
+                    review_ifc_file(
+                        str(output_path),
+                        conversion_review,
+                        records,
+                        storeys,
+                    )
+                    embed_conversion_review(str(output_path), conversion_review)
+                    review_ifc_file(
+                        str(output_path),
+                        conversion_review,
+                        records,
+                        storeys,
                     )
                     output = output_path.read_bytes()
                     model = ifcopenshell.open(str(output_path))
@@ -261,6 +528,8 @@ class Handler(BaseHTTPRequestHandler):
                             "status": (
                                 "AUTO_SELECTED_FROM_DIMENSION_EVIDENCE"
                                 if unit_selection_mode == "automatic" and unit_override != "header"
+                                else "AUTO_FALLBACK_TO_DECLARED_UNIT"
+                                if unit_selection_mode == "automatic"
                                 else "USER_SELECTED_OVERRIDE"
                                 if unit_selection_mode == "manual" and unit_override != "header"
                                 else "HEADER_USED"
@@ -268,7 +537,12 @@ class Handler(BaseHTTPRequestHandler):
                             "selected_interpretation": unit_override,
                             "factor_to_meters": unit_scale_to_meters(document, unit_override),
                             "selection_mode": unit_selection_mode,
-                            "automatic_selection_applied": unit_selection_mode == "automatic",
+                            "automatic_selection_applied": (
+                                unit_selection_mode == "automatic"
+                                and unit_override != "header"
+                            ),
+                            "evidence_source": scale_decision["source"],
+                            "confidence": scale_decision["confidence"],
                         },
                         "source_entity_count": len(document.modelspace()),
                         "converted_entity_count": len(records),
@@ -298,14 +572,15 @@ class Handler(BaseHTTPRequestHandler):
                         ) == "GENERATED_CONCEPTUAL_REVIEW_REQUIRED"
                         else 0
                     )
+                    review_report = build_report(conversion_review)
+                    report["conversion_review"] = review_report
+                    report["quality"] = review_report["gate"]["state"]
                     report["quality_gate"] = {
-                        "state": "BORRADOR" if pending_count or preflight_report["status"] == "NEEDS_REVIEW" else "LISTO_PARA_REVISION",
-                        "pending_count": pending_count,
+                        **review_report["gate"],
+                        "pending_count": review_report["gate"]["pending_findings"],
                         "opening_association_review_required": conversion_stats.get(
                             "wall_openings_review_required", [],
                         ),
-                        "requires_professional_review": True,
-                        "control_ready": False,
                     }
                     if report["auto_completion"]["status"] == "GENERATED_CONCEPTUAL_REVIEW_REQUIRED":
                         report["warnings"].append(
@@ -446,7 +721,8 @@ class Handler(BaseHTTPRequestHandler):
                         report["warnings"].append(
                             "Hay capas semánticamente ambiguas; sus entidades no confirmadas se excluyeron del IFC."
                         )
-                except (OSError, ValueError, ezdxf.DXFError) as exc:
+                    report["review_hmac"] = sign_report(report, TOKEN)
+                except (OSError, RuntimeError, ValueError, ezdxf.DXFError) as exc:
                     logging.warning("DXF-to-IFC-Pro conversion failed: %s", exc)
                     self._reply(422, "No fue posible generar el IFC Pro.")
                     return
@@ -459,6 +735,10 @@ class Handler(BaseHTTPRequestHandler):
                     bundle.writestr("model.ifc", output)
                     bundle.writestr("viewer.html", viewer_html.encode("utf-8"))
                     bundle.writestr("report.json", report_json)
+                    bundle.writestr(
+                        "report.md",
+                        build_markdown_report(conversion_review).encode("utf-8"),
+                    )
                 payload = archive.getvalue()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
