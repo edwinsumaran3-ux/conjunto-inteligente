@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.7.1"
+APP_VERSION = "2.7.2"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -4220,16 +4220,35 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 "Se conservaron %d elementos de mobiliario/ventanas fuera de la envolvente de muros",
                 detached_count,
             )
-        if len({marker[2].name for marker in floor_markers}) >= 2:
+    wall_storeys = {
+        record.storey for record in recs
+        if record.category == "Muros" and record.storey
+    }
+    if roof_configuration in {
+        "residential-slabs-015",
+        "residential-slabs-015-pitched",
+    }:
+        if len(wall_storeys) >= 2:
             if roof_configuration == "residential-slabs-015":
                 recs = _add_provisional_residential_slabs(recs, storeys, stats)
-            elif roof_configuration == "residential-slabs-015-pitched":
+            else:
                 recs = _add_provisional_residential_slabs(
                     recs, storeys, stats, generate_roof=False,
                 )
                 recs = _add_provisional_pitched_roof(recs, storeys, stats)
-            elif roof_configuration == "pitched":
-                recs = _add_provisional_pitched_roof(recs, storeys, stats)
+        elif stats is not None:
+            stats["inferred_interfloor_slabs"] = {
+                "generated": 0,
+                "items": [],
+                "thickness_m": 0.15,
+                "status": "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS",
+                "wall_storeys": sorted(wall_storeys),
+            }
+    elif (
+        roof_configuration == "pitched"
+        and len({marker[2].name for marker in floor_markers}) >= 2
+    ):
+        recs = _add_provisional_pitched_roof(recs, storeys, stats)
     recs = _exclude_geometry_beyond_house_distance(recs, stats)
     if stats is not None:
         stats["wall_openings_detected_count"] = sum(
