@@ -266,6 +266,37 @@ describe('DashboardApi', () => {
     expect(requests.every(({ options }) => new Headers(options?.headers).get('Authorization') === 'Bearer session-token')).toBe(true);
   });
 
+  it('finds the latest model takeoff and downloads its budget workbook', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        model_version_id: 'model/1',
+        run_id: 'run-1',
+        status: 'completed',
+        costing_status: 'DIAGNOSTIC_PROPOSED',
+        budget_line_count: 70,
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([80, 75, 3, 4]), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const api = new DashboardApi('', 'session-token');
+
+    await expect(api.latestTakeoffRun('model/1')).resolves.toMatchObject({
+      run_id: 'run-1',
+      budget_line_count: 70,
+    });
+    await expect((await api.downloadTakeoffReport('run-1')).arrayBuffer()).resolves.toHaveProperty('byteLength', 4);
+
+    const requests = fetchMock.mock.calls.map(([url, options]) => ({
+      url: new URL(String(url), 'http://localhost'),
+      options,
+    }));
+    expect(requests.map(({ url }) => url.pathname)).toEqual([
+      '/api/v1/digital-twin/takeoffs/models/model%2F1/latest',
+      '/api/v1/digital-twin/takeoffs/runs/run-1/report',
+    ]);
+    expect(requests[1].url.searchParams.get('format')).toBe('xlsx');
+    expect(requests.every(({ options }) => new Headers(options?.headers).get('Authorization') === 'Bearer session-token')).toBe(true);
+  });
+
   it('shows a safe message when the API fails', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify({ error: { code: 'INTERNAL_ERROR', message: 'database password exposed' } }), { status: 500 }),

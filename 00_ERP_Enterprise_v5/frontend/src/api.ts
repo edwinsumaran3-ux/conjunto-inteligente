@@ -157,6 +157,14 @@ export type ConstructionReport = {
   };
 };
 
+export type LatestTakeoffRun = {
+  model_version_id: string;
+  run_id: string | null;
+  status: string | null;
+  costing_status: string | null;
+  budget_line_count: number;
+};
+
 export type TwinAnomaly = {
   anomaly_id: string;
   node_id: string;
@@ -518,6 +526,18 @@ export class DashboardApi {
     if (modelVersionId) params.set('model_version_id', modelVersionId);
     const query = params.size ? `?${params}` : '';
     return this.request(`/api/v1/reports/construction${query}`);
+  }
+
+  latestTakeoffRun(modelVersionId: string): Promise<LatestTakeoffRun> {
+    return this.request(
+      `/api/v1/digital-twin/takeoffs/models/${encodeURIComponent(modelVersionId)}/latest`,
+    );
+  }
+
+  downloadTakeoffReport(runId: string): Promise<Blob> {
+    return this.requestBlob(
+      `/api/v1/digital-twin/takeoffs/runs/${encodeURIComponent(runId)}/report?format=xlsx`,
+    );
   }
 
   downloadConstructionReport(format: 'html' | 'details' | 'xlsx', modelVersionId?: string): Promise<Blob> {
