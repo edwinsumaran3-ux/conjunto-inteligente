@@ -26,6 +26,7 @@ from dxf_to_bim_pro import (
     default_storeys,
     extract_meshes,
     render_viewer_html,
+    storeys_from_dxf,
     unit_scale_to_meters,
     validate_mep_ifc_model,
 )
@@ -199,6 +200,7 @@ class Handler(BaseHTTPRequestHandler):
                         self._reply(400, "invalid unit selection mode")
                         return
                     preflight_report = analyze_dxf_document(document, source_filename, content)
+                    storeys = storeys_from_dxf(document, storeys)
                     try:
                         validate_unit_selection(
                             preflight_report, unit_override, unit_selection_mode,
@@ -287,6 +289,9 @@ class Handler(BaseHTTPRequestHandler):
                         ],
                     }
                     pending_count = len(conversion_stats.get("wall_openings_unapplied", []))
+                    pending_count += len(
+                        conversion_stats.get("wall_openings_review_required", []),
+                    )
                     pending_count += (
                         1 if conversion_stats.get("auto_completion", {}).get(
                             "status"
@@ -296,6 +301,9 @@ class Handler(BaseHTTPRequestHandler):
                     report["quality_gate"] = {
                         "state": "BORRADOR" if pending_count or preflight_report["status"] == "NEEDS_REVIEW" else "LISTO_PARA_REVISION",
                         "pending_count": pending_count,
+                        "opening_association_review_required": conversion_stats.get(
+                            "wall_openings_review_required", [],
+                        ),
                         "requires_professional_review": True,
                         "control_ready": False,
                     }
