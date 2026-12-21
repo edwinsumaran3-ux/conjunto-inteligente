@@ -44,6 +44,7 @@ describe("cliente del API del gemelo", () => {
     const f = mockFetch(200, {
       request_id: "r1",
       status: "analysis-only",
+      integrity_payload: "signed-payload",
       integrity_signature: "signed",
       source: { filename: "plan.dxf", sha256: "a".repeat(64), entity_count: 0, units: "unspecified", warnings: [] },
       agents: [{
@@ -74,6 +75,7 @@ describe("cliente del API del gemelo", () => {
     const analysis = {
       request_id: "r1",
       status: "analysis-only" as const,
+      integrity_payload: "signed-payload",
       integrity_signature: "signed",
       source: { filename: "plan.dxf", sha256: "a".repeat(64), entity_count: 1, units: "metres", warnings: [] },
       agents: [],
@@ -88,7 +90,10 @@ describe("cliente del API del gemelo", () => {
     const [url, init] = f.mock.calls[0];
     expect(url).toBe("http://x/api/v1/digital-twin/bim/conversions/c1/cad-analysis");
     expect(init?.method).toBe("PUT");
-    expect(JSON.parse(String(init?.body))).toEqual(analysis);
+    expect(JSON.parse(String(init?.body))).toEqual({
+      integrity_payload: analysis.integrity_payload,
+      integrity_signature: analysis.integrity_signature,
+    });
     expect(new Headers(init?.headers).get("Content-Type")).toBe("application/json");
   });
   it("solicita la auditoría estructural del IFC seleccionado con su identificador codificado", async () => {

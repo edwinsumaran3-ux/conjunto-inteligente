@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 from app.core.orchestrator import LLMOrchestrator
 from app.core.response_guard import ResponseGuard
@@ -56,6 +58,24 @@ async def test_input_limit_is_enforced():
     o = LLMOrchestrator([Good()], max_input_chars=3)
     with pytest.raises(ValueError):
         await o.generate(system="long", user="input")
+
+
+@pytest.mark.asyncio
+async def test_oversized_provider_output_is_logged_without_output_content(caplog):
+    class Oversized(LLMProvider):
+        name = "oversized"
+
+        async def generate(self, **kwargs):
+            return {"text": "sensitive-output"}
+
+    o = LLMOrchestrator([Oversized()], max_output_chars=4)
+    with caplog.at_level(logging.WARNING, logger="app.core.orchestrator"):
+        with pytest.raises(ProviderError):
+            await o.generate(system="s", user="u")
+
+    assert "reason=output_too_large" in caplog.text
+    assert "output_chars=16" in caplog.text
+    assert "sensitive-output" not in caplog.text
 
 
 def test_unknown_tool_is_denied():

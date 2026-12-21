@@ -1,10 +1,13 @@
 from __future__ import annotations
 import hashlib
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any
 from app.providers.base import LLMProvider
 from app.providers.http import ProviderError
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -69,11 +72,27 @@ class LLMOrchestrator:
                     system=system, user=user, context=context
                 )
                 text = result.get("text") if isinstance(result, dict) else None
-                if (
-                    not isinstance(text, str)
-                    or not text.strip()
-                    or len(text) > self.max_output_chars
-                ):
+                if not isinstance(text, str):
+                    reason = "missing_text"
+                    output_chars = "unknown"
+                elif not text.strip():
+                    reason = "empty_text"
+                    output_chars = len(text)
+                elif len(text) > self.max_output_chars:
+                    reason = "output_too_large"
+                    output_chars = len(text)
+                else:
+                    reason = ""
+                    output_chars = len(text)
+                if reason:
+                    logger.warning(
+                        "LLM provider returned invalid output "
+                        "(provider=%s, reason=%s, output_chars=%s, limit=%s)",
+                        provider.name,
+                        reason,
+                        output_chars,
+                        self.max_output_chars,
+                    )
                     raise ProviderError("invalid provider output")
                 self._success(provider.name)
                 result = {**result, "cache_hit": False, "fallback": bool(errors)}
