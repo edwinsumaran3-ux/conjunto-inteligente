@@ -29,6 +29,7 @@ from dxf_to_bim_pro import (
     stable_guid,
     validate_mep_ifc_model,
     _gable_roof_mesh,
+    _add_provisional_residential_slabs,
     _floor_markers,
     _rule_for_element,
     _storeys_from_level_layers,
@@ -1127,6 +1128,16 @@ class DxfToBimProTests(unittest.TestCase):
                     corners[(index + 1) % len(corners)],
                     dxfattribs={"layer": layer},
                 )
+        modelspace.add_line(
+            (1, 1),
+            (4, 1),
+            dxfattribs={"layer": "A-MUROS-PISO2"},
+        )
+        modelspace.add_line(
+            (1, 1.12),
+            (4, 1.12),
+            dxfattribs={"layer": "A-MUROS-PISO2"},
+        )
         storeys = storeys_from_dxf(document, default_storeys())
         stats = {}
 
@@ -1140,6 +1151,12 @@ class DxfToBimProTests(unittest.TestCase):
         )
 
         slabs = [record for record in records if record.ifc_class == "IfcSlab"]
+        beams = [
+            record for record in records
+            if record.ifc_class == "IfcBeam"
+            and record.psets["BIMPro_Source"]["CapaDXF"]
+            == "INFERRED_INTERFLOOR_SUPPORT_BEAM"
+        ]
         interfloor = next(
             record for record in slabs
             if record.psets["BIMPro_Construction"]["SystemType"]
@@ -1153,6 +1170,22 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(interfloor.storey, "Planta Baja")
         self.assertAlmostEqual(min(point[2] for point in interfloor.verts), 3.2)
         self.assertAlmostEqual(max(point[2] for point in interfloor.verts), 3.35)
+        self.assertGreaterEqual(len(beams), 5)
+        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], len(beams))
+        self.assertTrue(any(
+            abs(beam.center[0] - 2.5) < 0.05
+            and abs(beam.center[1] - 1.06) < 0.05
+            for beam in beams
+        ))
+        for beam in beams:
+            construction = beam.psets["BIMPro_Construction"]
+            self.assertEqual(beam.storey, "Planta Baja")
+            self.assertEqual(construction["SupportedStorey"], "Planta Alta")
+            self.assertEqual(construction["StructuralDesignStatus"], "NOT_DESIGNED")
+            self.assertEqual(
+                construction["ConstructionUse"],
+                "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
+            )
         self.assertTrue(stats["inferred_roof"]["generated"])
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "two-level-layers.ifc"
@@ -1167,6 +1200,73 @@ class DxfToBimProTests(unittest.TestCase):
             )
             model = ifcopenshell.open(str(output))
         self.assertEqual(len(model.by_type("IfcSlab")), 3)
+        self.assertEqual(len(model.by_type("IfcBeam")), len(beams))
+
+    def test_existing_interfloor_beam_prevents_duplicate_inference(self):
+        def wall_record(name, storey, bounds, bottom_z, top_z):
+            x0, y0, x1, y1 = bounds
+            corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            verts = (
+                [(x, y, bottom_z) for x, y in corners]
+                + [(x, y, top_z) for x, y in corners]
+            )
+            return MeshRec(
+                name=name,
+                category="Muros",
+                ifc_class="IfcWall",
+                storey=storey,
+                elev=bottom_z,
+                color=(0.5, 0.5, 0.5, 0.0),
+                verts=verts,
+                tris=[],
+                psets={"BIMPro_Source": {}},
+                handle="",
+            )
+
+        def beam_record():
+            corners = [(0, 0), (6, 0), (6, 0.20), (0, 0.20)]
+            verts = (
+                [(x, y, 2.7) for x, y in corners]
+                + [(x, y, 3.0) for x, y in corners]
+            )
+            return MeshRec(
+                name="Viga DXF",
+                category="Vigas",
+                ifc_class="IfcBeam",
+                storey="Planta Baja",
+                elev=2.7,
+                color=(0.5, 0.5, 0.5, 0.0),
+                verts=verts,
+                tris=[],
+                psets={"BIMPro_Source": {}},
+                handle="",
+            )
+
+        lower_walls = [
+            wall_record("Muro inferior sur", "Planta Baja", (0, 0, 6, 0.12), 0, 3),
+            wall_record("Muro inferior norte", "Planta Baja", (0, 3.88, 6, 4), 0, 3),
+            wall_record("Muro inferior oeste", "Planta Baja", (0, 0.12, 0.12, 3.88), 0, 3),
+            wall_record("Muro inferior este", "Planta Baja", (5.88, 0.12, 6, 3.88), 0, 3),
+        ]
+        records = lower_walls + [
+            wall_record("Muro superior sur", "Planta Alta", (0, 0, 6, 0.12), 3, 6),
+            beam_record(),
+        ]
+        stats = {}
+
+        _add_provisional_residential_slabs(
+            records,
+            [Storey("Planta Baja", 0, 3), Storey("Planta Alta", 3, 6)],
+            stats,
+            generate_roof=False,
+        )
+
+        self.assertEqual(
+            sum(record.ifc_class == "IfcBeam" for record in records),
+            1,
+        )
+        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
+        self.assertEqual(stats["inferred_interfloor_beams"]["skipped_existing"], 1)
 
     def test_reports_when_residential_slabs_cannot_be_inferred_from_one_wall_storey(self):
         document = ezdxf.new("R2018", setup=True)
@@ -1197,6 +1297,10 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(
             stats["inferred_interfloor_slabs"]["wall_storeys"],
             ["Planta Baja"],
+        )
+        self.assertEqual(
+            stats["inferred_interfloor_beams"]["status"],
+            "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS",
         )
         self.assertFalse(any(record.ifc_class == "IfcSlab" for record in records))
 

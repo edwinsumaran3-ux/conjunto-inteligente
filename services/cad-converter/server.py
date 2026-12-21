@@ -716,6 +716,15 @@ class Handler(BaseHTTPRequestHandler):
                                 "Se solicitó generar losas residenciales, pero no se identificaron "
                                 "muros asignados a dos o más plantas; no se inventó una losa entre pisos."
                             )
+                    inferred_beams = conversion_stats.get("inferred_interfloor_beams")
+                    if inferred_beams:
+                        report["inferred_interfloor_beams"] = inferred_beams
+                        if inferred_beams.get("generated"):
+                            report["warnings"].append(
+                                "Se generaron vigas conceptuales bajo los muros de plantas superiores; "
+                                "sus secciones y conexiones no están diseñadas. Requieren revisión "
+                                "estructural profesional y no son aptas para construcción."
+                            )
                     if len({record.storey for record in records}) > 1:
                         report["warnings"].append(
                             "La asignación y alineación de plantas inferidas deben cotejarse con los planos fuente."
