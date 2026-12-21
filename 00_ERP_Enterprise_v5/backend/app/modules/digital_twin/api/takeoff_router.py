@@ -181,6 +181,43 @@ async def create_takeoff_run(
     }
 
 
+@router.get("/models/{model_version_id}/latest")
+async def get_latest_takeoff_run(
+    model_version_id: UUID,
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession = Depends(get_tenant_session),
+):
+    _require_role(auth, _READ_PERMISSION)
+    tenant = UUID(auth.tenant_id)
+    row = (await session.execute(text("""
+        SELECT r.id, r.status, r.costing_status,
+               (SELECT count(*) FROM takeoff_budget_lines b
+                 WHERE b.tenant_id = r.tenant_id AND b.run_id = r.id) AS budget_line_count
+          FROM takeoff_runs r
+         WHERE r.tenant_id = :tenant AND r.model_version_id = :model_version_id
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT 1
+    """), {
+        "tenant": tenant,
+        "model_version_id": model_version_id,
+    })).mappings().first()
+    if not row:
+        return {
+            "model_version_id": str(model_version_id),
+            "run_id": None,
+            "status": None,
+            "costing_status": None,
+            "budget_line_count": 0,
+        }
+    return {
+        "model_version_id": str(model_version_id),
+        "run_id": str(row["id"]),
+        "status": row["status"],
+        "costing_status": row["costing_status"],
+        "budget_line_count": int(row["budget_line_count"]),
+    }
+
+
 @router.get("/runs/{run_id}")
 async def get_takeoff_run(
     run_id: UUID,

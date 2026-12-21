@@ -114,13 +114,31 @@ export function ConstructionReportsModule({ api }: { api: DashboardApi }) {
     setDownloading(format);
     setDownloadError('');
     try {
-      const blob = await api.downloadConstructionReport(format, modelVersionId || undefined);
+      let blob: Blob;
+      let filename: string;
+      if (format === 'xlsx' && modelVersionId) {
+        const takeoff = await api.latestTakeoffRun(modelVersionId);
+        if (!takeoff.run_id) {
+          throw new Error('Este modelo todavía no tiene un takeoff. Abre el módulo BIM, importa el IFC y espera a que termine el cálculo del presupuesto.');
+        }
+        if (takeoff.status !== 'completed' && takeoff.status !== 'completed_with_warnings') {
+          throw new Error(`El takeoff ${takeoff.run_id} sigue en estado ${takeoff.status}; no se descargará un presupuesto vacío.`);
+        }
+        if (takeoff.budget_line_count === 0) {
+          throw new Error(`El takeoff ${takeoff.run_id} no generó partidas de presupuesto. Revisa el ruleset y el resultado del cálculo en el módulo BIM.`);
+        }
+        blob = await api.downloadTakeoffReport(takeoff.run_id);
+        filename = `presupuesto-takeoff-${takeoff.run_id}.xlsx`;
+      } else {
+        blob = await api.downloadConstructionReport(format, modelVersionId || undefined);
+        const extension = format === 'xlsx' ? 'xlsx' : 'html';
+        const prefix = format === 'details' ? 'detalle-construccion' : 'informe-construccion';
+        filename = `${prefix}-${new Date().toISOString().replace(/[:.]/g, '-')}.${extension}`;
+      }
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      const extension = format === 'xlsx' ? 'xlsx' : 'html';
-      const prefix = format === 'details' ? 'detalle-construccion' : 'informe-construccion';
-      anchor.download = `${prefix}-${new Date().toISOString().replace(/[:.]/g, '-')}.${extension}`;
+      anchor.download = filename;
       document.body.append(anchor);
       anchor.click();
       anchor.remove();
@@ -151,7 +169,7 @@ export function ConstructionReportsModule({ api }: { api: DashboardApi }) {
             {downloading === 'details' ? 'Preparando detalle…' : 'Descargar detalle HTML'}
           </button>
           <button className="button button-primary" type="button" onClick={() => void download('xlsx')} disabled={downloading !== null}>
-            {downloading === 'xlsx' ? 'Preparando Excel…' : 'Descargar Excel'}
+            {downloading === 'xlsx' ? 'Preparando Excel…' : modelVersionId ? 'Descargar presupuesto BIM' : 'Descargar Excel del tenant'}
           </button>
         </div>
       </header>
