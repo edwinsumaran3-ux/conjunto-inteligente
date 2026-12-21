@@ -4,10 +4,12 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import ezdxf
 import ifcopenshell
 import ifcopenshell.util.element
+import numpy
 from ifcopenshell.validate import json_logger, validate, validate_guid
 
 from dxf_to_bim_pro import (
@@ -18,6 +20,7 @@ from dxf_to_bim_pro import (
     build_viewer_payload,
     default_storeys,
     extract_meshes,
+    geometry_of,
     mesh_guid,
     render_viewer_html,
     stable_guid,
@@ -228,6 +231,27 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertAlmostEqual(max(point[0] for point in wall.verts) - min(point[0] for point in wall.verts), 5.0)
         self.assertAlmostEqual(max(point[1] for point in wall.verts) - min(point[1] for point in wall.verts), 0.12)
         self.assertAlmostEqual(max(point[2] for point in wall.verts) - min(point[2] for point in wall.verts), 2.7)
+
+    def test_mesh_geometry_accepts_numpy_array_vertices(self):
+        entity = SimpleNamespace(
+            dxftype=lambda: "MESH",
+            vertices=numpy.array([
+                (0.0, 0.0, 0.0),
+                (2.0, 0.0, 0.0),
+                (2.0, 1.0, 0.0),
+                (0.0, 1.0, 0.0),
+            ]),
+            faces=[(0, 1, 2, 3)],
+        )
+
+        vertices, triangles = geometry_of(
+            entity,
+            None,
+            lambda x, y, z: (x, y, z),
+        )
+
+        self.assertEqual(vertices[2], (2.0, 1.0, 0.0))
+        self.assertEqual(triangles, [(0, 1, 2), (0, 2, 3)])
 
     def test_explicit_metre_override_takes_precedence_over_dxf_header(self):
         document = ezdxf.new("R2018", setup=True)

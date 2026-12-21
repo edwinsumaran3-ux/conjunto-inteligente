@@ -37,6 +37,7 @@ class DxfToIfcTests(unittest.TestCase):
         self.assertEqual(model.schema, "IFC4")
         self.assertEqual(report["status"], "DRAFT")
         self.assertEqual(report["quality"], "REVIEW_REQUIRED")
+        self.assertEqual(report["quality_gate"]["pending_count"], 0)
         self.assertEqual(report["source_units"], "MILLIMETRE")
         self.assertGreater(report["converted_entity_count"], 0)
         self.assertGreater(len(model.by_type("IfcWall")), 0)

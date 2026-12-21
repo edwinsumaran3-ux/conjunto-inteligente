@@ -756,11 +756,20 @@ def planar_loops(e, curve_tolerance: float = 0.01) -> list:
         log.debug("Entidad %s omitida: %s", t, ex)
     return []
 
+def _point_coordinates(point) -> tuple[float, float, float]:
+    if hasattr(point, "x"):
+        return float(point.x), float(point.y), float(point.z)
+    values = tuple(float(value) for value in point)
+    if len(values) < 2:
+        raise ValueError("A geometry vertex must have at least two coordinates.")
+    return values[0], values[1], values[2] if len(values) > 2 else 0.0
+
+
 def geometry_of(e, rule, xf, curve_tolerance: float = 0.01) -> tuple:
     """Convierte una entidad DXF en (verts, tris) con transformación xf."""
     t = e.dxftype()
     if t == "SOLID":
-        vs = [xf(v.x, v.y, v.z) for v in e.wcs_vertices()]
+        vs = [xf(*_point_coordinates(v)) for v in e.wcs_vertices()]
         if len(vs) == 4:
             vs = [vs[0], vs[1], vs[3], vs[2]]
         if len(vs) > 1 and math.dist(vs[0], vs[-1]) <= 1e-9:
@@ -772,13 +781,13 @@ def geometry_of(e, rule, xf, curve_tolerance: float = 0.01) -> tuple:
             tris.append((0, 2, 3))
         return vs, tris
     if t == "3DFACE":
-        vs = [xf(v.x, v.y, v.z) for v in (e.vtx0, e.vtx1, e.vtx2, e.vtx3)]
+        vs = [xf(*_point_coordinates(v)) for v in (e.vtx0, e.vtx1, e.vtx2, e.vtx3)]
         tris = [(0, 1, 2)]
         if vs[2] != vs[3]:
             tris.append((0, 2, 3))
         return vs, tris
     if t == "MESH":
-        vs = [xf(v.x, v.y, v.z) for v in e.vertices]
+        vs = [xf(*_point_coordinates(v)) for v in e.vertices]
         tris = []
         for f in e.faces:
             tris.append((f[0], f[1], f[2]))
