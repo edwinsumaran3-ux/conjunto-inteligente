@@ -1,9 +1,10 @@
 import logging
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from app.providers.http import GeminiProvider, ProviderError
+from app.providers.http import GeminiProvider, MAX_HTTP_ATTEMPTS, ProviderError
 
 
 class _MockClient:
@@ -27,6 +28,16 @@ class _MockClient:
         return self.response
 
 
+class _SequenceClient(_MockClient):
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = 0
+
+    async def post(self, url, *, json, headers):
+        self.calls += 1
+        return self.responses.pop(0)
+
+
 def _provider():
     return GeminiProvider(
         api_key="sensitive-api-key",
@@ -44,6 +55,16 @@ def _success_response(body):
     )
 
 
+def _error_response(status_code, message="sensitive provider response"):
+    return httpx.Response(
+        status_code,
+        json={"error": {"message": message}},
+        request=httpx.Request(
+            "POST", "https://generativelanguage.googleapis.com"
+        ),
+    )
+
+
 @pytest.mark.asyncio
 async def test_http_status_is_logged_without_response_body(monkeypatch, caplog):
     request = httpx.Request("POST", "https://generativelanguage.googleapis.com")
@@ -52,11 +73,8 @@ async def test_http_status_is_logged_without_response_body(monkeypatch, caplog):
         json={"error": {"message": "sensitive provider response"}},
         request=request,
     )
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda **kwargs: _MockClient(response=response),
-    )
+    client = _SequenceClient([response])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
 
     with caplog.at_level(logging.WARNING, logger="app.providers.http"):
         with pytest.raises(ProviderError):
@@ -69,6 +87,50 @@ async def test_http_status_is_logged_without_response_body(monkeypatch, caplog):
     assert "HTTP 403" in caplog.text
     assert "sensitive provider response" not in caplog.text
     assert "sensitive-api-key" not in caplog.text
+    assert client.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_transient_http_status_retries_and_succeeds(monkeypatch):
+    client = _SequenceClient(
+        [
+            _error_response(503),
+            _success_response({"result": "ok"}),
+        ]
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr("app.providers.http.asyncio.sleep", sleep)
+
+    result = await _provider()._post(
+        "https://generativelanguage.googleapis.com",
+        {},
+        {"x-goog-api-key": "sensitive-api-key"},
+    )
+
+    assert result == {"result": "ok"}
+    assert client.calls == 2
+    sleep.assert_awaited_once_with(1.0)
+
+
+@pytest.mark.asyncio
+async def test_transient_http_status_stops_after_bounded_attempts(monkeypatch):
+    client = _SequenceClient(
+        [_error_response(503) for _ in range(MAX_HTTP_ATTEMPTS)]
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr("app.providers.http.asyncio.sleep", sleep)
+
+    with pytest.raises(ProviderError):
+        await _provider()._post(
+            "https://generativelanguage.googleapis.com",
+            {},
+            {"x-goog-api-key": "sensitive-api-key"},
+        )
+
+    assert client.calls == MAX_HTTP_ATTEMPTS
+    assert sleep.await_count == MAX_HTTP_ATTEMPTS - 1
 
 
 @pytest.mark.asyncio
