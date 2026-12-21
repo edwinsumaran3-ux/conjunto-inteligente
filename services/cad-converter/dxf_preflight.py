@@ -34,6 +34,12 @@ _UNIT_NAMES = {
     10: "kilometres",
     11: "miles",
 }
+_SCALE_FACTORS = {
+    "m": 1.0,
+    "mm": 0.001,
+    "cm": 0.01,
+    "in": 0.0254,
+}
 _DISCIPLINE_TERMS = {
     "architecture": ("ARQ", "ARCH", "WALL", "MURO", "DOOR", "PUERTA", "WINDOW", "VENTANA"),
     "structure": ("STRUCT", "ESTRUCT", "BEAM", "VIGA", "COLUMN", "COLUM", "PILAR", "REBAR", "ACERO"),
@@ -110,6 +116,170 @@ def _plausibility_score(values: list[float], factor: float) -> float | None:
     return round(plausible / len(values), 4)
 
 
+def _wall_line_segments(document: Any) -> list[tuple[str, tuple[float, float], tuple[float, float]]]:
+    segments = []
+    for entity in document.modelspace():
+        layer = str(getattr(entity.dxf, "layer", ""))
+        if not re.search(r"\b(?:MUROS?|PARED(?:ES)?|WALLS?)\b", _normalized_text(layer)):
+            continue
+        kind = entity.dxftype()
+        if kind == "LINE":
+            points = [entity.dxf.start, entity.dxf.end]
+            segments.append((
+                layer,
+                (float(points[0].x), float(points[0].y)),
+                (float(points[1].x), float(points[1].y)),
+            ))
+        elif kind == "LWPOLYLINE":
+            points = [(float(point[0]), float(point[1])) for point in entity.get_points("xy")]
+            if entity.closed and len(points) > 2:
+                points.append(points[0])
+            segments.extend(
+                (layer, start, end)
+                for start, end in zip(points, points[1:])
+                if math.dist(start, end) > 1e-6
+            )
+    return segments
+
+
+def _parallel_wall_separations(
+    segments: list[tuple[str, tuple[float, float], tuple[float, float]]],
+) -> list[float]:
+    by_layer: dict[str, list[tuple[tuple[float, float], tuple[float, float], float]]] = defaultdict(list)
+    for layer, start, end in segments:
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length = math.hypot(dx, dy)
+        if length > 1e-6:
+            by_layer[layer].append((start, end, length))
+
+    separations = []
+    for layer_segments in by_layer.values():
+        for index, (start_a, end_a, length_a) in enumerate(layer_segments):
+            ux = (end_a[0] - start_a[0]) / length_a
+            uy = (end_a[1] - start_a[1]) / length_a
+            for start_b, end_b, length_b in layer_segments[index + 1:]:
+                vx = (end_b[0] - start_b[0]) / length_b
+                vy = (end_b[1] - start_b[1]) / length_b
+                if abs(ux * vy - uy * vx) > math.sin(math.radians(1.0)):
+                    continue
+                projection_b = [
+                    (point[0] - start_a[0]) * ux + (point[1] - start_a[1]) * uy
+                    for point in (start_b, end_b)
+                ]
+                overlap = min(length_a, max(projection_b)) - max(0.0, min(projection_b))
+                if overlap < 0.5 * min(length_a, length_b):
+                    continue
+                separation = abs(
+                    (start_b[0] - start_a[0]) * -uy
+                    + (start_b[1] - start_a[1]) * ux
+                )
+                if separation > 1e-6:
+                    separations.append(separation)
+    return separations
+
+
+def _scale_evidence(document: Any) -> dict[str, list[float]]:
+    dimensions = [
+        row["measured_value"] for row in _dimension_values(document)
+        if 0.0 < row["measured_value"] <= 1_000_000.0
+    ]
+    wall_segments = _wall_line_segments(document)
+    wall_thicknesses = _parallel_wall_separations(wall_segments)
+
+    wall_points = [point for _, start, end in wall_segments for point in (start, end)]
+    building_lengths = []
+    if wall_points:
+        width = max(point[0] for point in wall_points) - min(point[0] for point in wall_points)
+        depth = max(point[1] for point in wall_points) - min(point[1] for point in wall_points)
+        if max(width, depth) > 0:
+            building_lengths.append(max(width, depth))
+
+    door_widths = []
+    for entity in document.modelspace().query("INSERT"):
+        layer = str(getattr(entity.dxf, "layer", ""))
+        block_name = str(getattr(entity.dxf, "name", ""))
+        if not re.search(r"PUERTA|DOOR", _normalized_text(layer + " " + block_name)):
+            continue
+        try:
+            extents = bbox.extents([entity])
+        except (AttributeError, TypeError, ValueError, ezdxf.DXFError):
+            continue
+        if extents.has_data:
+            width = max(
+                float(extents.extmax.x - extents.extmin.x),
+                float(extents.extmax.y - extents.extmin.y),
+            )
+            if width > 1e-6:
+                door_widths.append(width)
+
+    return {
+        "dimensions": dimensions,
+        "door_widths": door_widths,
+        "wall_thicknesses": wall_thicknesses,
+        "building_lengths": building_lengths,
+    }
+
+
+def _score_scale_evidence(evidence: dict[str, list[float]]) -> dict[str, Any]:
+    ranges = {
+        "dimensions": (0.5, 60.0),
+        "door_widths": (0.5, 3.0),
+        "wall_thicknesses": (0.08, 0.45),
+        "building_lengths": (4.0, 60.0),
+    }
+    scores = {}
+    for unit, factor in _SCALE_FACTORS.items():
+        category_scores = {}
+        for category, values in evidence.items():
+            minimum, maximum = ranges[category]
+            category_scores[category] = (
+                round(sum(minimum <= abs(value * factor) <= maximum for value in values) / len(values), 4)
+                if values else None
+            )
+        usable = [score for score in category_scores.values() if score is not None]
+        scores[unit] = {
+            "score": round(sum(usable) / len(usable), 4) if usable else None,
+            "categories": category_scores,
+        }
+
+    ranked = sorted(
+        ((unit, result["score"]) for unit, result in scores.items() if result["score"] is not None),
+        key=lambda item: (-item[1], item[0]),
+    )
+    evidence_count = sum(len(values) for values in evidence.values())
+    recommendation = None
+    reason = None
+    confidence = "BAJA"
+    source = "INSUNITS only"
+    if ranked:
+        best_unit, best_score = ranked[0]
+        runner_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        margin = best_score - runner_score
+        if evidence_count >= 3 and best_score >= 0.5 and margin >= 0.2:
+            recommendation = best_unit
+            confidence = "ALTA" if best_score >= 0.8 and margin >= 0.3 else "MEDIA"
+            source = ", ".join(
+                category for category, score in scores[best_unit]["categories"].items()
+                if score is not None and score >= 0.6
+            )
+            reason = (
+                f"La evidencia favorece {best_unit} con puntuación {best_score:.0%}; "
+                f"la siguiente interpretación obtiene {runner_score:.0%}."
+            )
+        elif evidence_count >= 3:
+            reason = "La evidencia disponible no distingue una escala con confianza suficiente."
+
+    return {
+        "evidence": evidence,
+        "scores": scores,
+        "evidence_count": evidence_count,
+        "recommended_unit": recommendation,
+        "recommendation_reason": reason,
+        "confidence": confidence,
+        "source": source,
+    }
+
+
 def _geometry_signature(entity: Any) -> tuple[Any, ...] | None:
     kind = entity.dxftype()
     layer = str(getattr(entity.dxf, "layer", "0"))
@@ -173,15 +343,20 @@ def analyze_dxf_document(
             "size": tuple(maximum[index] - minimum[index] for index in range(3)),
         }
 
+    scale_evidence = _score_scale_evidence(_scale_evidence(document))
+    candidate_factors = {"header": header_factor, **_SCALE_FACTORS}
     unit_hypotheses = []
-    candidate_factors = {
-        "header": header_factor,
-        "m": 1.0,
-        "mm": 0.001,
-    }
     for name, factor in candidate_factors.items():
         if factor is None:
             continue
+        evidence_unit = name
+        if name == "header":
+            evidence_unit = next(
+                (unit for unit, candidate in _SCALE_FACTORS.items()
+                 if math.isclose(candidate, factor, abs_tol=1e-9)),
+                None,
+            )
+        evidence_result = scale_evidence["scores"].get(evidence_unit, {})
         size_m = (
             tuple(value * factor for value in coordinate_bounds["size"])
             if coordinate_bounds else None
@@ -190,57 +365,33 @@ def analyze_dxf_document(
             "interpretation": name,
             "factor_to_meters": factor,
             "dimension_plausibility": _plausibility_score(dimension_values, factor),
+            "evidence_plausibility": evidence_result.get("score"),
+            "evidence_by_category": evidence_result.get("categories", {}),
             "drawing_extent_m": size_m,
         })
 
+    recommended_unit = scale_evidence["recommended_unit"]
+    recommendation_reason = scale_evidence["recommendation_reason"]
+    alternative = next(
+        (row for row in unit_hypotheses if row["interpretation"] == recommended_unit),
+        None,
+    )
     unit_status = "HEADER_UNVERIFIED"
-    unit_reason = "No hay cotas CAD utilizables para contrastar la unidad declarada."
-    alternative = None
-    recommended_unit = None
-    recommendation_reason = None
-    if len(dimension_values) >= _AUTO_UNIT_MIN_DIMENSIONS:
-        metric_hypotheses = [
-            row for row in unit_hypotheses
-            if row["interpretation"] in {"m", "mm"}
-            and row["dimension_plausibility"] is not None
-        ]
-        metric_hypotheses.sort(
-            key=lambda row: row["dimension_plausibility"],
-            reverse=True,
-        )
-        if len(metric_hypotheses) == 2:
-            best, runner_up = metric_hypotheses
-            if (
-                best["dimension_plausibility"] >= _AUTO_UNIT_MIN_SCORE
-                and best["dimension_plausibility"] - runner_up["dimension_plausibility"]
-                >= _AUTO_UNIT_MIN_SCORE_MARGIN
-            ):
-                recommended_unit = best["interpretation"]
-                recommendation_reason = (
-                    f"Las cotas favorecen {recommended_unit}: "
-                    f"plausibilidad {best['dimension_plausibility']:.0%} frente a "
-                    f"{runner_up['dimension_plausibility']:.0%} para {runner_up['interpretation']}."
-                )
+    unit_reason = "No hay evidencia geométrica independiente suficiente para confirmar la unidad."
     if header_factor is None:
         unit_status = "NEEDS_REVIEW"
         unit_reason = "El DXF no declara una unidad compatible en $INSUNITS."
-    elif dimension_values:
-        header_score = _plausibility_score(dimension_values, header_factor) or 0.0
-        alternatives = [
-            row for row in unit_hypotheses
-            if row["interpretation"] != "header" and row["dimension_plausibility"] is not None
-        ]
-        alternatives.sort(key=lambda row: row["dimension_plausibility"], reverse=True)
-        alternative = alternatives[0] if alternatives else None
-        if alternative and alternative["dimension_plausibility"] >= header_score + 0.5:
-            unit_status = "NEEDS_REVIEW"
-            unit_reason = (
-                "Las cotas del DXF son más plausibles con otra interpretación que con $INSUNITS; "
-                "no se seleccionó una escala automáticamente."
-            )
-        else:
-            unit_status = "HEADER_CONSISTENT"
-            unit_reason = "Las cotas disponibles no contradicen claramente la unidad declarada."
+    elif recommended_unit and not math.isclose(
+        _SCALE_FACTORS[recommended_unit], header_factor, abs_tol=1e-9,
+    ):
+        unit_status = "NEEDS_REVIEW"
+        unit_reason = (
+            "La evidencia geométrica favorece otra escala que la declarada; "
+            "la conversión continuará con el factor seleccionado y quedará pendiente de confirmación."
+        )
+    elif scale_evidence["confidence"] != "BAJA":
+        unit_status = "HEADER_CONSISTENT"
+        unit_reason = "La unidad declarada coincide con la mayoría de la evidencia geométrica."
     elif coordinate_bounds and header_factor < 1.0:
         header_extent = max(coordinate_bounds["size"]) * header_factor
         if header_extent < 1.0 and max(coordinate_bounds["size"]) >= 10.0:
@@ -249,6 +400,9 @@ def analyze_dxf_document(
                 "La extensión normalizada por $INSUNITS es menor de 1 m; "
                 "se requiere cotejar una dimensión conocida."
             )
+    elif scale_evidence["evidence_count"]:
+        unit_status = "NEEDS_REVIEW"
+        unit_reason = "Las evidencias disponibles no distinguen una escala con confianza suficiente."
 
     layer_entities: dict[str, list[Any]] = defaultdict(list)
     entity_types_by_layer: dict[str, Counter[str]] = defaultdict(Counter)
@@ -353,6 +507,7 @@ def analyze_dxf_document(
             "status": unit_status,
             "reason": unit_reason,
             "header_factor_to_meters": header_factor,
+            "scale_evidence": scale_evidence,
             "dimension_count": len(dimensions),
             "dimension_values_median_drawing_units": (
                 sorted(dimension_values)[len(dimension_values) // 2] if dimension_values else None
@@ -399,8 +554,15 @@ def validate_unit_selection(
     report: dict[str, Any],
     unit_override: str,
     selection_mode: str,
-) -> None:
-    if unit_override not in {"header", "m", "mm"}:
-        raise ValueError("La unidad seleccionada debe ser header, m o mm.")
+) -> str:
+    if unit_override not in {"header", "m", "mm", "cm", "in"}:
+        raise ValueError("La unidad seleccionada debe ser header, m, mm, cm o in.")
     if selection_mode not in {"automatic", "manual", "declared"}:
         raise ValueError("El modo de selección de unidades no es válido.")
+    if selection_mode == "declared":
+        if unit_override != "header":
+            raise ValueError("El modo declarado debe usar la unidad $INSUNITS.")
+        return "header"
+    if selection_mode == "automatic":
+        return report.get("unit_analysis", {}).get("recommended_unit") or "header"
+    return unit_override

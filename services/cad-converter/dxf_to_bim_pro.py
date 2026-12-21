@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.6.10"
+APP_VERSION = "2.7.1"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -58,6 +58,7 @@ INFERRED_DOOR_PANEL_THICKNESS_M = 0.04
 INFERRED_WINDOW_SILL_M = 0.90
 INFERRED_WINDOW_HEIGHT_M = 1.20
 INFERRED_WINDOW_PANEL_THICKNESS_M = 0.02
+ASSUMED_2D_WALL_THICKNESS_M = 0.12
 ROOF_CONFIGURATIONS = {
     "pitched",
     "residential-slabs-015",
@@ -325,11 +326,14 @@ class Storey:
     name: str
     elev: float
     top: float
+    source: str = "UNSPECIFIED"
 
 def default_storeys() -> list:
-    return [Storey("Planta Baja", 0.0, 3.0),
-            Storey("Planta Alta", 3.0, 6.0),
-            Storey("Azotea",       6.0, 1e9)]
+    return [
+        Storey("Planta Baja", 0.0, 3.0, "DEFAULT_ASSUMPTION"),
+        Storey("Planta Alta", 3.0, 6.0, "DEFAULT_ASSUMPTION"),
+        Storey("Azotea", 6.0, 1e9, "DEFAULT_ASSUMPTION"),
+    ]
 
 def storey_of(z: float, storeys: list) -> Storey:
     for s in storeys:
@@ -435,14 +439,67 @@ def _storeys_from_level_layers(doc) -> list[Storey] | None:
         name = "Planta Baja" if number == 1 else "Planta Alta" if number == 2 else f"Planta {number}"
         elevation = elevations[number]
         top = elevations[number + 1] if number < highest else elevation + 3.2
-        storeys.append(Storey(name, elevation, top))
+        source = (
+            "DXF_LEVEL_ELEVATION"
+            if number in elevation_overrides else "LAYER_NUMBER_ASSUMPTION"
+        )
+        storeys.append(Storey(name, elevation, top, source))
     last_interval = elevations[highest] - elevations[highest - 1] if highest > 1 else 3.2
-    storeys.append(Storey("Azotea", elevations[highest] + last_interval, 1e9))
+    storeys.append(Storey(
+        "Azotea",
+        elevations[highest] + last_interval,
+        1e9,
+        "INFERRED_FROM_LEVEL_INTERVAL",
+    ))
     return storeys
 
 
+def _storeys_from_floor_texts(doc) -> list[Storey] | None:
+    labels = {}
+    for entity in doc.modelspace().query("TEXT MTEXT"):
+        text = entity.plain_text() if entity.dxftype() == "MTEXT" else entity.dxf.text
+        normalized = re.sub(r"[^A-Z0-9]+", " ", text.upper())
+        if (
+            "PLANTA BAJA" in normalized
+            or "PRIMER PISO" in normalized
+            or "FIRST FLOOR" in normalized
+            or re.search(r"\b(?:PLANTA|PISO|NIVEL|LEVEL)\s*0*1\b", normalized)
+        ):
+            name = "Planta Baja"
+        elif (
+            "PLANTA ALTA" in normalized
+            or "SEGUNDO PISO" in normalized
+            or "SEGUNDO NIVEL" in normalized
+            or "SECOND FLOOR" in normalized
+            or "UPPER FLOOR" in normalized
+            or re.search(r"\b(?:PLANTA|PISO|NIVEL|LEVEL)\s*0*2\b", normalized)
+        ):
+            name = "Planta Alta"
+        else:
+            continue
+        insert = entity.dxf.insert
+        labels[name] = (float(insert.x), float(insert.y))
+
+    if {"Planta Baja", "Planta Alta"} <= set(labels):
+        if math.dist(labels["Planta Baja"], labels["Planta Alta"]) <= 1e-6:
+            return [Storey("Planta Baja", 0.0, 3.0, "TEXT_LABEL_POSITION")]
+        return [
+            Storey("Planta Baja", 0.0, 3.0, "TEXT_LABEL_POSITION"),
+            Storey("Planta Alta", 3.0, 6.0, "TEXT_LABEL_HEIGHT_ASSUMPTION"),
+        ]
+    if labels:
+        name = next(iter(labels))
+        return [Storey(name, 0.0, 3.0, "TEXT_LABEL_HEIGHT_ASSUMPTION")]
+    return None
+
+
 def storeys_from_dxf(doc, fallback: list[Storey] | None = None) -> list[Storey]:
-    return _storeys_from_level_layers(doc) or fallback or default_storeys()
+    discovered = _storeys_from_level_layers(doc) or _storeys_from_floor_texts(doc)
+    if discovered:
+        return discovered
+    if fallback and len(fallback) == 1:
+        return fallback
+    return [Storey("Planta Baja", 0.0, 3.0, "SINGLE_LEVEL_ASSUMPTION")]
 
 
 def unit_scale_to_meters(doc, unit_override: str = "header") -> float:
@@ -450,13 +507,17 @@ def unit_scale_to_meters(doc, unit_override: str = "header") -> float:
         return 1.0
     if unit_override == "mm":
         return dxf_units.conversion_factor(dxf_units.MM, dxf_units.M)
+    if unit_override == "cm":
+        return dxf_units.conversion_factor(dxf_units.CM, dxf_units.M)
+    if unit_override == "in":
+        return dxf_units.conversion_factor(dxf_units.IN, dxf_units.M)
     if unit_override != "header":
-        raise ValueError("La unidad debe ser 'header', 'm' o 'mm'.")
+        raise ValueError("La unidad debe ser 'header', 'm', 'mm', 'cm' o 'in'.")
     units_code = int(doc.header.get("$INSUNITS", 0) or 0)
     try:
         return dxf_units.conversion_factor(units_code, dxf_units.M)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("El DXF no declara unidades compatibles; configure $INSUNITS.") from exc
+    except (TypeError, ValueError):
+        return 1.0
 
 def _normalized_semantics(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value or "")
@@ -970,6 +1031,13 @@ class MeshRec:
     handle: str
     is_space: bool = False
     center: tuple = (0.0, 0.0, 0.0)
+    origin: str = ""
+
+    def __post_init__(self):
+        source = self.psets.get("BIMPro_Source", {})
+        self.origin = self.origin or source.get("Origin") or (
+            "GENERATED" if source.get("DXFEntity") == "GENERATED" else "DXF"
+        )
 
 
 def _residential_completion_dimensions(doc, scale: float, source_filename: str | None):
@@ -2065,6 +2133,43 @@ def _exclude_geometry_outside_wall_envelope(recs: list, stats: dict | None,
     return kept
 
 
+def _exclude_geometry_beyond_house_distance(
+    recs: list,
+    stats: dict | None,
+    max_distance: float = 100.0,
+) -> list:
+    walls = [record for record in recs if record.category == "Muros"]
+    if not walls:
+        return recs
+    bounds = [_record_bounds_xy(record) for record in walls]
+    envelope = (
+        min(item[0] for item in bounds),
+        max(item[1] for item in bounds),
+        min(item[2] for item in bounds),
+        max(item[3] for item in bounds),
+    )
+    kept = []
+    excluded = []
+    for record in recs:
+        item = _record_bounds_xy(record)
+        dx = max(envelope[0] - item[1], item[0] - envelope[1], 0.0)
+        dy = max(envelope[2] - item[3], item[2] - envelope[3], 0.0)
+        distance = math.hypot(dx, dy)
+        if distance > max_distance:
+            _record_mesh_exclusion(stats, record, "MORE_THAN_100M_FROM_HOUSE")
+            excluded.append({
+                "handle": record.handle,
+                "name": record.name,
+                "distance_m": round(distance, 3),
+            })
+        else:
+            kept.append(record)
+    if stats is not None:
+        stats["geometry_over_100m_excluded"] = excluded[:500]
+        stats["geometry_over_100m_excluded_truncated"] = len(excluded) > 500
+    return kept
+
+
 def _exclude_unattached_windows(recs: list, stats: dict | None,
                                 max_wall_gap: float = 0.25,
                                 inferred_only: bool = False) -> list:
@@ -2090,6 +2195,14 @@ def _exclude_unattached_windows(recs: list, stats: dict | None,
             _record_mesh_exclusion(stats, record, "WINDOW_NOT_ATTACHED_TO_WALL")
         if inferred_windows and stats is not None:
             stats["unattached_windows_excluded"] = len(inferred_windows)
+            stats["unattached_windows_excluded_records"] = [
+                {
+                    "handle": record.handle,
+                    "name": record.name,
+                    "reason": "WINDOW_NOT_ATTACHED_TO_WALL",
+                }
+                for record in inferred_windows
+            ]
         return [record for record in recs if record not in inferred_windows]
 
     def distance_to_wall(x: float, y: float) -> float:
@@ -2144,6 +2257,16 @@ def _exclude_unattached_windows(recs: list, stats: dict | None,
     if excluded_count:
         if stats is not None:
             stats["unattached_windows_excluded"] = excluded_count
+            stats["unattached_windows_excluded_records"] = [
+                {
+                    "handle": record.handle,
+                    "name": record.name,
+                    "reason": "WINDOW_NOT_ATTACHED_TO_WALL",
+                }
+                for record in recs
+                if record.category == "Ventanas"
+                and record not in kept
+            ]
         log.warning(
             "Se excluyeron %d elementos de ventana que no cumplen la distancia máxima "
             "al muro; "
@@ -2260,6 +2383,22 @@ def _opening_cut_plan(
     ])
     if len(footprint) != 4:
         return None
+    footprint_edges = [
+        (
+            footprint[(index + 1) % 4][0] - footprint[index][0],
+            footprint[(index + 1) % 4][1] - footprint[index][1],
+        )
+        for index in range(4)
+    ]
+    longest_edge = max(footprint_edges, key=lambda edge: math.hypot(*edge))
+    edge_length = math.hypot(*longest_edge)
+    if edge_length <= 1e-9:
+        return None
+    alignment = abs(
+        longest_edge[0] * wall["unit"][0] + longest_edge[1] * wall["unit"][1]
+    ) / edge_length
+    if alignment < math.cos(math.radians(10.0)):
+        return None
 
     start_x, start_y = wall["start"]
     ux, uy = wall["unit"]
@@ -2285,7 +2424,7 @@ def _opening_cut_plan(
         else max_center_offset
     )
     if not (
-        0.35 <= width <= 4.0
+        0.50 <= width <= 3.0
         and wall_overlap >= min(0.35, width * 0.15)
         and depth <= max(0.35, wall["thickness"] * 2.5)
         and width >= max(depth, 0.02) * 2.5
@@ -2323,6 +2462,7 @@ def _opening_cut_plan(
         "sill": max(0.0, sill),
         "height": height,
         "center_offset": center_offset,
+        "center_along": (opening_start + opening_end) / 2.0,
     }
 
 
@@ -2342,6 +2482,8 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
     plans_by_wall = {}
     unapplied = []
     review_required = []
+    excluded_opening_ids = set()
+    cut_handles = []
     for opening in openings:
         same_storey_candidates = []
         nearby_candidates = []
@@ -2352,7 +2494,8 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                 nearby_candidates.append(candidate)
                 if (
                     wall_record.storey == opening.storey
-                    and plan["center_offset"] <= profile["thickness"] / 2 + 0.12
+                    and 0.0 <= plan["center_along"] <= profile["length"]
+                    and plan["center_offset"] <= profile["thickness"] / 2 + 0.02
                 ):
                     same_storey_candidates.append(candidate)
 
@@ -2375,7 +2518,17 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                 association_status = "ASSUMED_WITHIN_0_60M"
 
         if not candidates:
-            reason = "NO_COMPATIBLE_WALL"
+            x_values = [point[0] for point in opening.verts]
+            y_values = [point[1] for point in opening.verts]
+            measured_width = max(
+                max(x_values) - min(x_values),
+                max(y_values) - min(y_values),
+            ) if x_values and y_values else 0.0
+            reason = (
+                "OPENING_WIDTH_OUT_OF_RANGE"
+                if not 0.50 <= measured_width <= 3.0
+                else "NO_COMPATIBLE_WALL"
+            )
             opening_data = opening.psets.setdefault("BIMPro_Opening", {})
             opening_data["WallCutStatus"] = reason
             opening_data["WallAssociationStatus"] = "PENDING"
@@ -2383,7 +2536,9 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                 "handle": opening.handle,
                 "name": opening.name,
                 "reason": reason,
+                "width_m": round(measured_width, 3),
             })
+            excluded_opening_ids.add(id(opening))
             continue
 
         candidates.sort(
@@ -2441,6 +2596,7 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                     "name": opening.name,
                     "reason": "OVERLAPPING_OPENINGS",
                 })
+                excluded_opening_ids.add(id(opening))
             continue
 
         pieces = []
@@ -2494,9 +2650,12 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                 "WallCutStatus": "SEGMENTED",
                 "RequiresProfessionalReview": True,
             })
+            opening.storey = wall_record.storey
+            opening.elev = wall_record.elev
             if "BIMPro_Window" in opening.psets:
                 opening.psets["BIMPro_Window"]["WallCutStatus"] = "SEGMENTED"
             applied_count += 1
+            cut_handles.append(opening.handle)
         append_piece(cursor, profile["length"], profile["z_bottom"], profile["z_top"], all_handles)
         if pieces:
             replacements[id(wall_record)] = pieces
@@ -2504,9 +2663,13 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
 
     result = []
     for record in recs:
+        if id(record) in excluded_opening_ids:
+            continue
         result.extend(replacements.get(id(record), [record]))
     if stats is not None:
+        stats.setdefault("wall_openings_detected_count", len(openings))
         stats["wall_openings_cut_count"] = applied_count
+        stats["wall_openings_cut_handles"] = cut_handles
         stats["wall_openings_generated_segment_count"] = generated_segment_count
         stats["wall_openings_unapplied"] = unapplied[:500]
         stats["wall_openings_review_required"] = review_required[:500]
@@ -3189,6 +3352,518 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
     return recs
 
 
+def _wall_layer_segments(doc) -> tuple[list[dict], list]:
+    segments = []
+    entities = []
+    for entity in doc.modelspace():
+        layer = str(getattr(entity.dxf, "layer", ""))
+        if not re.search(
+            r"\b(?:MUROS?|PARED(?:ES)?|WALLS?)\b",
+            _normalized_semantics(layer),
+        ):
+            continue
+        kind = entity.dxftype()
+        points = []
+        if kind == "LINE":
+            if (
+                abs(float(entity.dxf.start.z) - float(entity.dxf.end.z)) > 1e-6
+                or abs(float(entity.dxf.start.z)) > 1e-6
+            ):
+                continue
+            points = [
+                (float(entity.dxf.start.x), float(entity.dxf.start.y)),
+                (float(entity.dxf.end.x), float(entity.dxf.end.y)),
+            ]
+        elif kind == "LWPOLYLINE":
+            if abs(float(getattr(entity.dxf, "elevation", 0.0))) > 1e-6:
+                continue
+            points = [
+                (float(point[0]), float(point[1]))
+                for point in entity.get_points("xy")
+            ]
+            if entity.closed and len(points) > 2:
+                points.append(points[0])
+        else:
+            continue
+        if not points or len(points) != 2:
+            continue
+        entities.append(entity)
+        handle = str(getattr(entity.dxf, "handle", ""))
+        for start, end in zip(points, points[1:]):
+            length = math.dist(start, end)
+            if length > 1e-6:
+                segments.append({
+                    "entity": entity,
+                    "handle": handle,
+                    "layer": layer,
+                    "start": start,
+                    "end": end,
+                    "length": length,
+                })
+    return segments, entities
+
+
+def _closed_wall_network_segment_indices(segments: list[dict], scale: float) -> set[int]:
+    tolerance = max(1e-5, 0.02 / max(scale, 1e-12))
+    selected = set()
+
+    def key(point):
+        return (round(point[0] / tolerance), round(point[1] / tolerance))
+
+    for layer in {segment["layer"] for segment in segments}:
+        layer_segments = [
+            (index, segment)
+            for index, segment in enumerate(segments)
+            if segment["layer"] == layer
+        ]
+        adjacency = {}
+        coordinates = {}
+        for index, segment in layer_segments:
+            for point in (segment["start"], segment["end"]):
+                node = key(point)
+                adjacency.setdefault(node, []).append(index)
+                coordinates.setdefault(node, point)
+
+        unseen_nodes = set(adjacency)
+        cycle_edges = set()
+        while unseen_nodes:
+            root = unseen_nodes.pop()
+            component_nodes = {root}
+            stack = [root]
+            while stack:
+                node = stack.pop()
+                for edge_index in adjacency[node]:
+                    edge = segments[edge_index]
+                    other = key(edge["end"] if key(edge["start"]) == node else edge["start"])
+                    if other not in component_nodes:
+                        component_nodes.add(other)
+                        unseen_nodes.discard(other)
+                        stack.append(other)
+
+            parent = {root: None}
+            parent_edge = {root: None}
+            queue = [root]
+            non_tree_edges = set()
+            for node in queue:
+                for edge_index in adjacency[node]:
+                    edge = segments[edge_index]
+                    start_node, end_node = key(edge["start"]), key(edge["end"])
+                    other = end_node if node == start_node else start_node
+                    if other not in parent:
+                        parent[other] = node
+                        parent_edge[other] = edge_index
+                        queue.append(other)
+                    elif (
+                        parent_edge[node] != edge_index
+                        and parent_edge[other] != edge_index
+                    ):
+                        non_tree_edges.add(edge_index)
+
+            for edge_index in non_tree_edges:
+                edge = segments[edge_index]
+                start_node, end_node = key(edge["start"]), key(edge["end"])
+                start_ancestors = {}
+                node = start_node
+                while node is not None:
+                    start_ancestors[node] = True
+                    node = parent[node]
+                end_path = []
+                node = end_node
+                while node not in start_ancestors:
+                    end_path.append(node)
+                    node = parent[node]
+                common = node
+                start_path = []
+                node = start_node
+                while node != common:
+                    start_path.append(node)
+                    node = parent[node]
+                start_path.append(common)
+                polygon_nodes = (
+                    start_path
+                    + list(reversed(end_path))
+                    + [start_node]
+                )
+                polygon = [coordinates[node] for node in polygon_nodes]
+                area = abs(sum(
+                    polygon[index][0] * polygon[index + 1][1]
+                    - polygon[index + 1][0] * polygon[index][1]
+                    for index in range(len(polygon) - 1)
+                )) / 2.0
+                if area * scale**2 < 1.0:
+                    continue
+
+                cycle_edges.add(edge_index)
+                node = start_node
+                while node != common:
+                    cycle_edges.add(parent_edge[node])
+                    node = parent[node]
+                node = end_node
+                while node != common:
+                    cycle_edges.add(parent_edge[node])
+                    node = parent[node]
+
+        if not cycle_edges:
+            continue
+        boundary = [segments[index] for index in cycle_edges]
+
+        def distance_to_segment(point, segment):
+            start, end = segment["start"], segment["end"]
+            dx, dy = end[0] - start[0], end[1] - start[1]
+            length_squared = dx * dx + dy * dy
+            projection = max(
+                0.0,
+                min(
+                    1.0,
+                    ((point[0] - start[0]) * dx + (point[1] - start[1]) * dy)
+                    / length_squared,
+                ),
+            )
+            return math.hypot(
+                point[0] - start[0] - projection * dx,
+                point[1] - start[1] - projection * dy,
+            )
+
+        for index, segment in layer_segments:
+            if index in cycle_edges or all(
+                min(distance_to_segment(segment[endpoint], edge) for edge in boundary)
+                <= tolerance
+                for endpoint in ("start", "end")
+            ):
+                selected.add(index)
+    return selected
+
+
+def _paired_wall_axes(doc, scale: float) -> tuple[list[dict], list, set[str]]:
+    segments, entities = _wall_layer_segments(doc)
+    candidates = []
+    for index, first in enumerate(segments):
+        ax, ay = first["start"]
+        dx = first["end"][0] - ax
+        dy = first["end"][1] - ay
+        ux, uy = dx / first["length"], dy / first["length"]
+        nx, ny = -uy, ux
+        for second in segments[index + 1:]:
+            if first["entity"] is second["entity"] or first["layer"] != second["layer"]:
+                continue
+            vx = (second["end"][0] - second["start"][0]) / second["length"]
+            vy = (second["end"][1] - second["start"][1]) / second["length"]
+            if abs(ux * vy - uy * vx) > math.sin(math.radians(1.0)):
+                continue
+            projections = [
+                (point[0] - ax) * ux + (point[1] - ay) * uy
+                for point in (second["start"], second["end"])
+            ]
+            overlap_start = max(0.0, min(projections))
+            overlap_end = min(first["length"], max(projections))
+            overlap = overlap_end - overlap_start
+            if overlap < 0.5 * min(first["length"], second["length"]):
+                continue
+            separation = abs(
+                (second["start"][0] - ax) * nx
+                + (second["start"][1] - ay) * ny
+            )
+            thickness = separation * scale
+            if not 0.08 <= thickness <= 0.45:
+                continue
+            offset_a = ax * nx + ay * ny
+            offset_b = second["start"][0] * nx + second["start"][1] * ny
+            middle_offset = (offset_a + offset_b) / 2.0
+            start = (
+                ax + ux * overlap_start + nx * (middle_offset - offset_a),
+                ay + uy * overlap_start + ny * (middle_offset - offset_a),
+            )
+            end = (
+                ax + ux * overlap_end + nx * (middle_offset - offset_a),
+                ay + uy * overlap_end + ny * (middle_offset - offset_a),
+            )
+            candidates.append({
+                "first": first,
+                "second": second,
+                "start": start,
+                "end": end,
+                "thickness": thickness,
+                "layer": first["layer"],
+                "overlap_ratio": overlap / min(first["length"], second["length"]),
+            })
+
+    candidates.sort(
+        key=lambda item: (
+            -item["overlap_ratio"],
+            item["thickness"],
+            item["first"]["handle"],
+            item["second"]["handle"],
+        ),
+    )
+    used_segments = set()
+    axes = []
+    for candidate in candidates:
+        first_id = id(candidate["first"])
+        second_id = id(candidate["second"])
+        if first_id in used_segments or second_id in used_segments:
+            continue
+        used_segments.update((first_id, second_id))
+        axes.append({
+            "start": candidate["start"],
+            "end": candidate["end"],
+            "thickness": candidate["thickness"],
+            "layer": candidate["layer"],
+            "handles": [
+                candidate["first"]["handle"],
+                candidate["second"]["handle"],
+            ],
+        })
+
+    changed = True
+    while changed:
+        changed = False
+        for first_index, first in enumerate(axes):
+            first_dx = first["end"][0] - first["start"][0]
+            first_dy = first["end"][1] - first["start"][1]
+            first_length = math.hypot(first_dx, first_dy)
+            ux, uy = first_dx / first_length, first_dy / first_length
+            nx, ny = -uy, ux
+            for second_index in range(first_index + 1, len(axes)):
+                second = axes[second_index]
+                if first["layer"] != second["layer"] or abs(
+                    first["thickness"] - second["thickness"]
+                ) > 0.02:
+                    continue
+                second_dx = second["end"][0] - second["start"][0]
+                second_dy = second["end"][1] - second["start"][1]
+                second_length = math.hypot(second_dx, second_dy)
+                vx, vy = second_dx / second_length, second_dy / second_length
+                if abs(ux * vy - uy * vx) > math.sin(math.radians(1.0)):
+                    continue
+                if abs(
+                    (second["start"][0] - first["start"][0]) * nx
+                    + (second["start"][1] - first["start"][1]) * ny
+                ) > 0.05:
+                    continue
+                first_range = sorted((
+                    first["start"][0] * ux + first["start"][1] * uy,
+                    first["end"][0] * ux + first["end"][1] * uy,
+                ))
+                second_range = sorted((
+                    second["start"][0] * ux + second["start"][1] * uy,
+                    second["end"][0] * ux + second["end"][1] * uy,
+                ))
+                if max(first_range[0], second_range[0]) > min(first_range[1], second_range[1]) + 0.05:
+                    continue
+                low = min(first_range[0], second_range[0])
+                high = max(first_range[1], second_range[1])
+                center_offset = sum(
+                    point[0] * nx + point[1] * ny
+                    for point in (first["start"], first["end"])
+                ) / 2.0
+                first["start"] = (ux * low + nx * center_offset, uy * low + ny * center_offset)
+                first["end"] = (ux * high + nx * center_offset, uy * high + ny * center_offset)
+                first["thickness"] = (first["thickness"] + second["thickness"]) / 2.0
+                first["handles"] = sorted(set(first["handles"] + second["handles"]))
+                axes.pop(second_index)
+                changed = True
+                break
+            if changed:
+                break
+
+    matched_handles = {
+        handle for axis in axes for handle in axis["handles"]
+    }
+    remaining_segments = [
+        segment for segment in segments if segment["handle"] not in matched_handles
+    ]
+    assumed_axes_by_geometry = {}
+    for segment_index in _closed_wall_network_segment_indices(remaining_segments, scale):
+        segment = remaining_segments[segment_index]
+        endpoints = sorted((
+            (round(segment["start"][0], 6), round(segment["start"][1], 6)),
+            (round(segment["end"][0], 6), round(segment["end"][1], 6)),
+        ))
+        geometry_key = (segment["layer"], *endpoints)
+        existing_axis = assumed_axes_by_geometry.get(geometry_key)
+        if existing_axis:
+            existing_axis["handles"] = sorted(set(
+                existing_axis["handles"] + [segment["handle"]]
+            ))
+            continue
+        axis = {
+            "start": segment["start"],
+            "end": segment["end"],
+            "thickness": ASSUMED_2D_WALL_THICKNESS_M,
+            "layer": segment["layer"],
+            "handles": [segment["handle"]],
+            "assumed": True,
+        }
+        assumed_axes_by_geometry[geometry_key] = axis
+        axes.append(axis)
+    entity_handles = {
+        str(getattr(entity.dxf, "handle", "")) for entity in entities
+    }
+    matched_handles = {
+        handle for axis in axes for handle in axis["handles"]
+    }
+    unpaired_entities = [
+        entity for entity in entities
+        if str(getattr(entity.dxf, "handle", "")) not in matched_handles
+    ]
+    return axes, unpaired_entities, entity_handles
+
+
+def _paired_wall_records(
+    doc,
+    storeys: list[Storey],
+    scale: float,
+    unit_override: str,
+    floor_markers: list,
+    reference_marker,
+    stats: dict | None,
+) -> tuple[list[MeshRec], set[str]]:
+    axes, unpaired, all_handles = _paired_wall_axes(doc, scale)
+    records = []
+    assumed_wall_handles = []
+    default_height = 2.70
+    for index, axis in enumerate(axes, 1):
+        assumed = bool(axis.get("assumed"))
+        midpoint = (
+            (axis["start"][0] + axis["end"][0]) * scale / 2.0,
+            (axis["start"][1] + axis["end"][1]) * scale / 2.0,
+        )
+        layer_level = _layer_level_number(axis["layer"])
+        target_name = (
+            "Planta Baja" if layer_level == 1
+            else "Planta Alta" if layer_level == 2
+            else f"Planta {layer_level}" if layer_level else None
+        )
+        storey = next((item for item in storeys if item.name == target_name), None)
+        offset_x = offset_y = 0.0
+        if storey is None and floor_markers:
+            marker = min(
+                floor_markers,
+                key=lambda item: math.hypot(item[0] - midpoint[0], item[1] - midpoint[1]),
+            )
+            storey = marker[2]
+            offset_x = reference_marker[0] - marker[0]
+            offset_y = reference_marker[1] - marker[1]
+        if storey is None:
+            storey = storeys[0]
+        height = storey.top - storey.elev
+        if not math.isfinite(height) or not 1.5 <= height <= 10.0:
+            height = default_height
+        start = (
+            axis["start"][0] * scale + offset_x,
+            axis["start"][1] * scale + offset_y,
+            storey.elev,
+        )
+        end = (
+            axis["end"][0] * scale + offset_x,
+            axis["end"][1] * scale + offset_y,
+            storey.elev,
+        )
+        verts, tris = ribbon(
+            list(start), list(end), height, axis["thickness"],
+        )
+        handles = sorted(set(axis["handles"]))
+        record_handle = (
+            "WALL-ASSUMED-" if assumed else "WALL-PAIR-"
+        ) + "-".join(handles)
+        records.append(MeshRec(
+            name=(
+                f"Muro 2D inferido {index:02d}"
+                if assumed else f"Muros eje emparejado {index:02d}"
+            ),
+            category="Muros",
+            ifc_class="IfcWall",
+            storey=storey.name,
+            elev=storey.elev,
+            color=(1.0, 1.0, 1.0, 0.0),
+            verts=verts,
+            tris=tris,
+            psets={
+                "BIMPro_Source": {
+                    "Origin": "DXF",
+                    "CapaDXF": axis["layer"],
+                    "CapaDXFOriginal": axis["layer"],
+                    "Handle": ",".join(handles),
+                    "DXFEntity": (
+                        "ASSUMED_2D_WALL_CENTERLINE"
+                        if assumed else "PAIRED_2D_WALL_LINES"
+                    ),
+                    "Regla": (
+                        "CLOSED_2D_WALL_NETWORK_DEFAULT_DIMENSIONS"
+                        if assumed else "PARALLEL_WALL_LINES"
+                    ),
+                    "ClassificationStatus": (
+                        "INFERRED_REQUIRES_REVIEW" if assumed else "PROPOSED"
+                    ),
+                    "ClassificationEvidence": (
+                        (
+                            "closed wall loop; default thickness "
+                            f"{ASSUMED_2D_WALL_THICKNESS_M:.2f} m; "
+                        )
+                        if assumed else "parallel lines; "
+                    ) + f"handles={','.join(handles)}",
+                    "GeometryStatus": (
+                        "ASSUMED_WALL_CENTERLINE_FROM_CLOSED_2D_PLAN"
+                        if assumed else "WALL_CENTERLINE_FROM_2D"
+                    ),
+                    "DimensionStatus": (
+                        "ASSUMED_DEFAULT_THICKNESS_AND_LEVEL_HEIGHT"
+                        if assumed else "MEASURED_WALL_THICKNESS_ASSUMED_HEIGHT"
+                    ),
+                    "BudgetEligibility": "NOT_APPROVED",
+                    "RequiresProfessionalReview": True,
+                    "UnitScaleToMeters": scale,
+                    "UnitOverride": unit_override,
+                    "Conversor": APP_NAME + " " + APP_VERSION,
+                },
+                "BIMPro_Wall": {
+                    "CenterlineLength_m": round(math.dist(start[:2], end[:2]), 3),
+                    "Thickness_m": round(axis["thickness"], 3),
+                    "ThicknessSource": (
+                        "DEFAULT_ASSUMPTION" if assumed else "PARALLEL_DXF_LINES"
+                    ),
+                    "Height_m": round(height, 3),
+                    "SourceLineHandles": ",".join(handles),
+                    "RequiresProfessionalReview": True,
+                },
+            },
+            handle=record_handle,
+            center=(
+                (start[0] + end[0]) / 2.0,
+                (start[1] + end[1]) / 2.0,
+                storey.elev + height / 2.0,
+            ),
+        ))
+        if assumed:
+            assumed_wall_handles.extend(handles)
+
+    unpaired_rows = []
+    for entity in unpaired:
+        layer = str(getattr(entity.dxf, "layer", ""))
+        handle = str(getattr(entity.dxf, "handle", ""))
+        unpaired_rows.append({"handle": handle, "layer": layer})
+        _record_exclusion(
+            stats, entity, layer, "UNPAIRED_2D_WALL_LINE",
+            "PROPOSED", ("IfcWall",),
+        )
+    if stats is not None:
+        stats["paired_2d_wall_count"] = sum(
+            not axis.get("assumed") for axis in axes
+        )
+        stats["paired_2d_wall_thicknesses_m"] = [
+            record.psets["BIMPro_Wall"]["Thickness_m"]
+            for record in records
+            if record.psets["BIMPro_Wall"]["ThicknessSource"] == "PARALLEL_DXF_LINES"
+        ]
+        stats["assumed_2d_wall_count"] = sum(
+            axis.get("assumed", False) for axis in axes
+        )
+        stats["assumed_2d_wall_handles"] = assumed_wall_handles[:500]
+        stats["unpaired_2d_wall_lines"] = unpaired_rows[:500]
+        stats["unpaired_2d_wall_lines_truncated"] = len(unpaired_rows) > 500
+    return records, all_handles
+
+
 def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=None,
                    roof_configuration="none", source_filename=None, source_sha256=None,
                    auto_completion: bool = False) -> list:
@@ -3402,6 +4077,10 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         stats.setdefault("excluded_entities", [])
         stats.setdefault("excluded_entity_count", 0)
         stats.setdefault("excluded_entity_reason_counts", {})
+    paired_wall_records, wall_line_handles = _paired_wall_records(
+        doc, storeys, scale, unit_override, floor_markers, reference_marker, stats,
+    )
+    recs.extend(paired_wall_records)
     window_symbols = _window_symbols(msp, scale, rules)
     window_source_handles = {
         str(getattr(entity.dxf, "handle", ""))
@@ -3522,7 +4201,9 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             })
 
     for ent in msp:
-        if str(getattr(ent.dxf, "handle", "")) in window_source_handles | door_source_handles:
+        if str(getattr(ent.dxf, "handle", "")) in (
+            window_source_handles | door_source_handles | wall_line_handles
+        ):
             continue
         process(ent, lambda x, y, z: (x * scale, y * scale, z * scale))
     if floor_markers:
@@ -3549,6 +4230,11 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 recs = _add_provisional_pitched_roof(recs, storeys, stats)
             elif roof_configuration == "pitched":
                 recs = _add_provisional_pitched_roof(recs, storeys, stats)
+    recs = _exclude_geometry_beyond_house_distance(recs, stats)
+    if stats is not None:
+        stats["wall_openings_detected_count"] = sum(
+            record.ifc_class in {"IfcDoor", "IfcWindow"} for record in recs
+        )
     recs = _exclude_unattached_windows(
         recs, stats, inferred_only=not bool(floor_markers),
     )
@@ -3690,32 +4376,33 @@ class IFCBuilder:
 
     def add_conceptual_mep_systems(self):
         for definition in CONCEPTUAL_MEP_SYSTEMS:
-            system = self.f.createIfcDistributionSystem(
-                GlobalId=self._new(),
-                OwnerHistory=None,
-                Name="Propuesta conceptual — " + definition["name"],
-                Description="Alcance conceptual; geometría generada sujeta a validación profesional.",
-                ObjectType="BIMPro_ConceptualSystem",
-                LongName=definition["name"],
-                PredefinedType=definition["predefined_type"],
-            )
-            self.mep_system_entities[definition["discipline"]] = system
             self.mep_system_definitions[definition["discipline"]] = definition
-            self.f.createIfcRelServicesBuildings(
-                GlobalId=self._new(),
-                OwnerHistory=None,
-                Name="Sistema conceptual del edificio",
-                Description="No representa diseño aprobado ni sistema conectado.",
-                RelatingSystem=system,
-                RelatedBuildings=(self.building,),
-            )
         return []
 
     def finalize_conceptual_mep_systems(self, components_by_discipline: dict):
         systems = []
-        for discipline, system in self.mep_system_entities.items():
-            definition = self.mep_system_definitions[discipline]
+        for discipline, definition in self.mep_system_definitions.items():
             component_entries = components_by_discipline.get(discipline, [])
+            if not component_entries:
+                continue
+            system = self.f.createIfcDistributionSystem(
+                GlobalId=self._new(),
+                OwnerHistory=None,
+                Name="Propuesta conceptual — " + definition["name"],
+                Description="Alcance derivado de geometría fuente o autocompletado explícito; requiere revisión.",
+                ObjectType="BIMPro_ConceptualSystem",
+                LongName=definition["name"],
+                PredefinedType=definition["predefined_type"],
+            )
+            self.mep_system_entities[discipline] = system
+            self.f.createIfcRelServicesBuildings(
+                GlobalId=self._new(),
+                OwnerHistory=None,
+                Name="Sistema derivado de entidades DXF",
+                Description="No representa diseño aprobado ni sistema conectado.",
+                RelatingSystem=system,
+                RelatedBuildings=(self.building,),
+            )
             components = [element for element, _ in component_entries]
             has_source_geometry = any(
                 kind == "SOURCE_COMPONENT" for _, kind in component_entries
@@ -4096,6 +4783,7 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
         b.f.createIfcRelFillsElement(
             b._new(), None, "Relleno DXF", None, opening, filling,
         )
+        b.storey_elems[rec.storey].append(opening)
         opening_data["IfcOpeningElementStatus"] = "CREATED"
         b.pset(opening, "Pset_DXFOpening", {
             "SourceHandle": rec.handle,
@@ -4134,6 +4822,64 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
         "spaces": spaces,
         "mep_system_proposals": mep_system_proposals,
     }
+
+
+def embed_conversion_review(ifc_path: str, review: dict) -> None:
+    import ifcopenshell
+    from ifcopenshell import guid
+    from conversion_review import build_report
+
+    model = ifcopenshell.open(ifc_path)
+    projects = model.by_type("IfcProject")
+    if len(projects) != 1:
+        raise ValueError("El IFC debe contener exactamente un IfcProject.")
+    report = build_report(review)
+    properties = {
+        "State": report["gate"]["state"],
+        "SourceSHA256": report["header"]["sha256"],
+        "ConverterVersion": report["header"]["converter_version"],
+        "EntitiesRead": str(report["summary"].get("entities_read", 0)),
+        "ElementsCreated": str(report["summary"].get("elements_created", 0)),
+        "OpeningsDetected": str(report["openings"]["detected"]),
+        "OpeningsCut": str(report["openings"]["cut"]),
+        "OpeningsPending": str(report["openings"]["pending"]),
+        "FindingsJSON": json.dumps(report["findings"], ensure_ascii=True, separators=(",", ":")),
+        "VerificationsJSON": json.dumps(report["verifications"], ensure_ascii=True, separators=(",", ":")),
+        "AssumptionsJSON": json.dumps(report["assumptions"], ensure_ascii=True, separators=(",", ":")),
+        "ProfessionalResponsibilitiesJSON": json.dumps(
+            report["professional_responsibilities"],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ),
+        "RequiresProfessionalReview": str(report["gate"]["requires_professional_review"]).lower(),
+        "ControlReady": str(report["gate"]["control_ready"]).lower(),
+        "ApprovalStatus": "NOT_APPROVED",
+    }
+    property_entities = tuple(
+        model.createIfcPropertySingleValue(
+            name,
+            None,
+            model.createIfcText(value),
+            None,
+        )
+        for name, value in properties.items()
+    )
+    property_set = model.createIfcPropertySet(
+        guid.new(),
+        projects[0].OwnerHistory,
+        "Pset_ConversionReview",
+        "Registro de revisión del conversor DXF a IFC",
+        property_entities,
+    )
+    model.createIfcRelDefinesByProperties(
+        guid.new(),
+        projects[0].OwnerHistory,
+        "Informe de conversión",
+        None,
+        (projects[0],),
+        property_set,
+    )
+    model.write(ifc_path)
 
 
 def validate_mep_ifc_model(model, proposals: list[dict]) -> dict:
@@ -4180,13 +4926,19 @@ def validate_mep_ifc_model(model, proposals: list[dict]) -> dict:
 # ══════════════════════════════════════════════════════════════════
 # 6 · SERIALIZACIÓN PARA EL VISOR — geometría cuantizada + metadatos
 # ══════════════════════════════════════════════════════════════════
+def _viewer_elevation_offset(rec: MeshRec, floor_elevation: float) -> float:
+    vertex_elevation = min((point[2] for point in rec.verts), default=0.0)
+    return floor_elevation if vertex_elevation < rec.elev - 1e-6 else 0.0
+
+
 def encode_tris(rec: MeshRec, floor_elevation: float = 0.0) -> str:
-    """Convierte DXF XYZ a ejes Three.js y eleva el elemento a su planta IFC."""
+    """Convierte DXF XYZ a Three.js y eleva solo la geometría local de planta."""
+    elevation_offset = _viewer_elevation_offset(rec, floor_elevation)
     flat = []
     for a, b, c in rec.tris:
         for i in (a, b, c):
             x, y, z = rec.verts[i]
-            flat.extend((x, z + floor_elevation, -y))
+            flat.extend((x, z + elevation_offset, -y))
     q = [max(-32767, min(32767, int(round(v * 1000)))) for v in flat]
     return base64.b64encode(struct.pack("<%dh" % len(q), *q)).decode("ascii")
 
@@ -4201,6 +4953,7 @@ def build_viewer_payload(recs: list, storeys: list, sensors: list,
 
     for r in recs:
         floor_elevation = floors_elev[r.storey]
+        elevation_offset = _viewer_elevation_offset(r, floor_elevation)
         guid = r.psets["BIMPro_Source"]["GUID"]
         geo.append([r.category, r.storey, r.name, r.ifc_class,
                     [round(c, 3) for c in r.color], encode_tris(r, floor_elevation),
@@ -4211,7 +4964,7 @@ def build_viewer_payload(recs: list, storeys: list, sensors: list,
             "handle": r.handle, "psets": r.psets,
             "center": [
                 round(r.center[0], 3),
-                round(r.center[2] + floor_elevation, 3),
+                round(r.center[2] + elevation_offset, 3),
                 round(-r.center[1], 3),
             ],
         }
