@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import json
 import logging
 from typing import Any
@@ -6,6 +7,10 @@ import httpx
 from .base import LLMProvider
 
 logger = logging.getLogger(__name__)
+
+MAX_HTTP_ATTEMPTS = 3
+RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
+RETRY_BASE_DELAY_SECONDS = 1.0
 
 
 class ProviderError(RuntimeError):
@@ -29,46 +34,62 @@ class HTTPProvider(LLMProvider):
     async def _post(
         self, url: str, payload: dict[str, Any], headers: dict[str, str]
     ) -> dict[str, Any]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, json=payload, headers=headers)
-                response.raise_for_status()
-                return response.json()
-        except httpx.HTTPStatusError as exc:
-            logger.warning(
-                "%s provider returned HTTP %s",
-                self.name,
-                exc.response.status_code,
-            )
-            raise ProviderError(f"{self.name} provider request failed") from exc
-        except httpx.TimeoutException as exc:
-            logger.warning(
-                "%s provider request timed out (%s)",
-                self.name,
-                type(exc).__name__,
-            )
-            raise ProviderError(f"{self.name} provider request failed") from exc
-        except httpx.RequestError as exc:
-            logger.warning(
-                "%s provider transport failed (%s)",
-                self.name,
-                type(exc).__name__,
-            )
-            raise ProviderError(f"{self.name} provider request failed") from exc
-        except httpx.HTTPError as exc:
-            logger.warning(
-                "%s provider HTTP failure (%s)",
-                self.name,
-                type(exc).__name__,
-            )
-            raise ProviderError(f"{self.name} provider request failed") from exc
-        except ValueError as exc:
-            logger.warning(
-                "%s provider returned invalid JSON (%s)",
-                self.name,
-                type(exc).__name__,
-            )
-            raise ProviderError(f"{self.name} provider request failed") from exc
+        for attempt in range(MAX_HTTP_ATTEMPTS):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    response = await client.post(url, json=payload, headers=headers)
+                    response.raise_for_status()
+                    return response.json()
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if (
+                    status_code in RETRYABLE_HTTP_STATUS_CODES
+                    and attempt < MAX_HTTP_ATTEMPTS - 1
+                ):
+                    delay = RETRY_BASE_DELAY_SECONDS * (2**attempt)
+                    logger.warning(
+                        "%s provider returned HTTP %s; retrying (%s/%s)",
+                        self.name,
+                        status_code,
+                        attempt + 1,
+                        MAX_HTTP_ATTEMPTS,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                logger.warning(
+                    "%s provider returned HTTP %s",
+                    self.name,
+                    status_code,
+                )
+                raise ProviderError(f"{self.name} provider request failed") from exc
+            except httpx.TimeoutException as exc:
+                logger.warning(
+                    "%s provider request timed out (%s)",
+                    self.name,
+                    type(exc).__name__,
+                )
+                raise ProviderError(f"{self.name} provider request failed") from exc
+            except httpx.RequestError as exc:
+                logger.warning(
+                    "%s provider transport failed (%s)",
+                    self.name,
+                    type(exc).__name__,
+                )
+                raise ProviderError(f"{self.name} provider request failed") from exc
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "%s provider HTTP failure (%s)",
+                    self.name,
+                    type(exc).__name__,
+                )
+                raise ProviderError(f"{self.name} provider request failed") from exc
+            except ValueError as exc:
+                logger.warning(
+                    "%s provider returned invalid JSON (%s)",
+                    self.name,
+                    type(exc).__name__,
+                )
+                raise ProviderError(f"{self.name} provider request failed") from exc
 
 
 class OpenAIResponsesProvider(HTTPProvider):
