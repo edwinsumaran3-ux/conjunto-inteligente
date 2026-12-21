@@ -1201,6 +1201,19 @@ class DxfToBimProTests(unittest.TestCase):
             model = ifcopenshell.open(str(output))
         self.assertEqual(len(model.by_type("IfcSlab")), 3)
         self.assertEqual(len(model.by_type("IfcBeam")), len(beams))
+        takeoff = build_takeoff(records)
+        beam_items = [
+            item for item in takeoff["items"]
+            if item["ifc_class"] == "IfcBeam"
+        ]
+        self.assertEqual(len(beam_items), len(beams))
+        self.assertTrue(all(
+            item["construction"]["material_status"]
+            == "STRUCTURAL_SPECIFICATION_PENDING"
+            and item["construction"]["cost_status"]
+            == "PENDING_BUDGET_AND_MARKET_REFERENCE"
+            for item in beam_items
+        ))
 
     def test_existing_interfloor_beam_prevents_duplicate_inference(self):
         def wall_record(name, storey, bounds, bottom_z, top_z):
