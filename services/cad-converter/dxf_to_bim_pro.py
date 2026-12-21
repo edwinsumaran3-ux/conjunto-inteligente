@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.7.4"
+APP_VERSION = "2.7.5"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -352,7 +352,10 @@ def _floor_markers(doc, scale: float, storeys: list) -> list:
             "PLANTA BAJA" in normalized
             or "PRIMER PISO" in normalized
             or "FIRST FLOOR" in normalized
-            or re.search(r"\b(?:PLANTA|PISO|NIVEL|LEVEL)\s*0*1\b", normalized)
+            or re.search(
+                r"\b(?:PLANTA|PISO|NIVEL|LEVEL|FLOOR|STORY|STOREY)\s*0*1\b",
+                normalized,
+            )
         ):
             name = "Planta Baja"
         elif (
@@ -361,7 +364,10 @@ def _floor_markers(doc, scale: float, storeys: list) -> list:
             or "SEGUNDO NIVEL" in normalized
             or "SECOND FLOOR" in normalized
             or "UPPER FLOOR" in normalized
-            or re.search(r"\b(?:PLANTA|PISO|NIVEL|LEVEL)\s*0*2\b", normalized)
+            or re.search(
+                r"\b(?:PLANTA|PISO|NIVEL|LEVEL|FLOOR|STORY|STOREY)\s*0*2\b",
+                normalized,
+            )
         ):
             name = "Planta Alta"
         else:
@@ -379,7 +385,10 @@ def _floor_markers(doc, scale: float, storeys: list) -> list:
 
 def _layer_level_number(layer: str) -> int | None:
     normalized = re.sub(r"[^A-Z0-9]+", " ", (layer or "").upper())
-    match = re.search(r"\b(?:NIVEL|PISO|LEVEL)\s*0*(\d+)\b", normalized)
+    match = re.search(
+        r"\b(?:NIVEL|PISO|PLANTA|LEVEL|FLOOR|STORY|STOREY)\s*0*(\d+)\b",
+        normalized,
+    )
     if not match:
         return None
     number = int(match.group(1))
@@ -463,7 +472,10 @@ def _storeys_from_floor_texts(doc) -> list[Storey] | None:
             "PLANTA BAJA" in normalized
             or "PRIMER PISO" in normalized
             or "FIRST FLOOR" in normalized
-            or re.search(r"\b(?:PLANTA|PISO|NIVEL|LEVEL)\s*0*1\b", normalized)
+            or re.search(
+                r"\b(?:PLANTA|PISO|NIVEL|LEVEL|FLOOR|STORY|STOREY)\s*0*1\b",
+                normalized,
+            )
         ):
             name = "Planta Baja"
         elif (
@@ -472,7 +484,10 @@ def _storeys_from_floor_texts(doc) -> list[Storey] | None:
             or "SEGUNDO NIVEL" in normalized
             or "SECOND FLOOR" in normalized
             or "UPPER FLOOR" in normalized
-            or re.search(r"\b(?:PLANTA|PISO|NIVEL|LEVEL)\s*0*2\b", normalized)
+            or re.search(
+                r"\b(?:PLANTA|PISO|NIVEL|LEVEL|FLOOR|STORY|STOREY)\s*0*2\b",
+                normalized,
+            )
         ):
             name = "Planta Alta"
         else:
@@ -1828,7 +1843,7 @@ def _beam_already_supports_wall(
     return False
 
 
-def _add_interfloor_support_beams(
+def _add_interfloor_support_beams_for_pair(
     recs: list,
     lower: Storey,
     upper: Storey,
@@ -1929,6 +1944,48 @@ def _add_interfloor_support_beams(
             "status": "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING",
         })
     return generated, skipped_existing
+
+
+def _add_interfloor_support_beams_for_storeys(
+    recs: list,
+    storeys: list[Storey],
+    stats: dict | None,
+) -> list:
+    ordered = sorted(storeys, key=lambda storey: storey.elev)
+    wall_storeys = [
+        storey for storey in ordered
+        if any(
+            record.category == "Muros" and record.storey == storey.name
+            for record in recs
+        )
+    ]
+    source_beams = [record for record in recs if record.ifc_class == "IfcBeam"]
+    generated = []
+    skipped_existing = 0
+
+    for lower, upper in zip(wall_storeys, wall_storeys[1:]):
+        beams, skipped = _add_interfloor_support_beams_for_pair(
+            recs, lower, upper, source_beams,
+        )
+        generated.extend(beams)
+        skipped_existing += skipped
+
+    if stats is not None:
+        stats["inferred_interfloor_beams"] = {
+            "generated": len(generated),
+            "items": generated,
+            "skipped_existing": skipped_existing,
+            "depth_m": INTERFLOOR_BEAM_DEPTH_M,
+            "wall_storeys": [storey.name for storey in wall_storeys],
+            "status": (
+                "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING"
+                if generated else
+                "SOURCE_BEAMS_PRESENT" if skipped_existing else
+                "NO_VALID_UPPER_WALL_RUNS" if len(wall_storeys) >= 2 else
+                "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS"
+            ),
+        }
+    return recs
 
 
 def _bounds_gap(first: tuple, second: tuple) -> float:
@@ -3368,10 +3425,7 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
         if any(record.category == "Muros" and record.storey == storey.name for record in recs)
     ]
     generated_interfloor = []
-    generated_interfloor_beams = []
-    skipped_existing_beams = 0
     generated_ground_floor = []
-    source_beams = [record for record in recs if record.ifc_class == "IfcBeam"]
 
     def append_slab(storey: Storey, next_storey: Storey | None, name: str,
                     category: str, system_type: str, material_status: str,
@@ -3518,12 +3572,6 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
             "CONCRETE_GRADE_AND_REINFORCEMENT_PENDING",
             False,
         )
-        beams, skipped = _add_interfloor_support_beams(
-            recs, lower, upper, source_beams,
-        )
-        generated_interfloor_beams.extend(beams)
-        skipped_existing_beams += skipped
-
     roof_generated = False
     if wall_storeys and generate_roof:
         top_storey = wall_storeys[-1]
@@ -3554,18 +3602,6 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
             "generated": len(generated_interfloor),
             "items": generated_interfloor,
             "thickness_m": thickness,
-        }
-        stats["inferred_interfloor_beams"] = {
-            "generated": len(generated_interfloor_beams),
-            "items": generated_interfloor_beams,
-            "skipped_existing": skipped_existing_beams,
-            "depth_m": INTERFLOOR_BEAM_DEPTH_M,
-            "status": (
-                "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING"
-                if generated_interfloor_beams else
-                "SOURCE_BEAMS_PRESENT" if skipped_existing_beams else
-                "NO_VALID_UPPER_WALL_RUNS"
-            ),
         }
         stats["inferred_ground_floor_slab"] = {
             "generated": len(generated_ground_floor),
@@ -4481,14 +4517,6 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 "status": "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS",
                 "wall_storeys": sorted(wall_storeys),
             }
-            stats["inferred_interfloor_beams"] = {
-                "generated": 0,
-                "items": [],
-                "skipped_existing": 0,
-                "depth_m": INTERFLOOR_BEAM_DEPTH_M,
-                "status": "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS",
-                "wall_storeys": sorted(wall_storeys),
-            }
     elif (
         roof_configuration == "pitched"
         and len({marker[2].name for marker in floor_markers}) >= 2
@@ -4509,6 +4537,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         )
     elif stats is not None:
         stats["auto_completion"] = {"status": "DISABLED_BY_DEFAULT"}
+    recs = _add_interfloor_support_beams_for_storeys(recs, storeys, stats)
     if stats is not None:
         stats["preserved_generic_geometry_count"] = sum(
             record.category == "Geometría CAD preservada" for record in recs
