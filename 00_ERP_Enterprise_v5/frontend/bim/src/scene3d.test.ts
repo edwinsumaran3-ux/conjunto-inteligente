@@ -1,7 +1,7 @@
 // @vitest-environment node
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { createEquipmentProxyMeshes, fitCameraPose, ifcDisplayColor, ifcFacadeColor, ifcMaterialPreview, interiorCameraViews } from "./scene3d";
+import { createEquipmentProxyMeshes, fitCameraPose, ifcDisplayColor, ifcFacadeColor, ifcMaterialPreview, interiorCameraViews, pickThroughRoofSurface } from "./scene3d";
 
 const identity = { globalId: "pump-guid", expressID: 7, name: "Bomba B1", ifcType: "IFCPUMP" };
 
@@ -28,6 +28,35 @@ describe("representación 3D paramétrica de activos IFC", () => {
     expect(roofCovering).toEqual(roof);
     expect(floorSlab).toEqual({ transparent: false, opacity: 1, depthWrite: true, renderOrder: 0 });
     expect(beam).toEqual({ transparent: false, opacity: 1, depthWrite: true, renderOrder: 0 });
+  });
+
+  it("permite seleccionar elementos detrás de la cubierta translúcida sin perder la selección de la cubierta", () => {
+    const roof = new THREE.Mesh(
+      new THREE.BoxGeometry(4, 0.2, 4),
+      new THREE.MeshBasicMaterial(),
+    );
+    roof.position.y = 2;
+    roof.userData = { ifcType: "IFCSLAB", predefinedType: "ROOF" };
+    const beam = new THREE.Mesh(
+      new THREE.BoxGeometry(0.2, 0.2, 4),
+      new THREE.MeshBasicMaterial(),
+    );
+    beam.position.y = 1.4;
+    beam.userData = { ifcType: "IFCBEAM" };
+    roof.updateMatrixWorld(true);
+    beam.updateMatrixWorld(true);
+    const raycaster = new THREE.Raycaster(
+      new THREE.Vector3(0, 3, 0),
+      new THREE.Vector3(0, -1, 0),
+    );
+    const hits = raycaster.intersectObjects([roof, beam]);
+
+    expect(hits[0].object).toBe(roof);
+    expect(pickThroughRoofSurface(hits)?.object).toBe(beam);
+    expect(pickThroughRoofSurface([hits[0]])?.object).toBe(roof);
+
+    roof.userData.predefinedType = "FLOOR";
+    expect(pickThroughRoofSurface(hits)?.object).toBe(roof);
   });
 
   it("mantiene la fachada IFC blanca y permite cambiar su color sin alterar otras clases", () => {
