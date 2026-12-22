@@ -85,6 +85,25 @@ const IFC_PREVIEW_COLORS: [RegExp, number][] = [
   [/ifcpump|ifcvalve|ifcflowsegment/i, 0x528579],
   [/ifctank|ifcstorage/i, 0xa0ada7],
 ];
+const ROOF_PREVIEW_OPACITY = 0.32;
+
+export function ifcMaterialPreview(
+  ifcType: string,
+  baseOpacity: number,
+  xray: boolean,
+  selected: boolean,
+) {
+  const shell = SHELL.includes(ifcType.toLowerCase());
+  const ghost = xray && shell && !selected;
+  const equip = xray && !shell;
+  const translucentRoof = /^ifcroof/i.test(ifcType) && !xray;
+  return {
+    transparent: ghost || equip || translucentRoof || baseOpacity < 1,
+    opacity: ghost ? 0.14 : equip ? 0.999 : translucentRoof ? Math.min(baseOpacity, ROOF_PREVIEW_OPACITY) : baseOpacity,
+    depthWrite: !ghost && !translucentRoof,
+    renderOrder: equip ? 5 : translucentRoof ? 1 : 0,
+  };
+}
 
 export function ifcDisplayColor(ifcType: string, source: THREE.Color): THREE.Color {
   const rgb = [source.r, source.g, source.b], neutralWhite = Math.min(...rgb) >= 0.999 && Math.max(...rgb) - Math.min(...rgb) < 0.001;
@@ -848,11 +867,10 @@ export class Viewer {
       const m = o as THREE.Mesh, mat = m.material as THREE.MeshStandardMaterial, u = m.userData, isSel = sel.has(m);
       const isWall = /^ifcwall/i.test(String(u.ifcType ?? ""));
       mat.color.setHex(u.tint ?? (isWall ? this.facadeColor : u.base)); mat.emissive.setHex(isSel ? (u.tint ?? 0x2b4f8f) : 0x000000); mat.emissiveIntensity = isSel ? 0.5 : 1; mat.wireframe = this.wire; mat.clippingPlanes = this.section != null ? [this.clip] : [];
-      const shell = SHELL.includes(String(u.ifcType).toLowerCase()), ghost = this.xray && shell && !isSel;
-      const equip = this.xray && !shell;   // en rayos X el equipo va en la pasada transparente con orden mayor: se dibuja sobre las capas fantasma, sin lavarse
+      const preview = ifcMaterialPreview(String(u.ifcType ?? ""), u.baseOpacity, this.xray, isSel);
       const hiddenMepLayer = u.mepLayer && !this.mepVisibility[u.mepLayer as MepLayer];
       const hiddenInteriorSpace = this.interior?.spaceExpressID === u.expressID && String(u.ifcType).toUpperCase() === "IFCSPACE";
-      mat.transparent = ghost || equip || u.baseOpacity < 1; mat.opacity = ghost ? 0.14 : equip ? 0.999 : u.baseOpacity; mat.depthWrite = !ghost; m.renderOrder = equip ? 5 : 0; m.visible = !u.demoHidden && !u.visualSource && !hiddenMepLayer && !hiddenInteriorSpace && !(this.isolate && sel.size > 0 && !isSel); mat.needsUpdate = true;
+      mat.transparent = preview.transparent; mat.opacity = preview.opacity; mat.depthWrite = preview.depthWrite; m.renderOrder = preview.renderOrder; m.visible = !u.demoHidden && !u.visualSource && !hiddenMepLayer && !hiddenInteriorSpace && !(this.isolate && sel.size > 0 && !isSel); mat.needsUpdate = true;
     });
     this.dirty = true;
   }
