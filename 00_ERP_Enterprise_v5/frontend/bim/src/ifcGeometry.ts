@@ -6,6 +6,7 @@ export interface RawMesh {
   expressID: number;
   globalId: string | null;
   ifcType: string;
+  predefinedType: string | null;
   name: string | null;
   positions: Float32Array; // xyz
   normals: Float32Array; // xyz
@@ -15,7 +16,10 @@ export interface RawMesh {
 }
 export interface IfcLoadResult { modelID: number; schema: string; meshes: RawMesh[]; mep: MepNetwork; api: IfcAPI; }
 
-const val = (x: any): string | null => (x && typeof x === "object" && "value" in x ? String(x.value) : null);
+const val = (x: any): string | null => {
+  if (typeof x === "string") return x;
+  return x && typeof x === "object" && "value" in x ? String(x.value) : null;
+};
 
 export async function openIfc(api: IfcAPI, data: Uint8Array): Promise<IfcLoadResult> {
   const modelID = api.OpenModel(data);
@@ -28,6 +32,7 @@ export async function openIfc(api: IfcAPI, data: Uint8Array): Promise<IfcLoadRes
     const name = val(line?.Name);
     // Nombre de clase por el CÓDIGO de tipo de web-ifc (constructor.name se minifica en el bundle: salía «J1» en el navegador)
     const ifcType = (api.GetNameFromTypeCode(api.GetLineType(modelID, flat.expressID)) || "IFC").toUpperCase();
+    const predefinedType = val(line?.PredefinedType)?.toUpperCase() ?? null;
     for (let i = 0; i < flat.geometries.size(); i++) {
       const g = flat.geometries.get(i);
       const geom = api.GetGeometry(modelID, g.geometryExpressID);
@@ -39,7 +44,7 @@ export async function openIfc(api: IfcAPI, data: Uint8Array): Promise<IfcLoadRes
         positions.set(v.subarray(k * 6, k * 6 + 3), k * 3);
         normals.set(v.subarray(k * 6 + 3, k * 6 + 6), k * 3);
       }
-      meshes.push({ expressID: flat.expressID, globalId, ifcType, name, positions, normals, indices: Uint32Array.from(idx),
+      meshes.push({ expressID: flat.expressID, globalId, ifcType, predefinedType, name, positions, normals, indices: Uint32Array.from(idx),
         matrix: Array.from(g.flatTransformation), color: [g.color.x, g.color.y, g.color.z, g.color.w] });
       geom.delete?.();
     }

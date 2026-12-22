@@ -16,11 +16,17 @@ function unionBounds(meshes: THREE.Mesh[]) {
 }
 
 describe("representación 3D paramétrica de activos IFC", () => {
-  it("deja ver las vigas a través de la cubierta sin volver translúcidos los elementos estructurales", () => {
+  it("deja ver las vigas a través de cubiertas IfcRoof y losas ROOF sin volver translúcidas las losas de piso", () => {
     const roof = ifcMaterialPreview("IFCROOF", 1, false, false);
+    const roofSlab = ifcMaterialPreview("IFCSLAB", 1, false, false, "ROOF");
+    const floorSlab = ifcMaterialPreview("IFCSLAB", 1, false, false, "FLOOR");
+    const roofCovering = ifcMaterialPreview("IFCCOVERING", 1, false, false, "ROOFING");
     const beam = ifcMaterialPreview("IFCBEAM", 1, false, false);
 
     expect(roof).toEqual({ transparent: true, opacity: 0.32, depthWrite: false, renderOrder: 1 });
+    expect(roofSlab).toEqual(roof);
+    expect(roofCovering).toEqual(roof);
+    expect(floorSlab).toEqual({ transparent: false, opacity: 1, depthWrite: true, renderOrder: 0 });
     expect(beam).toEqual({ transparent: false, opacity: 1, depthWrite: true, renderOrder: 0 });
   });
 

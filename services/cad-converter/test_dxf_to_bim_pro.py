@@ -662,6 +662,11 @@ class DxfToBimProTests(unittest.TestCase):
             validate(str(output), logger, express_rules=True)
         self.assertEqual(len(slab_model.by_type("IfcSlab")), 3)
         self.assertEqual(len(slab_model.by_type("IfcRoof")), 0)
+        slab_predefined_types = {
+            slab.PredefinedType for slab in slab_model.by_type("IfcSlab")
+        }
+        self.assertIn("ROOF", slab_predefined_types)
+        self.assertIn("FLOOR", slab_predefined_types)
         self.assertEqual(logger.statements, [])
         for slab in slab_model.by_type("IfcSlab"):
             pset_names = [
@@ -1442,7 +1447,7 @@ class DxfToBimProTests(unittest.TestCase):
             for record in records
         ))
 
-    def test_source_roof_beam_prevents_conceptual_roof_beam_inference(self):
+    def test_source_roof_beam_does_not_suppress_other_conceptual_roof_beams(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
@@ -1504,21 +1509,26 @@ class DxfToBimProTests(unittest.TestCase):
 
         _add_provisional_roof_beams(records, storeys, stats, "flat")
 
-        self.assertEqual(stats["inferred_roof_beams"]["generated"], 0)
-        self.assertEqual(
-            stats["inferred_roof_beams"]["skipped_existing"],
-            1,
-        )
-        self.assertEqual(
-            stats["inferred_roof_beams"]["source_beams_detected"],
-            1,
-        )
+        generated = stats["inferred_roof_beams"]["generated"]
+        self.assertGreater(generated, 0)
         self.assertIn(source_beam, records)
-        self.assertFalse(any(
-            record.psets.get("BIMPro_Source", {}).get("CapaDXF")
-            == "INFERRED_ROOF_BEAM"
-            for record in records
-        ))
+        self.assertEqual(
+            sum(
+                record.psets.get("BIMPro_Source", {}).get("CapaDXF")
+                == "INFERRED_ROOF_BEAM"
+                for record in records
+            ),
+            generated,
+        )
+
+        duplicate_stats = {}
+        _add_provisional_roof_beams(records, storeys, duplicate_stats, "flat")
+
+        self.assertEqual(duplicate_stats["inferred_roof_beams"]["generated"], 0)
+        self.assertEqual(
+            duplicate_stats["inferred_roof_beams"]["skipped_existing"],
+            generated,
+        )
 
     def test_assumes_opening_to_wall_association_only_within_sixty_centimeters(self):
         records = make_opening_wall_records(window_center_y=0.45)
