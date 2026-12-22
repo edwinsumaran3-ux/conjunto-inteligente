@@ -1,7 +1,7 @@
 // @vitest-environment node
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { createEquipmentProxyMeshes, fitCameraPose, ifcDisplayColor, ifcFacadeColor, interiorCameraViews } from "./scene3d";
+import { createEquipmentProxyMeshes, fitCameraPose, ifcDisplayColor, ifcFacadeColor, ifcMaterialPreview, interiorCameraViews } from "./scene3d";
 
 const identity = { globalId: "pump-guid", expressID: 7, name: "Bomba B1", ifcType: "IFCPUMP" };
 
@@ -16,6 +16,14 @@ function unionBounds(meshes: THREE.Mesh[]) {
 }
 
 describe("representación 3D paramétrica de activos IFC", () => {
+  it("deja ver las vigas a través de la cubierta sin volver translúcidos los elementos estructurales", () => {
+    const roof = ifcMaterialPreview("IFCROOF", 1, false, false);
+    const beam = ifcMaterialPreview("IFCBEAM", 1, false, false);
+
+    expect(roof).toEqual({ transparent: true, opacity: 0.32, depthWrite: false, renderOrder: 1 });
+    expect(beam).toEqual({ transparent: false, opacity: 1, depthWrite: true, renderOrder: 0 });
+  });
+
   it("mantiene la fachada IFC blanca y permite cambiar su color sin alterar otras clases", () => {
     const white = new THREE.Color(0xffffff);
     expect(ifcDisplayColor("IFCWALL", white).getHex()).toBe(0xffffff);
