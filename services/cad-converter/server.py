@@ -725,6 +725,26 @@ class Handler(BaseHTTPRequestHandler):
                                 "sus secciones y conexiones no están diseñadas. Requieren revisión "
                                 "estructural profesional y no son aptas para construcción."
                             )
+                        if inferred_beams.get("skipped_opening_conflicts"):
+                            report["warnings"].append(
+                                "Se omitieron vigas inferidas que habrían invadido puertas; revise "
+                                "las aberturas y el apoyo estructural con un profesional."
+                            )
+                    inferred_roof_beams = conversion_stats.get("inferred_roof_beams")
+                    if inferred_roof_beams:
+                        report["inferred_roof_beams"] = inferred_roof_beams
+                        if inferred_roof_beams.get("generated"):
+                            report["warnings"].append(
+                                "Se generaron vigas conceptuales para la cubierta a partir de la "
+                                "huella de los muros superiores; geometría, secciones y conexiones "
+                                "sin diseñar. Solo para visualización y revisión profesional; no "
+                                "aptas para construcción ni costos."
+                            )
+                        if inferred_roof_beams.get("skipped_opening_conflicts"):
+                            report["warnings"].append(
+                                "Se omitieron vigas inferidas que habrían invadido puertas; revise "
+                                "las aberturas y el apoyo estructural con un profesional."
+                            )
                     if len({record.storey for record in records}) > 1:
                         report["warnings"].append(
                             "La asignación y alineación de plantas inferidas deben cotejarse con los planos fuente."
