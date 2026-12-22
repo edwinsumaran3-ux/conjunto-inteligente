@@ -92,11 +92,15 @@ export function ifcMaterialPreview(
   baseOpacity: number,
   xray: boolean,
   selected: boolean,
+  predefinedType = "",
 ) {
-  const shell = SHELL.includes(ifcType.toLowerCase());
+  const type = ifcType.toUpperCase();
+  const slabRoof = type === "IFCSLAB" && predefinedType.toUpperCase() === "ROOF";
+  const coveringRoof = type === "IFCCOVERING" && predefinedType.toUpperCase() === "ROOFING";
+  const shell = SHELL.includes(type.toLowerCase());
   const ghost = xray && shell && !selected;
   const equip = xray && !shell;
-  const translucentRoof = /^ifcroof/i.test(ifcType) && !xray;
+  const translucentRoof = (/^IFCROOF/i.test(type) || slabRoof || coveringRoof) && !xray;
   return {
     transparent: ghost || equip || translucentRoof || baseOpacity < 1,
     opacity: ghost ? 0.14 : equip ? 0.999 : translucentRoof ? Math.min(baseOpacity, ROOF_PREVIEW_OPACITY) : baseOpacity,
@@ -666,7 +670,7 @@ export class Viewer {
       const sourceColor = new THREE.Color(m.color[0], m.color[1], m.color[2]);
       const mat = new THREE.MeshStandardMaterial({ color: ifcFacadeColor(m.ifcType, sourceColor, this.facadeColor), transparent: m.color[3] < 1, opacity: m.color[3], side: THREE.DoubleSide, metalness: 0.08, roughness: 0.68 });
       const mesh = new THREE.Mesh(geo, mat); mesh.matrixAutoUpdate = false; mesh.matrix.fromArray(m.matrix);
-      mesh.userData = { globalId: m.globalId, name: m.name, ifcType: m.ifcType, expressID: m.expressID, base: mat.color.getHex(), baseOpacity: m.color[3], tint: null as number | null };
+      mesh.userData = { globalId: m.globalId, name: m.name, ifcType: m.ifcType, predefinedType: m.predefinedType, expressID: m.expressID, base: mat.color.getHex(), baseOpacity: m.color[3], tint: null as number | null };
       g.add(mesh); (this.byExpress.get(m.expressID) ?? this.byExpress.set(m.expressID, []).get(m.expressID)!).push(mesh);
       if (m.globalId) (this.byGlobal.get(m.globalId) ?? this.byGlobal.set(m.globalId, []).get(m.globalId)!).push(mesh);
       const source = sources.get(m.expressID) ?? { identity: { globalId: m.globalId, expressID: m.expressID, name: m.name, ifcType: m.ifcType }, meshes: [] };
@@ -867,7 +871,13 @@ export class Viewer {
       const m = o as THREE.Mesh, mat = m.material as THREE.MeshStandardMaterial, u = m.userData, isSel = sel.has(m);
       const isWall = /^ifcwall/i.test(String(u.ifcType ?? ""));
       mat.color.setHex(u.tint ?? (isWall ? this.facadeColor : u.base)); mat.emissive.setHex(isSel ? (u.tint ?? 0x2b4f8f) : 0x000000); mat.emissiveIntensity = isSel ? 0.5 : 1; mat.wireframe = this.wire; mat.clippingPlanes = this.section != null ? [this.clip] : [];
-      const preview = ifcMaterialPreview(String(u.ifcType ?? ""), u.baseOpacity, this.xray, isSel);
+      const preview = ifcMaterialPreview(
+        String(u.ifcType ?? ""),
+        u.baseOpacity,
+        this.xray,
+        isSel,
+        String(u.predefinedType ?? ""),
+      );
       const hiddenMepLayer = u.mepLayer && !this.mepVisibility[u.mepLayer as MepLayer];
       const hiddenInteriorSpace = this.interior?.spaceExpressID === u.expressID && String(u.ifcType).toUpperCase() === "IFCSPACE";
       mat.transparent = preview.transparent; mat.opacity = preview.opacity; mat.depthWrite = preview.depthWrite; m.renderOrder = preview.renderOrder; m.visible = !u.demoHidden && !u.visualSource && !hiddenMepLayer && !hiddenInteriorSpace && !(this.isolate && sel.size > 0 && !isSel); mat.needsUpdate = true;

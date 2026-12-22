@@ -40,7 +40,7 @@ class ConverterOutputTests(unittest.TestCase):
                 "gate": {"state": "BORRADOR", "pending_findings": 1},
                 "verifications": {"ifc_opens": "pass"},
                 "ifc_sha256": ifc_hash,
-                "header": {"converter_version": "2.7.7"},
+                "header": {"converter_version": "2.7.8"},
                 "findings": [{
                     "id": "WALL-THICKNESS-ASSUMED",
                     "severity": "MEDIA",
@@ -54,7 +54,7 @@ class ConverterOutputTests(unittest.TestCase):
         approval_request = {
             "ifc_sha256": ifc_hash,
             "report_sha256": report_hash,
-            "report_version": "2.7.7",
+            "report_version": "2.7.8",
             "decisions": [{
                 "finding_id": "WALL-THICKNESS-ASSUMED",
                 "decision": "ACCEPT_AS_IS",

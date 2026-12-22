@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.7.7"
+APP_VERSION = "2.7.8"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -3259,21 +3259,8 @@ def _add_provisional_roof_beams(
     roof_records = [record for record in recs if record.category == "Cubiertas"]
     source_beams = [
         record for record in recs
-        if record.ifc_class == "IfcBeam"
+        if record.ifc_class == "IfcBeam" and record.storey == top_storey.name
     ]
-    top_storey_beams = [
-        record for record in source_beams
-        if record.storey == top_storey.name
-    ]
-    if top_storey_beams:
-        record_result(
-            [],
-            len(top_storey_beams),
-            storey=top_storey.name,
-            source_beams_detected=len(top_storey_beams),
-            empty_status="SOURCE_BEAMS_PRESENT",
-        )
-        return recs
 
     explicit_roofs = [
         record for record in roof_records

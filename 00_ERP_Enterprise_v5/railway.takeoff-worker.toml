@@ -1,0 +1,7 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+startCommand = "python -m backend.app.modules.digital_twin.takeoff_worker"
+restartPolicyType = "ALWAYS"

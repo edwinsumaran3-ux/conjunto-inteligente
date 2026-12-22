@@ -48,6 +48,17 @@ El tenant local y el usuario de acceso están en `C:\Users\LasPa\AppData\Local\C
 
 La base nueva empieza vacía. El IFC demo se sirve desde la app, pero el dashboard mostrará cero nodos, puntos y modelos hasta importar o registrar datos. Después de crear nodos del gemelo, el laboratorio permite asociar sensores virtuales a ellos. Los datos se identifican explícitamente como sintéticos y no representan mediciones de campo.
 
+## Worker de presupuestos BIM
+
+La API encola cada takeoff y el worker independiente consume los estados `queued`, incluidos los documentos en borrador. Sin el worker, el informe permanece en cola y no se genera presupuesto aunque existan precios. El worker obtiene los precios de materiales activos y sus observaciones más recientes; no inventa precios faltantes.
+
+Para producción, crea un servicio Railway adicional desde la carpeta `00_ERP_Enterprise_v5` y usa el archivo de configuración `railway.takeoff-worker.toml`. Configura en ese servicio:
+
+- `DATABASE_URL`: la misma URL PostgreSQL asíncrona que usa `erp-api`.
+- `TAKEOFF_WORKER_TENANT_IDS`: UUID de cada tenant que debe procesar, separados por comas. Obtén cada UUID desde `GET /api/v1/tenants/current` con una sesión de ese tenant.
+
+El worker no expone HTTP; no necesita healthcheck. El proceso reclama los trabajos `queued`, registra errores como fallidos y vuelve a intentar los trabajos cuyo lease haya expirado. No pongas URLs ni credenciales de producción en el repositorio.
+
 ## Órdenes de mantenimiento, residentes y proveedores
 
 La migración `0013_maintenance_operations` agrega perfiles de residentes vinculados a usuarios existentes, asignaciones históricas de unidades, proveedores y órdenes operativas. Las tablas nuevas aplican RLS con `app.current_tenant_id`; el readiness exige las tablas principales de esta fase.
