@@ -1163,7 +1163,7 @@ class DxfToBimProTests(unittest.TestCase):
             record for record in records
             if record.ifc_class == "IfcBeam"
             and record.psets["BIMPro_Source"]["CapaDXF"]
-            == "INFERRED_INTERFLOOR_SUPPORT_BEAM"
+            == "INFERRED_INTERFLOOR_COLUMN_TIE_BEAM"
         ]
         interfloor = next(
             record for record in slabs
@@ -1182,7 +1182,7 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
         self.assertEqual(
             stats["inferred_interfloor_beams"]["status"],
-            "DISABLED_BY_DEFAULT",
+            "NO_SOURCE_COLUMNS_AT_INTERFLOOR",
         )
         self.assertTrue(stats["inferred_roof"]["generated"])
         with tempfile.TemporaryDirectory() as directory:
@@ -1218,7 +1218,7 @@ class DxfToBimProTests(unittest.TestCase):
             for item in beam_items
         ))
 
-    def test_interfloor_support_beam_inference_is_disabled_for_floor_layers(self):
+    def test_interfloor_beams_require_slab_and_source_columns(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
@@ -1246,13 +1246,13 @@ class DxfToBimProTests(unittest.TestCase):
             record for record in records
             if record.ifc_class == "IfcBeam"
             and record.psets["BIMPro_Source"]["CapaDXF"]
-            == "INFERRED_INTERFLOOR_SUPPORT_BEAM"
+            == "INFERRED_INTERFLOOR_COLUMN_TIE_BEAM"
         ]
         self.assertFalse(inferred_beams)
         self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
         self.assertEqual(
             stats["inferred_interfloor_beams"]["status"],
-            "DISABLED_BY_DEFAULT",
+            "NO_INTERFLOOR_SLAB",
         )
         self.assertEqual(
             stats["inferred_interfloor_beams"]["wall_storeys"],
@@ -1261,64 +1261,67 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertFalse(any(record.ifc_class == "IfcSlab" for record in records))
 
     def test_existing_interfloor_beam_prevents_duplicate_inference(self):
-        def wall_record(name, storey, bounds, bottom_z, top_z):
-            x0, y0, x1, y1 = bounds
-            corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        def column_record(name, x, handle):
+            corners = [
+                (x - 0.15, -0.15), (x + 0.15, -0.15),
+                (x + 0.15, 0.15), (x - 0.15, 0.15),
+            ]
             verts = (
-                [(x, y, bottom_z) for x, y in corners]
-                + [(x, y, top_z) for x, y in corners]
+                [(px, py, 0.0) for px, py in corners]
+                + [(px, py, 6.4) for px, py in corners]
             )
             return MeshRec(
                 name=name,
-                category="Muros",
-                ifc_class="IfcWall",
-                storey=storey,
-                elev=bottom_z,
-                color=(0.5, 0.5, 0.5, 0.0),
-                verts=verts,
-                tris=[],
-                psets={"BIMPro_Source": {}},
-                handle="",
-            )
-
-        def beam_record():
-            corners = [(0, 0), (6, 0), (6, 0.20), (0, 0.20)]
-            verts = (
-                [(x, y, 2.7) for x, y in corners]
-                + [(x, y, 3.0) for x, y in corners]
-            )
-            return MeshRec(
-                name="Viga DXF",
-                category="Vigas",
-                ifc_class="IfcBeam",
+                category="Columnas",
+                ifc_class="IfcColumn",
                 storey="Planta Baja",
-                elev=2.7,
+                elev=0.0,
                 color=(0.5, 0.5, 0.5, 0.0),
                 verts=verts,
                 tris=[],
-                psets={"BIMPro_Source": {}},
-                handle="",
+                psets={"BIMPro_Source": {"Origin": "DXF", "CapaDXF": "COLUM"}},
+                handle=handle,
             )
 
-        lower_walls = [
-            wall_record("Muro inferior sur", "Planta Baja", (0, 0, 6, 0.12), 0, 3),
-            wall_record("Muro inferior norte", "Planta Baja", (0, 3.88, 6, 4), 0, 3),
-            wall_record("Muro inferior oeste", "Planta Baja", (0, 0.12, 0.12, 3.88), 0, 3),
-            wall_record("Muro inferior este", "Planta Baja", (5.88, 0.12, 6, 3.88), 0, 3),
-        ]
-        records = lower_walls + [
-            wall_record("Muro superior sur", "Planta Alta", (0, 0, 6, 0.12), 3, 6),
-            beam_record(),
-        ]
+        slab_corners = [(0, -1), (6, -1), (6, 1), (0, 1)]
+        slab_verts = (
+            [(x, y, 3.0) for x, y in slab_corners]
+            + [(x, y, 3.15) for x, y in slab_corners]
+        )
+        beam_corners = [(0, -0.06), (6, -0.06), (6, 0.06), (0, 0.06)]
+        beam_verts = (
+            [(x, y, 2.8) for x, y in beam_corners]
+            + [(x, y, 3.0) for x, y in beam_corners]
+        )
+        slab = MeshRec(
+            name="Losa intermedia",
+            category="Losas",
+            ifc_class="IfcSlab",
+            storey="Planta Baja",
+            elev=3.0,
+            color=(0.5, 0.5, 0.5, 0.0),
+            verts=slab_verts,
+            tris=[],
+            psets={"BIMPro_Source": {}},
+            handle="",
+        )
+        beam = MeshRec(
+            name="Viga DXF",
+            category="Vigas",
+            ifc_class="IfcBeam",
+            storey="Planta Baja",
+            elev=2.8,
+            color=(0.5, 0.5, 0.5, 0.0),
+            verts=beam_verts,
+            tris=[],
+            psets={"BIMPro_Source": {}},
+            handle="B1",
+        )
+        records = [column_record("Pilar A", 0.0, "C1"),
+                   column_record("Pilar B", 6.0, "C2"), slab, beam]
         stats = {}
 
         storeys = [Storey("Planta Baja", 0, 3), Storey("Planta Alta", 3, 6)]
-        _add_provisional_residential_slabs(
-            records,
-            storeys,
-            stats,
-            generate_roof=False,
-        )
         _add_interfloor_support_beams_for_storeys(records, storeys, stats)
 
         self.assertEqual(
@@ -1328,8 +1331,97 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
         self.assertEqual(
             stats["inferred_interfloor_beams"]["status"],
-            "DISABLED_BY_DEFAULT",
+            "EXISTING_BEAMS_PRESERVED",
         )
+
+    def test_interfloor_tie_beams_follow_adjacent_columns_at_slab_underside(self):
+        def column_record(name, x, y, handle, origin="DXF"):
+            corners = [
+                (x - 0.15, y - 0.15), (x + 0.15, y - 0.15),
+                (x + 0.15, y + 0.15), (x - 0.15, y + 0.15),
+            ]
+            verts = (
+                [(px, py, 0.0) for px, py in corners]
+                + [(px, py, 6.4) for px, py in corners]
+            )
+            return MeshRec(
+                name=name,
+                category="Columnas",
+                ifc_class="IfcColumn",
+                storey="Planta Baja",
+                elev=0.0,
+                color=(0.5, 0.5, 0.5, 0.0),
+                verts=verts,
+                tris=[],
+                psets={"BIMPro_Source": {"Origin": origin, "CapaDXF": "COLUM"}},
+                handle=handle,
+            )
+
+        def box_record(name, category, ifc_class, storey, bounds, bottom_z, top_z):
+            x0, y0, x1, y1 = bounds
+            corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            verts = (
+                [(x, y, bottom_z) for x, y in corners]
+                + [(x, y, top_z) for x, y in corners]
+            )
+            return MeshRec(
+                name=name,
+                category=category,
+                ifc_class=ifc_class,
+                storey=storey,
+                elev=bottom_z,
+                color=(0.5, 0.5, 0.5, 0.0),
+                verts=verts,
+                tris=[],
+                psets={"BIMPro_Source": {}},
+                handle="",
+            )
+
+        records = [
+            column_record("Pilar 1", 0.0, 0.0, "C1"),
+            column_record("Pilar 2", 3.0, 0.0, "C2"),
+            column_record("Pilar 3", 6.0, 0.0, "C3"),
+            column_record("Columna conceptual", 4.5, 0.0, "AUTO1", "GENERATED"),
+            box_record(
+                "Muro superior", "Muros", "IfcWall", "Planta Alta",
+                (0.0, 1.45, 6.0, 1.55), 3.2, 6.4,
+            ),
+            box_record(
+                "Losa intermedia", "Losas", "IfcSlab", "Planta Baja",
+                (-0.5, -0.5, 6.5, 2.0), 3.2, 3.35,
+            ),
+        ]
+        stats = {}
+        storeys = [Storey("Planta Baja", 0.0, 3.2), Storey("Planta Alta", 3.2, 6.4)]
+
+        _add_interfloor_support_beams_for_storeys(records, storeys, stats)
+
+        beams = [
+            record for record in records
+            if record.ifc_class == "IfcBeam"
+            and record.psets["BIMPro_Source"]["CapaDXF"]
+            == "INFERRED_INTERFLOOR_COLUMN_TIE_BEAM"
+        ]
+        self.assertEqual(len(beams), 2)
+        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 2)
+        self.assertEqual(
+            stats["inferred_interfloor_beams"]["status"],
+            "GENERATED_FROM_ADJACENT_COLUMNS",
+        )
+        self.assertTrue(all(record.storey == "Planta Baja" for record in beams))
+        for record in beams:
+            self.assertAlmostEqual(max(point[2] for point in record.verts), 3.2)
+            self.assertAlmostEqual(
+                max(point[2] for point in record.verts)
+                - min(point[2] for point in record.verts),
+                0.20,
+            )
+            self.assertAlmostEqual(
+                max(point[1] for point in record.verts)
+                - min(point[1] for point in record.verts),
+                0.12,
+            )
+        self.assertTrue(all(abs(record.center[1]) < 0.01 for record in beams))
 
     def test_generates_roof_and_conceptual_beams_for_single_storey_residential_house(self):
         document = ezdxf.new("R2018", setup=True)
