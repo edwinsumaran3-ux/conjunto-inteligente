@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.7.5"
+APP_VERSION = "2.7.6"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -1843,15 +1843,40 @@ def _beam_already_supports_wall(
     return False
 
 
+def _beam_overlaps_door(beam_verts: list, records: list) -> bool:
+    if not beam_verts:
+        return False
+    beam_bounds = [
+        (min(point[axis] for point in beam_verts), max(point[axis] for point in beam_verts))
+        for axis in range(3)
+    ]
+    for door in records:
+        if door.ifc_class != "IfcDoor" or not door.verts:
+            continue
+        door_bounds = [
+            (min(point[axis] for point in door.verts), max(point[axis] for point in door.verts))
+            for axis in range(3)
+        ]
+        overlaps = [
+            min(beam_bounds[axis][1], door_bounds[axis][1])
+            - max(beam_bounds[axis][0], door_bounds[axis][0])
+            for axis in range(3)
+        ]
+        if all(overlap > 0.02 for overlap in overlaps):
+            return True
+    return False
+
+
 def _add_interfloor_support_beams_for_pair(
     recs: list,
     lower: Storey,
     upper: Storey,
     source_beams: list[MeshRec],
-) -> tuple[list[dict], int]:
+) -> tuple[list[dict], int, int]:
     beam_rule = next(rule for rule in DEFAULT_RULES if rule.ifc_class == "IfcBeam")
     generated = []
     skipped_existing = 0
+    skipped_opening_conflicts = 0
     upper_walls = [
         record for record in recs
         if record.category == "Muros" and record.storey == upper.name
@@ -1884,6 +1909,9 @@ def _add_interfloor_support_beams_for_pair(
         verts, tris = _flat_slab_mesh(
             corners, bottom_z, INTERFLOOR_BEAM_DEPTH_M,
         )
+        if _beam_overlaps_door(verts, recs):
+            skipped_opening_conflicts += 1
+            continue
         name = f"Viga provisional bajo muro de {upper.name} {len(generated) + 1:02d}"
         psets = {
             "BIMPro_Source": {
@@ -1943,7 +1971,7 @@ def _add_interfloor_support_beams_for_pair(
             "depth_m": INTERFLOOR_BEAM_DEPTH_M,
             "status": "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING",
         })
-    return generated, skipped_existing
+    return generated, skipped_existing, skipped_opening_conflicts
 
 
 def _add_interfloor_support_beams_for_storeys(
@@ -1962,25 +1990,29 @@ def _add_interfloor_support_beams_for_storeys(
     source_beams = [record for record in recs if record.ifc_class == "IfcBeam"]
     generated = []
     skipped_existing = 0
+    skipped_opening_conflicts = 0
 
     for lower, upper in zip(wall_storeys, wall_storeys[1:]):
-        beams, skipped = _add_interfloor_support_beams_for_pair(
+        beams, skipped, skipped_doors = _add_interfloor_support_beams_for_pair(
             recs, lower, upper, source_beams,
         )
         generated.extend(beams)
         skipped_existing += skipped
+        skipped_opening_conflicts += skipped_doors
 
     if stats is not None:
         stats["inferred_interfloor_beams"] = {
             "generated": len(generated),
             "items": generated,
             "skipped_existing": skipped_existing,
+            "skipped_opening_conflicts": skipped_opening_conflicts,
             "depth_m": INTERFLOOR_BEAM_DEPTH_M,
             "wall_storeys": [storey.name for storey in wall_storeys],
             "status": (
                 "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING"
                 if generated else
                 "SOURCE_BEAMS_PRESENT" if skipped_existing else
+                "SKIPPED_DOOR_CONFLICTS" if skipped_opening_conflicts else
                 "NO_VALID_UPPER_WALL_RUNS" if len(wall_storeys) >= 2 else
                 "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS"
             ),
@@ -3100,6 +3132,371 @@ def _add_provisional_pitched_roof(recs: list, storeys: list, stats: dict | None)
         "estructura, material y drenaje sin diseñar; no apta para construcción",
         area, pitch_percent,
     )
+    return recs
+
+
+def _roof_beam_prism(start: tuple, end: tuple, width_axis: tuple,
+                     width: float, depth: float) -> tuple:
+    direction = tuple(end[index] - start[index] for index in range(3))
+    length = math.sqrt(sum(value * value for value in direction))
+    if length <= 1e-6 or width <= 0 or depth <= 0:
+        return [], []
+    direction = tuple(value / length for value in direction)
+    normal = (
+        width_axis[1] * direction[2] - width_axis[2] * direction[1],
+        width_axis[2] * direction[0] - width_axis[0] * direction[2],
+        width_axis[0] * direction[1] - width_axis[1] * direction[0],
+    )
+    normal_length = math.sqrt(sum(value * value for value in normal))
+    if normal_length <= 1e-6:
+        return [], []
+    normal = tuple(value / normal_length for value in normal)
+    if normal[2] < 0:
+        normal = tuple(-value for value in normal)
+
+    centers = [
+        tuple(point[index] - normal[index] * depth / 2 for index in range(3))
+        for point in (start, end)
+    ]
+    verts = []
+    for center in centers:
+        for width_sign, depth_sign in (
+            (-1, -1), (1, -1), (1, 1), (-1, 1),
+        ):
+            verts.append(tuple(
+                center[index]
+                + width_axis[index] * width * width_sign / 2
+                + normal[index] * depth * depth_sign / 2
+                for index in range(3)
+            ))
+    tris = [
+        (0, 1, 2), (0, 2, 3),
+        (4, 6, 5), (4, 7, 6),
+        (0, 4, 5), (0, 5, 1),
+        (1, 5, 6), (1, 6, 2),
+        (2, 6, 7), (2, 7, 3),
+        (3, 7, 4), (3, 4, 0),
+    ]
+    return verts, tris
+
+
+def _beam_bounds_overlap(first: list, second: MeshRec) -> bool:
+    if not first or not second.verts:
+        return False
+    bounds = []
+    for verts in (first, second.verts):
+        bounds.append(tuple(
+            (min(point[axis] for point in verts), max(point[axis] for point in verts))
+            for axis in range(3)
+        ))
+    overlap = [
+        max(0.0, min(bounds[0][axis][1], bounds[1][axis][1])
+            - max(bounds[0][axis][0], bounds[1][axis][0]))
+        for axis in range(3)
+    ]
+    first_volume = math.prod(max(0.0, high - low) for low, high in bounds[0])
+    second_volume = math.prod(max(0.0, high - low) for low, high in bounds[1])
+    overlap_volume = math.prod(overlap)
+    return (
+        min(first_volume, second_volume) > 1e-6
+        and overlap_volume / min(first_volume, second_volume) >= 0.60
+    )
+
+
+def _add_provisional_roof_beams(
+    recs: list,
+    storeys: list[Storey],
+    stats: dict | None,
+    roof_profile: str,
+) -> list:
+    def record_result(generated: list, skipped_existing: int, **details):
+        empty_status = details.pop("empty_status", "NO_RELIABLE_ROOF_SUPPORT_GEOMETRY")
+        skipped_opening_conflicts = details.get("skipped_opening_conflicts", 0)
+        result = {
+            "generated": len(generated),
+            "items": generated,
+            "skipped_existing": skipped_existing,
+            "status": (
+                "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING"
+                if generated else
+                "SOURCE_BEAMS_PRESENT" if skipped_existing else
+                "SKIPPED_DOOR_CONFLICTS" if skipped_opening_conflicts else
+                empty_status
+            ),
+            **details,
+        }
+        if stats is not None:
+            stats["inferred_roof_beams"] = result
+        return result
+
+    ordered = sorted(storeys, key=lambda storey: storey.elev)
+    wall_storeys = [
+        storey for storey in ordered
+        if any(record.category == "Muros" and record.storey == storey.name for record in recs)
+    ]
+    if not wall_storeys:
+        record_result([], 0)
+        return recs
+
+    top_storey = wall_storeys[-1]
+    top_walls = [
+        record for record in recs
+        if record.category == "Muros" and record.storey == top_storey.name
+    ]
+    components = _wall_components(top_walls)
+    if not components:
+        record_result([], 0)
+        return recs
+    main_walls = max(components, key=lambda component: len(component["records"]))["records"]
+    hull = _convex_hull_xy([
+        point for record in main_walls for point in record.verts
+    ])
+    area = poly_area(hull)
+    if len(hull) < 3 or area < 1.0:
+        record_result([], 0)
+        return recs
+
+    wall_top = max(point[2] for record in main_walls for point in record.verts)
+    center_x = sum(point[0] for point in hull) / len(hull)
+    center_y = sum(point[1] for point in hull) / len(hull)
+    xx = sum((point[0] - center_x) ** 2 for point in hull) / len(hull)
+    yy = sum((point[1] - center_y) ** 2 for point in hull) / len(hull)
+    xy = sum((point[0] - center_x) * (point[1] - center_y) for point in hull) / len(hull)
+    angle = 0.5 * math.atan2(2 * xy, xx - yy)
+    along_axis = (math.cos(angle), math.sin(angle), 0.0)
+    transverse_axis = (-math.sin(angle), math.cos(angle), 0.0)
+    local = [
+        (
+            (x - center_x) * along_axis[0] + (y - center_y) * along_axis[1],
+            (x - center_x) * transverse_axis[0] + (y - center_y) * transverse_axis[1],
+        )
+        for x, y in hull
+    ]
+    min_u, max_u = min(point[0] for point in local), max(point[0] for point in local)
+    min_v, max_v = min(point[1] for point in local), max(point[1] for point in local)
+    half_span = (max_v - min_v) / 2
+    if max_u - min_u < 1.0 or half_span < 0.5:
+        record_result([], 0)
+        return recs
+
+    roof_records = [record for record in recs if record.category == "Cubiertas"]
+    explicit_roofs = [
+        record for record in roof_records
+        if record.psets.get("BIMPro_Source", {}).get("CapaDXF")
+        not in {"INFERRED_ROOF", "INFERRED_AZOTEA_SLAB"}
+    ]
+    inferred_roof = bool(roof_records) and not explicit_roofs
+    if explicit_roofs:
+        roof_min_z = min(point[2] for roof in explicit_roofs for point in roof.verts)
+        roof_max_z = max(point[2] for roof in explicit_roofs for point in roof.verts)
+        if roof_max_z - roof_min_z > 0.30:
+            roof_profile = "pitched"
+        else:
+            roof_profile = "flat"
+    elif roof_records:
+        roof = roof_records[0]
+        roof_data = roof.psets.get("BIMPro_Roof", {})
+        if roof_data.get("RoofType") == "PITCHED_GABLE":
+            roof_profile = "pitched"
+        elif roof_data.get("RoofType") == "ACCESSIBLE_FLAT_SLAB":
+            roof_profile = "flat"
+    elif not roof_records:
+        record_result([], 0)
+        return recs
+
+    roof_data = (
+        roof_records[0].psets.get("BIMPro_Roof", {})
+        if roof_records else {}
+    )
+    roof_construction = (
+        roof_records[0].psets.get("BIMPro_Construction", {})
+        if roof_records else {}
+    )
+    roof_thickness = roof_data.get(
+        "Thickness_m", roof_construction.get("Thickness_m", 0.15),
+    )
+    if not isinstance(roof_thickness, (int, float)) or roof_thickness <= 0:
+        roof_thickness = 0.15
+    pitch_percent = roof_data.get("PitchPercent", 30.0)
+    if not isinstance(pitch_percent, (int, float)) or pitch_percent <= 0:
+        pitch_percent = 30.0
+    if explicit_roofs and roof_profile == "pitched":
+        peak_z = max(point[2] for roof in explicit_roofs for point in roof.verts)
+        pitch_percent = max(1.0, min(200.0, (peak_z - wall_top) / half_span * 100))
+
+    depth = 0.20
+    width = 0.12
+    station_spacing = 1.20 if roof_profile == "pitched" else 2.40
+    station_count = max(1, math.ceil((max_u - min_u) / station_spacing))
+    stations = [
+        min_u + (max_u - min_u) * (index + 0.5) / station_count
+        for index in range(station_count)
+    ]
+
+    def section_at(u: float) -> tuple[float, float] | None:
+        intersections = []
+        for start, end in zip(local, local[1:] + local[:1]):
+            u0, v0 = start
+            u1, v1 = end
+            if abs(u1 - u0) <= 1e-8:
+                if abs(u - u0) <= 1e-6:
+                    intersections.extend((v0, v1))
+                continue
+            if min(u0, u1) - 1e-8 <= u <= max(u0, u1) + 1e-8:
+                ratio = (u - u0) / (u1 - u0)
+                if -1e-8 <= ratio <= 1 + 1e-8:
+                    intersections.append(v0 + ratio * (v1 - v0))
+        if len(intersections) < 2:
+            return None
+        return min(intersections), max(intersections)
+
+    generated = []
+    skipped_existing = 0
+    skipped_opening_conflicts = 0
+    source_beams = [
+        record for record in recs
+        if record.ifc_class == "IfcBeam" and record.storey == top_storey.name
+    ]
+    beam_rule = next(rule for rule in DEFAULT_RULES if rule.ifc_class == "IfcBeam")
+
+    def world_point(u: float, v: float, z: float) -> tuple:
+        return (
+            center_x + u * along_axis[0] + v * transverse_axis[0],
+            center_y + u * along_axis[1] + v * transverse_axis[1],
+            z,
+        )
+
+    def append_beam(start: tuple, end: tuple, role: str):
+        nonlocal skipped_existing, skipped_opening_conflicts
+        verts, tris = _roof_beam_prism(start, end, along_axis, width, depth)
+        if not tris:
+            return
+        if _beam_overlaps_door(verts, recs):
+            skipped_opening_conflicts += 1
+            return
+        if any(_beam_bounds_overlap(verts, beam) for beam in source_beams):
+            skipped_existing += 1
+            return
+        name = f"Viga provisional de cubierta {len(generated) + 1:02d}"
+        psets = {
+            "BIMPro_Source": {
+                "CapaDXF": "INFERRED_ROOF_BEAM",
+                "CapaDXFOriginal": "",
+                "Handle": "",
+                "Regla": "Top-storey wall footprint and requested roof profile",
+                "UnitOverride": "inferred",
+                "UnitScaleToMeters": 1.0,
+                "Conversor": APP_NAME + " " + APP_VERSION,
+                "Revision": "DRAFT",
+            },
+            "BIMPro_Construction": {
+                "SystemType": "PROVISIONAL_ROOF_FRAMING_BEAM",
+                "MemberRole": role,
+                "GeometryStatus": "INFERRED_FROM_TOP_STOREY_WALL_FOOTPRINT",
+                "MaterialStatus": "STRUCTURAL_SPECIFICATION_PENDING",
+                "MaterialSpecification": "PENDING_PROJECT_SPECIFICATION",
+                "Thickness_m": depth,
+                "BeamWidth_m": width,
+                "BeamDepth_m": depth,
+                "FootprintArea_m2": round(
+                    math.sqrt(sum((end[axis] - start[axis]) ** 2 for axis in range(3)))
+                    * width,
+                    3,
+                ),
+                "SupportStorey": top_storey.name,
+                "StructuralDesignStatus": "NOT_DESIGNED",
+                "RequiresProfessionalReview": True,
+                "CostStatus": "PENDING_BUDGET_AND_MARKET_REFERENCE",
+                "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
+            },
+        }
+        recs.append(MeshRec(
+            name=name,
+            category="Vigas",
+            ifc_class="IfcBeam",
+            storey=top_storey.name,
+            elev=min(point[2] for point in verts),
+            color=beam_rule.color,
+            verts=verts,
+            tris=tris,
+            psets=psets,
+            handle="",
+            is_space=False,
+            center=tuple(
+                sum(point[axis] for point in verts) / len(verts)
+                for axis in range(3)
+            ),
+        ))
+        generated.append({
+            "name": name,
+            "storey": top_storey.name,
+            "member_role": role,
+            "length_m": round(
+                math.sqrt(sum((end[axis] - start[axis]) ** 2 for axis in range(3))),
+                3,
+            ),
+            "width_m": width,
+            "depth_m": depth,
+            "status": "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING",
+        })
+
+    for u in stations:
+        section = section_at(u)
+        if section is None:
+            continue
+        v_min, v_max = section
+        if roof_profile == "pitched":
+            center_v = (min_v + max_v) / 2
+            for eave_v, ridge_v in (
+                (v_min, center_v), (v_max, center_v),
+            ):
+                eave_height = wall_top + (pitch_percent / 100) * (
+                    half_span - abs(eave_v - center_v)
+                )
+                ridge_height = wall_top + (pitch_percent / 100) * half_span
+                underside_start = world_point(
+                    u, eave_v, eave_height - roof_thickness,
+                )
+                underside_end = world_point(
+                    u, ridge_v, ridge_height - roof_thickness,
+                )
+                append_beam(
+                    underside_start,
+                    underside_end,
+                    "CONCEPTUAL_PITCHED_ROOF_RAFTER",
+                )
+        else:
+            underside_z = wall_top
+            append_beam(
+                world_point(u, v_min, underside_z),
+                world_point(u, v_max, underside_z),
+                "CONCEPTUAL_FLAT_ROOF_SUPPORT",
+            )
+
+    record_result(
+        generated,
+        skipped_existing,
+        storey=top_storey.name,
+        profile=roof_profile.upper(),
+        footprint_method="CONVEX_HULL_OF_MAIN_TOP_STOREY_WALL_COMPONENT",
+        footprint_area_m2=round(area, 3),
+        beam_width_m=width,
+        beam_depth_m=depth,
+        spacing_m=station_spacing,
+        inferred_roof=inferred_roof,
+        skipped_opening_conflicts=skipped_opening_conflicts,
+        empty_status=(
+            "SOURCE_BEAMS_PRESENT" if skipped_existing else
+            "SKIPPED_DOOR_CONFLICTS" if skipped_opening_conflicts else
+            "NO_RELIABLE_ROOF_SUPPORT_GEOMETRY"
+        ),
+    )
+    if generated:
+        log.warning(
+            "Se generaron %d vigas conceptuales de cubierta sin diseño estructural; "
+            "solo para visualización y revisión profesional",
+            len(generated),
+        )
     return recs
 
 
@@ -4501,7 +4898,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         "residential-slabs-015",
         "residential-slabs-015-pitched",
     }:
-        if len(wall_storeys) >= 2:
+        if wall_storeys:
             if roof_configuration == "residential-slabs-015":
                 recs = _add_provisional_residential_slabs(recs, storeys, stats)
             else:
@@ -4514,14 +4911,28 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 "generated": 0,
                 "items": [],
                 "thickness_m": 0.15,
-                "status": "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS",
+                "status": "NO_WALL_GEOMETRY",
                 "wall_storeys": sorted(wall_storeys),
             }
-    elif (
-        roof_configuration == "pitched"
-        and len({marker[2].name for marker in floor_markers}) >= 2
-    ):
+    elif roof_configuration == "pitched":
         recs = _add_provisional_pitched_roof(recs, storeys, stats)
+    if roof_configuration == "none":
+        if stats is not None:
+            stats["inferred_roof_beams"] = {
+                "generated": 0,
+                "items": [],
+                "skipped_existing": 0,
+                "status": "DISABLED_BY_ROOF_CONFIGURATION",
+            }
+    else:
+        roof_profile = (
+            "pitched"
+            if roof_configuration in {"pitched", "residential-slabs-015-pitched"}
+            else "flat"
+        )
+        recs = _add_provisional_roof_beams(
+            recs, storeys, stats, roof_profile,
+        )
     recs = _exclude_geometry_beyond_house_distance(recs, stats)
     if stats is not None:
         stats["wall_openings_detected_count"] = sum(
