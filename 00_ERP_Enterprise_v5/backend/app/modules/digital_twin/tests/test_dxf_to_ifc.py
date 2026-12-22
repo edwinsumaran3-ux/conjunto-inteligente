@@ -52,20 +52,20 @@ def test_model_version_is_scoped_to_converter_revision():
     source_sha256 = "a" * 64
 
     assert dxf_to_ifc._model_version(source_sha256, True) == (
-        "dxf-aaaaaaaaaaaa-bimpro-2.7.8-rnone-uh-sm"
+        "dxf-aaaaaaaaaaaa-bimpro-2.7.9-rnone-uh-sm"
     )
     assert dxf_to_ifc._model_version(source_sha256, True, "m") == (
-        "dxf-aaaaaaaaaaaa-bimpro-2.7.8-rnone-um-sm"
+        "dxf-aaaaaaaaaaaa-bimpro-2.7.9-rnone-um-sm"
     )
     assert dxf_to_ifc._model_version(
         source_sha256, True, "header", "residential-slabs-015"
-    ) == "dxf-aaaaaaaaaaaa-bimpro-2.7.8-rrs015-uh-sm"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.7.9-rrs015-uh-sm"
     assert dxf_to_ifc._model_version(
         source_sha256, True, "m", "residential-slabs-015-pitched", "manual"
-    ) == "dxf-aaaaaaaaaaaa-bimpro-2.7.8-rrs015p-um-sm"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.7.9-rrs015p-um-sm"
     assert dxf_to_ifc._model_version(
         source_sha256, True, "m", "none", "automatic"
-    ) == "dxf-aaaaaaaaaaaa-bimpro-2.7.8-rnone-um-sa"
+    ) == "dxf-aaaaaaaaaaaa-bimpro-2.7.9-rnone-um-sa"
     assert len(
         dxf_to_ifc._model_version(
             source_sha256, True, "m", "residential-slabs-015-pitched", "manual"
@@ -86,7 +86,7 @@ def test_converter_engine_revision_invalidates_previous_bim_pro_cache(monkeypatc
     )
 
     assert current_engine != previous_engine
-    assert "BIMPro-2.7.8" in current_engine
+    assert "BIMPro-2.7.9" in current_engine
     assert "BIMPro-2.6.9" in previous_engine
 
 

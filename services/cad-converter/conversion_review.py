@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-CONVERTER_VERSION = "2.7.8"
+CONVERTER_VERSION = "2.7.9"
 FACTORS_TO_METERS = {
     "m": 1.0,
     "mm": 0.001,
