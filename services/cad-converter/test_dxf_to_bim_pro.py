@@ -1154,7 +1154,7 @@ class DxfToBimProTests(unittest.TestCase):
         )
 
         slabs = [record for record in records if record.ifc_class == "IfcSlab"]
-        beams = [
+        interfloor_beams = [
             record for record in records
             if record.ifc_class == "IfcBeam"
             and record.psets["BIMPro_Source"]["CapaDXF"]
@@ -1173,22 +1173,12 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(interfloor.storey, "Planta Baja")
         self.assertAlmostEqual(min(point[2] for point in interfloor.verts), 3.2)
         self.assertAlmostEqual(max(point[2] for point in interfloor.verts), 3.35)
-        self.assertGreaterEqual(len(beams), 5)
-        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], len(beams))
-        self.assertTrue(any(
-            abs(beam.center[0] - 2.5) < 0.05
-            and abs(beam.center[1] - 1.06) < 0.05
-            for beam in beams
-        ))
-        for beam in beams:
-            construction = beam.psets["BIMPro_Construction"]
-            self.assertEqual(beam.storey, "Planta Baja")
-            self.assertEqual(construction["SupportedStorey"], "Planta Alta")
-            self.assertEqual(construction["StructuralDesignStatus"], "NOT_DESIGNED")
-            self.assertEqual(
-                construction["ConstructionUse"],
-                "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
-            )
+        self.assertFalse(interfloor_beams)
+        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
+        self.assertEqual(
+            stats["inferred_interfloor_beams"]["status"],
+            "DISABLED_BY_DEFAULT",
+        )
         self.assertTrue(stats["inferred_roof"]["generated"])
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "two-level-layers.ifc"
@@ -1207,14 +1197,14 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertGreater(roof_beam_count, 0)
         self.assertEqual(
             len(model.by_type("IfcBeam")),
-            len(beams) + roof_beam_count,
+            roof_beam_count,
         )
         takeoff = build_takeoff(records)
         beam_items = [
             item for item in takeoff["items"]
             if item["ifc_class"] == "IfcBeam"
         ]
-        self.assertEqual(len(beam_items), len(beams) + roof_beam_count)
+        self.assertEqual(len(beam_items), roof_beam_count)
         self.assertTrue(all(
             item["construction"]["material_status"]
             == "STRUCTURAL_SPECIFICATION_PENDING"
@@ -1223,7 +1213,7 @@ class DxfToBimProTests(unittest.TestCase):
             for item in beam_items
         ))
 
-    def test_generates_support_beams_for_floor_layers_with_roof_inference_disabled(self):
+    def test_interfloor_support_beam_inference_is_disabled_for_floor_layers(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
@@ -1247,14 +1237,18 @@ class DxfToBimProTests(unittest.TestCase):
             roof_configuration="none",
         )
 
-        beams = [
+        inferred_beams = [
             record for record in records
             if record.ifc_class == "IfcBeam"
             and record.psets["BIMPro_Source"]["CapaDXF"]
             == "INFERRED_INTERFLOOR_SUPPORT_BEAM"
         ]
-        self.assertGreater(len(beams), 0)
-        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], len(beams))
+        self.assertFalse(inferred_beams)
+        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
+        self.assertEqual(
+            stats["inferred_interfloor_beams"]["status"],
+            "DISABLED_BY_DEFAULT",
+        )
         self.assertEqual(
             stats["inferred_interfloor_beams"]["wall_storeys"],
             ["Planta Baja", "Planta Alta"],
@@ -1327,64 +1321,10 @@ class DxfToBimProTests(unittest.TestCase):
             1,
         )
         self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
-        self.assertEqual(stats["inferred_interfloor_beams"]["skipped_existing"], 1)
-
-    def test_inferred_interfloor_beam_is_skipped_when_it_would_overlap_a_door(self):
-        def wall_record(name, storey, bottom_z, top_z):
-            corners = [(0, 0), (6, 0), (6, 0.12), (0, 0.12)]
-            verts = (
-                [(x, y, bottom_z) for x, y in corners]
-                + [(x, y, top_z) for x, y in corners]
-            )
-            return MeshRec(
-                name=name,
-                category="Muros",
-                ifc_class="IfcWall",
-                storey=storey,
-                elev=bottom_z,
-                color=(0.5, 0.5, 0.5, 0.0),
-                verts=verts,
-                tris=[],
-                psets={"BIMPro_Source": {}},
-                handle="",
-            )
-
-        door_corners = [(2.2, 0.02), (3.1, 0.02), (3.1, 0.10), (2.2, 0.10)]
-        door_verts = (
-            [(x, y, 0.0) for x, y in door_corners]
-            + [(x, y, 2.1) for x, y in door_corners]
-        )
-        door = MeshRec(
-            name="Puerta de planta baja",
-            category="Puertas",
-            ifc_class="IfcDoor",
-            storey="Planta Baja",
-            elev=0.0,
-            color=(0.46, 0.33, 0.21, 0.0),
-            verts=door_verts,
-            tris=[],
-            psets={"BIMPro_Source": {}},
-            handle="",
-        )
-        records = [
-            wall_record("Muro inferior", "Planta Baja", 0.0, 2.0),
-            wall_record("Muro superior", "Planta Alta", 2.0, 4.0),
-            door,
-        ]
-        stats = {}
-
-        _add_interfloor_support_beams_for_storeys(
-            records,
-            [Storey("Planta Baja", 0.0, 2.0), Storey("Planta Alta", 2.0, 4.0)],
-            stats,
-        )
-
-        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
         self.assertEqual(
-            stats["inferred_interfloor_beams"]["skipped_opening_conflicts"],
-            1,
+            stats["inferred_interfloor_beams"]["status"],
+            "DISABLED_BY_DEFAULT",
         )
-        self.assertFalse(any(record.ifc_class == "IfcBeam" for record in records))
 
     def test_generates_roof_and_conceptual_beams_for_single_storey_residential_house(self):
         document = ezdxf.new("R2018", setup=True)
@@ -1502,7 +1442,7 @@ class DxfToBimProTests(unittest.TestCase):
             for record in records
         ))
 
-    def test_existing_roof_beams_prevent_duplicate_inference(self):
+    def test_source_roof_beam_prevents_conceptual_roof_beam_inference(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
@@ -1519,9 +1459,47 @@ class DxfToBimProTests(unittest.TestCase):
             DEFAULT_RULES,
             storeys,
             unit_override="m",
-            roof_configuration="residential-slabs-015",
+            roof_configuration="none",
         )
-        before = sum(record.ifc_class == "IfcBeam" for record in records)
+        storey_name = storeys[-1].name
+        roof = MeshRec(
+            name="Cubierta fuente",
+            category="Cubiertas",
+            ifc_class="IfcRoof",
+            storey=storey_name,
+            elev=2.85,
+            color=(0.5, 0.5, 0.5, 0.0),
+            verts=[
+                (0, 0, 2.85), (6, 0, 2.85), (6, 4, 2.85), (0, 4, 2.85),
+                (0, 0, 3.0), (6, 0, 3.0), (6, 4, 3.0), (0, 4, 3.0),
+            ],
+            tris=[],
+            psets={
+                "BIMPro_Roof": {
+                    "RoofType": "ACCESSIBLE_FLAT_SLAB",
+                    "Thickness_m": 0.15,
+                },
+                "BIMPro_Construction": {"Thickness_m": 0.15},
+                "BIMPro_Source": {"CapaDXF": "SOURCE_ROOF"},
+            },
+            handle="",
+        )
+        source_beam = MeshRec(
+            name="Viga de cubierta dibujada",
+            category="Vigas",
+            ifc_class="IfcBeam",
+            storey=storey_name,
+            elev=2.8,
+            color=(0.5, 0.5, 0.5, 0.0),
+            verts=[
+                (0, 0, 2.8), (6, 0, 2.8), (6, 0.2, 2.8), (0, 0.2, 2.8),
+                (0, 0, 3.0), (6, 0, 3.0), (6, 0.2, 3.0), (0, 0.2, 3.0),
+            ],
+            tris=[],
+            psets={"BIMPro_Source": {"CapaDXF": "STR-BEAM"}},
+            handle="",
+        )
+        records.extend([roof, source_beam])
         stats = {}
 
         _add_provisional_roof_beams(records, storeys, stats, "flat")
@@ -1529,8 +1507,18 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(stats["inferred_roof_beams"]["generated"], 0)
         self.assertEqual(
             stats["inferred_roof_beams"]["skipped_existing"],
-            before,
+            1,
         )
+        self.assertEqual(
+            stats["inferred_roof_beams"]["source_beams_detected"],
+            1,
+        )
+        self.assertIn(source_beam, records)
+        self.assertFalse(any(
+            record.psets.get("BIMPro_Source", {}).get("CapaDXF")
+            == "INFERRED_ROOF_BEAM"
+            for record in records
+        ))
 
     def test_assumes_opening_to_wall_association_only_within_sixty_centimeters(self):
         records = make_opening_wall_records(window_center_y=0.45)

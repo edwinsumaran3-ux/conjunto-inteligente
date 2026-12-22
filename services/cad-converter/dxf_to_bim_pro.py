@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.7.6"
+APP_VERSION = "2.7.7"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -1979,43 +1979,20 @@ def _add_interfloor_support_beams_for_storeys(
     storeys: list[Storey],
     stats: dict | None,
 ) -> list:
-    ordered = sorted(storeys, key=lambda storey: storey.elev)
+    ordered_storeys = sorted(storeys, key=lambda storey: storey.elev)
     wall_storeys = [
-        storey for storey in ordered
+        storey.name for storey in ordered_storeys
         if any(
             record.category == "Muros" and record.storey == storey.name
             for record in recs
         )
     ]
-    source_beams = [record for record in recs if record.ifc_class == "IfcBeam"]
-    generated = []
-    skipped_existing = 0
-    skipped_opening_conflicts = 0
-
-    for lower, upper in zip(wall_storeys, wall_storeys[1:]):
-        beams, skipped, skipped_doors = _add_interfloor_support_beams_for_pair(
-            recs, lower, upper, source_beams,
-        )
-        generated.extend(beams)
-        skipped_existing += skipped
-        skipped_opening_conflicts += skipped_doors
-
     if stats is not None:
         stats["inferred_interfloor_beams"] = {
-            "generated": len(generated),
-            "items": generated,
-            "skipped_existing": skipped_existing,
-            "skipped_opening_conflicts": skipped_opening_conflicts,
-            "depth_m": INTERFLOOR_BEAM_DEPTH_M,
-            "wall_storeys": [storey.name for storey in wall_storeys],
-            "status": (
-                "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING"
-                if generated else
-                "SOURCE_BEAMS_PRESENT" if skipped_existing else
-                "SKIPPED_DOOR_CONFLICTS" if skipped_opening_conflicts else
-                "NO_VALID_UPPER_WALL_RUNS" if len(wall_storeys) >= 2 else
-                "NOT_GENERATED_INSUFFICIENT_STOREY_WALLS"
-            ),
+            "generated": 0,
+            "items": [],
+            "wall_storeys": wall_storeys,
+            "status": "DISABLED_BY_DEFAULT",
         }
     return recs
 
@@ -3280,6 +3257,24 @@ def _add_provisional_roof_beams(
         return recs
 
     roof_records = [record for record in recs if record.category == "Cubiertas"]
+    source_beams = [
+        record for record in recs
+        if record.ifc_class == "IfcBeam"
+    ]
+    top_storey_beams = [
+        record for record in source_beams
+        if record.storey == top_storey.name
+    ]
+    if top_storey_beams:
+        record_result(
+            [],
+            len(top_storey_beams),
+            storey=top_storey.name,
+            source_beams_detected=len(top_storey_beams),
+            empty_status="SOURCE_BEAMS_PRESENT",
+        )
+        return recs
+
     explicit_roofs = [
         record for record in roof_records
         if record.psets.get("BIMPro_Source", {}).get("CapaDXF")
@@ -3353,10 +3348,6 @@ def _add_provisional_roof_beams(
     generated = []
     skipped_existing = 0
     skipped_opening_conflicts = 0
-    source_beams = [
-        record for record in recs
-        if record.ifc_class == "IfcBeam" and record.storey == top_storey.name
-    ]
     beam_rule = next(rule for rule in DEFAULT_RULES if rule.ifc_class == "IfcBeam")
 
     def world_point(u: float, v: float, z: float) -> tuple:
