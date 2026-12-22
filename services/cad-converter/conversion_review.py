@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-CONVERTER_VERSION = "2.7.9"
+CONVERTER_VERSION = "2.8.0"
 FACTORS_TO_METERS = {
     "m": 1.0,
     "mm": 0.001,
@@ -102,10 +102,20 @@ def review_scale(
     unit_override: str = "header",
     selection_mode: str = "declared",
 ) -> dict:
-    raw = int(doc.header.get("$INSUNITS", 0) or 0)
+    try:
+        raw = int(doc.header.get("$INSUNITS", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        raw = 0
     header_factors = {1: 0.0254, 2: 0.3048, 4: 0.001, 5: 0.01, 6: 1.0}
-    declared = header_factors.get(raw)
     analysis = (preflight_report or {}).get("unit_analysis", {})
+    declared = analysis.get("header_factor_to_meters", header_factors.get(raw))
+    if declared is not None:
+        try:
+            declared = float(declared)
+        except (TypeError, ValueError, OverflowError):
+            declared = None
+        if declared is not None and (not math.isfinite(declared) or declared <= 0):
+            declared = None
     recommended_unit = analysis.get("recommended_unit")
     if selection_mode == "automatic":
         effective_unit = recommended_unit or "header"
@@ -131,7 +141,7 @@ def review_scale(
         action = "ASUMIDO_REQUIERE_CONFIRMACION"
         source = evidence_source
     elif declared is None or insufficient_evidence:
-        severity = "BLOQUEANTE" if declared is None else "MEDIA"
+        severity = "BLOQUEANTE"
         status = "PENDIENTE"
         action = "ASUMIDO_REQUIERE_CONFIRMACION"
         source = "INSUNITS" if declared is not None else "fallback 1.0"
@@ -207,7 +217,8 @@ def review_preflight(preflight_report: dict, review: dict) -> None:
 
 
 def review_geometry(stats: dict, review: dict) -> None:
-    for index, item in enumerate(stats.get("geometry_over_100m_excluded", [])):
+    excluded = stats.get("geometry_over_100m_excluded", [])
+    for index, item in enumerate(excluded):
         add_finding(
             review,
             f"GEOMETRY-FAR-{item.get('handle') or index}",
@@ -218,6 +229,25 @@ def review_geometry(stats: dict, review: dict) -> None:
             {"distance_m": item.get("distance_m")},
             "EXCLUIDO",
             "DXF geometry",
+            None,
+            "PENDIENTE",
+        )
+    excluded_count = int(stats.get("geometry_over_100m_excluded_count", len(excluded)))
+    if excluded_count > len(excluded) or stats.get("geometry_over_100m_excluded_truncated"):
+        add_finding(
+            review,
+            "GEOMETRY-FAR-DETAILS-TRUNCATED",
+            "geometry distance",
+            "MEDIA",
+            {"entity": "excluded DXF geometry", "layer": None, "handle": None},
+            "Se excluyeron elementos a más de 100 m; el listado detallado está truncado.",
+            {
+                "excluded_count": excluded_count,
+                "details_included": len(excluded),
+                "details_omitted": max(0, excluded_count - len(excluded)),
+            },
+            "SIN_ACCION",
+            None,
             None,
             "PENDIENTE",
         )
@@ -232,9 +262,23 @@ def review_walls(
     wall_recs = [rec for rec in recs if getattr(rec, "ifc_class", None) == "IfcWall"]
     thicknesses = []
     assumed_walls_by_handle = {}
+    assumed_wall_heights_by_handle = {}
     for rec in wall_recs:
         wall_data = getattr(rec, "psets", {}).get("BIMPro_Wall", {})
         source_data = getattr(rec, "psets", {}).get("BIMPro_Source", {})
+        dimension_status = str(source_data.get("DimensionStatus", ""))
+        height_source = wall_data.get("HeightSource", "UNSPECIFIED")
+        if (
+            "ASSUMED_LEVEL_HEIGHT" in dimension_status
+            or "DEFAULT_THICKNESS_AND_LEVEL_HEIGHT" in dimension_status
+            or height_source not in {"DXF_LEVEL_ELEVATION", "DXF_DECLARED"}
+        ):
+            handle = source_data.get("Handle") or getattr(rec, "handle", None)
+            assumed_wall_heights_by_handle[str(handle)] = {
+                "handle": handle,
+                "height_m": wall_data.get("Height_m"),
+                "height_source": height_source,
+            }
         if wall_data.get("ThicknessSource") == "DEFAULT_ASSUMPTION":
             handle = source_data.get("Handle") or getattr(rec, "handle", None)
             assumed_walls_by_handle[str(handle)] = {
@@ -264,6 +308,8 @@ def review_walls(
     review["wall_thicknesses_m"] = thicknesses
     assumed_walls = list(assumed_walls_by_handle.values())
     review["assumed_wall_thicknesses"] = assumed_walls
+    assumed_wall_heights = list(assumed_wall_heights_by_handle.values())
+    review["assumed_wall_heights"] = assumed_wall_heights
     if thicknesses:
         counts = {value: thicknesses.count(value) for value in set(thicknesses)}
         frequent = min(counts, key=lambda value: (-counts[value], value))
@@ -308,7 +354,27 @@ def review_walls(
             [item["thickness_m"] for item in assumed_walls],
             "PENDIENTE",
         )
-    for row in (stats or {}).get("unpaired_2d_wall_lines", []):
+    if assumed_wall_heights:
+        add_finding(
+            review,
+            "WALL-HEIGHT-ASSUMED",
+            "wall height",
+            "MEDIA",
+            {"entity": "2D wall extrusion", "layer": None, "handle": None},
+            "La altura de uno o más muros depende de una altura de nivel asumida.",
+            {
+                "wall_count": len(assumed_wall_heights),
+                "walls": assumed_wall_heights[:500],
+                "truncated": len(assumed_wall_heights) > 500,
+            },
+            "ASUMIDO_REQUIERE_CONFIRMACION",
+            None,
+            [item["height_m"] for item in assumed_wall_heights],
+            "PENDIENTE",
+        )
+    wall_stats = stats or {}
+    unpaired_lines = wall_stats.get("unpaired_2d_wall_lines", [])
+    for row in unpaired_lines:
         add_finding(
             review,
             f"WALL-UNPAIRED-{row.get('handle') or 'UNKNOWN'}",
@@ -319,6 +385,63 @@ def review_walls(
             {"reason": "UNPAIRED_2D_WALL_LINE"},
             "EXCLUIDO",
             "DXF wall line",
+            None,
+            "PENDIENTE",
+        )
+    unpaired_count = int(wall_stats.get("unpaired_2d_wall_line_count", len(unpaired_lines)))
+    if unpaired_count > len(unpaired_lines) or wall_stats.get("unpaired_2d_wall_lines_truncated"):
+        add_finding(
+            review,
+            "WALL-UNPAIRED-DETAILS-TRUNCATED",
+            "wall pairing",
+            "MEDIA",
+            {"entity": "unpaired 2D wall lines", "layer": None, "handle": None},
+            "El listado de líneas de muro sin pareja está truncado.",
+            {
+                "excluded_line_count": unpaired_count,
+                "details_included": len(unpaired_lines),
+                "details_omitted": max(0, unpaired_count - len(unpaired_lines)),
+            },
+            "SIN_ACCION",
+            None,
+            None,
+            "PENDIENTE",
+        )
+    invalid_heights = wall_stats.get("invalid_wall_heights", [])
+    for row in invalid_heights:
+        add_finding(
+            review,
+            f"WALL-HEIGHT-INVALID-{','.join(row.get('handles', [])) or 'UNKNOWN'}",
+            "wall height",
+            "ALTA",
+            {"entity": "2D wall centerline", "layer": row.get("layer"), "handle": None},
+            "Se excluyó un muro porque el intervalo vertical del nivel no es válido.",
+            {"source_line_handles": row.get("handles", []), "height_m": row.get("height_m")},
+            "EXCLUIDO",
+            "DXF wall lines",
+            None,
+            "PENDIENTE",
+        )
+    invalid_height_count = int(
+        wall_stats.get("invalid_wall_height_count", len(invalid_heights)),
+    )
+    if invalid_height_count > len(invalid_heights) or wall_stats.get(
+        "invalid_wall_heights_truncated",
+    ):
+        add_finding(
+            review,
+            "WALL-HEIGHT-DETAILS-TRUNCATED",
+            "wall height",
+            "ALTA",
+            {"entity": "invalid 2D wall height intervals", "layer": None, "handle": None},
+            "El listado de muros excluidos por altura inválida está truncado.",
+            {
+                "excluded_wall_count": invalid_height_count,
+                "details_included": len(invalid_heights),
+                "details_omitted": max(0, invalid_height_count - len(invalid_heights)),
+            },
+            "SIN_ACCION",
+            None,
             None,
             "PENDIENTE",
         )
@@ -343,12 +466,52 @@ def review_openings(recs: list, stats: dict, review: dict) -> dict:
         for index, item in enumerate(review_required)
     }
     cut_handles = set(stats.get("wall_openings_cut_handles", []))
-    pending = len(pending_handles)
-    cut = max(0, cut_count - len(review_handles & cut_handles))
+    unapplied_count = (
+        int(stats.get("wall_openings_unapplied_count", len(stats.get("wall_openings_unapplied", []))))
+        + int(stats.get(
+            "unattached_windows_excluded_count",
+            len(stats.get("unattached_windows_excluded_records", [])),
+        ))
+    )
+    review_required_count = int(stats.get(
+        "wall_openings_review_required_count",
+        len(stats.get("wall_openings_review_required", [])),
+    ))
+    corrected = stats.get("wall_openings_corrected", [])
+    corrected_count = int(stats.get(
+        "wall_openings_corrected_count",
+        len(corrected),
+    ))
+    review_required_cut_count = int(stats.get(
+        "wall_openings_review_required_cut_count",
+        len(review_handles & cut_handles),
+    ))
+    pending = max(len(pending_handles), unapplied_count + review_required_count)
+    cut = max(0, cut_count - review_required_cut_count)
+    visible_unapplied = unapplied[:500]
+    visible_review_required = review_required[:max(0, 500 - len(visible_unapplied))]
+    visible_corrected = corrected[:max(
+        0,
+        500 - len(visible_unapplied) - len(visible_review_required),
+    )]
+    omitted_pending_details = max(
+        0,
+        pending - len(visible_unapplied) - len(visible_review_required),
+    )
+    omitted_correction_details = max(0, corrected_count - len(visible_corrected))
+    omitted_details = omitted_pending_details + omitted_correction_details
+    details_truncated = bool(
+        omitted_details
+        or stats.get("wall_openings_unapplied_truncated")
+        or stats.get("wall_openings_review_required_truncated")
+        or stats.get("wall_openings_corrected_truncated")
+        or stats.get("unattached_windows_excluded_truncated")
+    )
     review["openings"] = {
         "detected": detected,
         "cut": cut,
         "pending": pending,
+        "details_truncated": details_truncated,
     }
     if detected != cut + pending:
         add_finding(
@@ -358,7 +521,7 @@ def review_openings(recs: list, stats: dict, review: dict) -> dict:
             {"detected": detected, "cut": cut, "pending": pending},
             "SIN_ACCION", detected, cut + pending, "PENDIENTE",
         )
-    for index, item in enumerate(unapplied):
+    for index, item in enumerate(visible_unapplied):
         add_finding(
             review, f"OPENING-EXCLUDED-{item.get('handle') or index}",
             "opening association", "ALTA",
@@ -367,7 +530,7 @@ def review_openings(recs: list, stats: dict, review: dict) -> dict:
             {"reason": item.get("reason")},
             "EXCLUIDO", "opening", None, "PENDIENTE",
         )
-    for index, item in enumerate(review_required):
+    for index, item in enumerate(visible_review_required):
         reason = item.get("reason")
         add_finding(
             review,
@@ -382,12 +545,66 @@ def review_openings(recs: list, stats: dict, review: dict) -> dict:
             item.get("wall_handle"),
             "PENDIENTE",
         )
+    for index, item in enumerate(visible_corrected):
+        add_finding(
+            review,
+            f"OPENING-CORRECTED-{item.get('handle') or index}",
+            "opening association",
+            "INFO",
+            {"entity": item.get("name"), "layer": None, "handle": item.get("handle")},
+            "La abertura se asoció automáticamente al muro paralelo más cercano.",
+            {
+                "wall_handle": item.get("wall_handle"),
+                "distance_m": item.get("distance_m"),
+                "opening_storey": item.get("opening_storey"),
+                "wall_storey": item.get("wall_storey"),
+            },
+            "CORREGIDO_AUTOMATICO",
+            item.get("opening_storey"),
+            item.get("wall_handle"),
+            "RESUELTO",
+        )
+    if details_truncated:
+        add_finding(
+            review,
+            "OPENING-DETAILS-TRUNCATED",
+            "opening report completeness",
+            "ALTA",
+            {"entity": "opening records", "layer": None, "handle": None},
+            "El listado detallado de aberturas pendientes se truncó por límite de salida.",
+            {
+                "pending_count": pending,
+                "corrected_count": corrected_count,
+                "pending_details_omitted": omitted_pending_details,
+                "correction_details_omitted": omitted_correction_details,
+                "truncation_flags": {
+                    "unapplied": bool(stats.get("wall_openings_unapplied_truncated")),
+                    "review_required": bool(stats.get("wall_openings_review_required_truncated")),
+                    "corrected": bool(stats.get("wall_openings_corrected_truncated")),
+                    "unattached_windows": bool(stats.get("unattached_windows_excluded_truncated")),
+                },
+            },
+            "SIN_ACCION",
+            None,
+            omitted_details,
+            "PENDIENTE",
+        )
     return review["openings"]
 
 
 def review_levels(storeys: list, review: dict) -> dict:
     elevations = sorted(float(getattr(storey, "elev", getattr(storey, "Elevation", 0.0)))
                         for storey in storeys)
+    level_rows = [
+        {
+            "name": getattr(storey, "name", ""),
+            "elevation_m": float(getattr(storey, "elev", 0.0)),
+            "top_elevation_m": float(getattr(storey, "top", 0.0)),
+            "elevation_source": getattr(storey, "source", "UNSPECIFIED"),
+            "top_source": getattr(storey, "top_source", "UNSPECIFIED"),
+        }
+        for storey in storeys
+    ]
     if len(elevations) <= 1:
         add_finding(
             review, "LEVEL-001", "levels", "MEDIA",
@@ -400,26 +617,39 @@ def review_levels(storeys: list, review: dict) -> dict:
         {
             "name": getattr(storey, "name", ""),
             "elevation_m": float(getattr(storey, "elev", getattr(storey, "Elevation", 0.0))),
-            "source": getattr(storey, "source", "UNSPECIFIED"),
+            "elevation_source": getattr(storey, "source", "UNSPECIFIED"),
+            "top_elevation_m": float(getattr(storey, "top", 0.0)),
+            "top_source": getattr(storey, "top_source", "UNSPECIFIED"),
         }
         for storey in storeys
-        if getattr(storey, "source", "UNSPECIFIED") not in {
-            "DXF_LEVEL_ELEVATION",
-            "DXF_DECLARED",
-        }
+        if (
+            getattr(storey, "source", "UNSPECIFIED")
+            not in {"DXF_LEVEL_ELEVATION", "DXF_DECLARED"}
+            or (
+                getattr(storey, "top_source", "UNSPECIFIED") != "NOT_APPLICABLE"
+                and getattr(storey, "top_source", "UNSPECIFIED")
+                not in {"DXF_LEVEL_ELEVATION", "DXF_DECLARED"}
+            )
+        )
     ]
     if assumed:
         add_finding(
             review, "LEVEL-002", "levels", "MEDIA",
             {"entity": "DXF storeys", "layer": None, "handle": None},
-            "Una o más elevaciones de nivel fueron asumidas, no declaradas en el DXF.",
+            "Una o más cotas o alturas de nivel fueron asumidas, no declaradas en el DXF.",
             {"assumed_levels": assumed},
             "ASUMIDO_REQUIERE_CONFIRMACION",
             None,
             assumed,
             "PENDIENTE",
         )
-    return {"elevations": elevations, "assumed_levels": assumed}
+    result = {
+        "elevations": elevations,
+        "levels": level_rows,
+        "assumed_levels": assumed,
+    }
+    review["levels"] = result
+    return result
 
 
 def review_invented_elements(recs: list, review: dict) -> dict:
@@ -431,17 +661,105 @@ def review_invented_elements(recs: list, review: dict) -> dict:
         )
         if origin == "GENERATED":
             generated.append(rec)
+            vertices = getattr(rec, "verts", [])
+            geometry_bounds = None
+            if vertices:
+                geometry_bounds = {
+                    axis: [
+                        round(min(point[index] for point in vertices), 3),
+                        round(max(point[index] for point in vertices), 3),
+                    ]
+                    for index, axis in enumerate(("x_m", "y_m", "z_m"))
+                }
+            psets = getattr(rec, "psets", {})
+            source_layer = source.get("CapaDXF") or source.get("CapaDXFOriginal")
+            technical_specification = {
+                name: psets[name]
+                for name in (
+                    "BIMPro_Construction",
+                    "BIMPro_Roof",
+                    "BIMPro_GroundFloor",
+                    "BIMPro_AutoGeneration",
+                    "BIMPro_MEP",
+                )
+                if name in psets
+            }
             add_finding(
                 review, f"GENERATED-{getattr(rec, 'handle', 'UNKNOWN')}",
                 "invented elements", "ALTA",
-                {"entity": getattr(rec, "name", ""), "layer": "AUTO_COMPLETION",
+                {"entity": getattr(rec, "name", ""), "layer": source_layer,
                  "handle": getattr(rec, "handle", "")},
-                "El elemento fue generado por auto-completado, no existe en el DXF.",
-                {"origin": "GENERATED"},
-                "EXCLUIDO", None, getattr(rec, "name", ""), "PENDIENTE",
+                "El elemento fue generado y no corresponde a una entidad física del DXF.",
+                {
+                    "origin": "GENERATED",
+                    "ifc_class": getattr(rec, "ifc_class", ""),
+                    "category": getattr(rec, "category", ""),
+                    "storey": getattr(rec, "storey", ""),
+                    "source_layer": source_layer,
+                    "source_handles": source.get("SourceEntityHandles")
+                    or source.get("ColumnHandles")
+                    or source.get("Handle"),
+                    "geometry_bounds_m": geometry_bounds,
+                    "technical_specification": technical_specification,
+                },
+                "ASUMIDO_REQUIERE_CONFIRMACION",
+                None,
+                getattr(rec, "name", ""),
+                "PENDIENTE",
             )
     review["generated_element_count"] = len(generated)
     return {"generated_count": len(generated)}
+
+
+def review_interfloor_beams(stats: dict, review: dict) -> dict:
+    beam_review = stats.get("inferred_interfloor_beams") or {}
+    review["interfloor_beams"] = beam_review
+    candidates = beam_review.get("candidate_spans", [])
+    if candidates:
+        add_finding(
+            review,
+            "INTERFLOOR-BEAMS-001",
+            "structural beam layout",
+            "ALTA",
+            {"entity": "unverified inter-floor beam candidates", "layer": None, "handle": None},
+            "La alineación de columnas sugiere tramos posibles, pero no confirma vigas en el plano estructural; no se crearon.",
+            {
+                "candidate_spans": candidates,
+                "required_inputs": beam_review.get("required_inputs", []),
+            },
+            "SIN_ACCION",
+            None,
+            "CANDIDATES_ONLY_NOT_CREATED",
+            "PENDIENTE",
+        )
+    return beam_review
+
+
+def review_generated_sensors(sensors: list, review: dict) -> dict:
+    review["generated_sensor_count"] = len(sensors)
+    if sensors:
+        review["generated_element_count"] = (
+            int(review.get("generated_element_count", 0)) + len(sensors)
+        )
+        add_finding(
+            review,
+            "GENERATED-SENSORS",
+            "digital twin placeholders",
+            "ALTA",
+            {"entity": "IfcSensor placeholders", "layer": "DIGITAL_TWIN", "handle": None},
+            "Se añadieron sensores virtuales; no representan equipos físicos verificados.",
+            {
+                "origin": "GENERATED",
+                "count": len(sensors),
+                "sensors": sensors[:500],
+                "truncated": len(sensors) > 500,
+            },
+            "ASUMIDO_REQUIERE_CONFIRMACION",
+            None,
+            len(sensors),
+            "PENDIENTE",
+        )
+    return {"generated_sensor_count": len(sensors)}
 
 
 def review_ifc_file(
@@ -531,7 +849,22 @@ def review_ifc_file(
 
     expected_counts = Counter(getattr(record, "ifc_class", "") for record in (recs or []))
     expected_counts.pop("", None)
+    generated_sensor_count = int(review.get("generated_sensor_count", 0))
     if recs is not None:
+        wall_handles = {
+            getattr(record, "handle", None)
+            for record in recs
+            if getattr(record, "ifc_class", None) == "IfcWall"
+        }
+        expected_opening_count = sum(
+            1
+            for record in recs
+            if getattr(record, "ifc_class", None) in {"IfcDoor", "IfcWindow"}
+            and getattr(record, "psets", {}).get("BIMPro_Opening", {}).get("WallHandle")
+            in wall_handles
+        )
+        expected_counts["IfcOpeningElement"] = expected_opening_count
+        expected_counts["IfcSensor"] += generated_sensor_count
         actual_counts = {
             ifc_class: len(model.by_type(ifc_class))
             for ifc_class in expected_counts
@@ -552,9 +885,10 @@ def review_ifc_file(
         if getattr(storey, "source", "") in {
             "DXF_LEVEL_ELEVATION",
             "DXF_DECLARED",
-            "TEXT_LABEL_HEIGHT_ASSUMPTION",
-            "TEXT_LABEL_POSITION",
-            "SINGLE_LEVEL_ASSUMPTION",
+        }
+        and getattr(storey, "top_source", "") in {
+            "DXF_LEVEL_ELEVATION",
+            "DXF_DECLARED",
         }
     ]
     active_levels = [
@@ -569,7 +903,10 @@ def review_ifc_file(
             and len(storeys or []) == 1
         )
     ):
-        expected_height = max(float(storey.top) for storey in active_levels)
+        expected_height = sum(
+            float(storey.top) - float(storey.elev)
+            for storey in active_levels
+        )
         world_z = []
         for product in model.by_type("IfcProduct"):
             if not getattr(product, "Representation", None):
@@ -619,8 +956,11 @@ def evaluate_gate(review: dict) -> dict:
     pending_findings = [
         item for item in findings if item["final_status"] == "PENDIENTE"
     ]
-    failures = any(status in {"fail", "not-run", "blocked"}
-                   for status in review["verifications"].values())
+    verification_statuses = review["verifications"].values()
+    failures = any(
+        status in {"fail", "not-run", "blocked"}
+        for status in verification_statuses
+    )
     approval = review.get("approval")
     if approval:
         if (
@@ -633,31 +973,14 @@ def evaluate_gate(review: dict) -> dict:
         ):
             approval = None
             review["approval"] = None
-    accepted_finding_ids = {
-        decision.get("finding_id")
-        for decision in (approval or {}).get("decisions", [])
-        if (
-            isinstance(decision, dict)
-            and decision.get("decision") == "ACCEPT_AS_IS"
-        )
-    }
-    unresolved_pending = [
-        finding for finding in pending_findings
-        if finding.get("id") not in accepted_finding_ids
-    ]
-    blocking_findings = any(
-        item.get("severity") == "BLOQUEANTE"
-        and item.get("final_status") == "PENDIENTE"
-        for item in findings
-    )
-
-    if review.get("blocked") or blocking_findings:
+    generated_count = int(review.get("generated_element_count", 0))
+    if review.get("blocked") or review["verifications"].get("ifc_opens") == "fail":
         state = "BLOQUEADO"
     elif not review["verifications"]:
         state = "BORRADOR"
     elif failures:
         state = "BORRADOR"
-    elif unresolved_pending:
+    elif pending_findings or generated_count:
         state = "BORRADOR"
     elif approval:
         state = "OFICIAL"
@@ -665,7 +988,7 @@ def evaluate_gate(review: dict) -> dict:
         state = "LISTO_PARA_REVISION"
     return {
         "state": state,
-        "pending_findings": len(unresolved_pending),
+        "pending_findings": len(pending_findings),
         "requires_professional_review": state != "OFICIAL",
         "control_ready": state == "OFICIAL",
     }
@@ -677,9 +1000,14 @@ def build_report(review: dict) -> dict:
         "header": review["source"],
         "gate": gate,
         "summary": review.get("summary", {}),
+        "levels": review.get("levels"),
+        "generated_element_count": review.get("generated_element_count", 0),
+        "generated_sensor_count": review.get("generated_sensor_count", 0),
         "openings": review["openings"],
         "wall_thicknesses_m": review.get("wall_thicknesses_m", []),
         "assumed_wall_thicknesses": review.get("assumed_wall_thicknesses", []),
+        "assumed_wall_heights": review.get("assumed_wall_heights", []),
+        "interfloor_beams": review.get("interfloor_beams"),
         "findings": review["findings"],
         "verifications": review["verifications"],
         "ifc_class_counts": review.get("ifc_class_counts", {}),
@@ -736,16 +1064,50 @@ def build_markdown_report(review: dict) -> str:
         "## Muros",
         f"- Espesores medidos: {report['wall_thicknesses_m'] or 'Ninguno'}",
         f"- Muros con espesor supuesto: {len(report['assumed_wall_thicknesses'])}",
+        f"- Muros con altura de nivel asumida: {len(report['assumed_wall_heights'])}",
+    ]
+    if report["levels"]:
+        lines.extend(["", "## Niveles"])
+        for level in report["levels"]["levels"]:
+            lines.append(
+                f"- {level['name']}: {level['elevation_m']:.3f}–"
+                f"{level['top_elevation_m']:.3f} m; cota fuente "
+                f"`{level['elevation_source']}`; cara superior "
+                f"`{level['top_source']}`."
+            )
+    lines.extend([
         "",
         "## Aberturas",
         f"- Detectadas: {review['openings']['detected']}",
         f"- Cortadas: {review['openings']['cut']}",
         f"- Pendientes: {review['openings']['pending']}",
+    ])
+    beam_review = report.get("interfloor_beams") or {}
+    if beam_review:
+        candidates = beam_review.get("candidate_spans", [])
+        lines.extend([
+            "",
+            "## Vigas entre niveles",
+            f"- Estado: `{beam_review.get('status', 'NOT_REPORTED')}`",
+            f"- Vigas generadas: {beam_review.get('generated', 0)}",
+            f"- Tramos candidatos no creados: {len(candidates)}",
+        ])
+        for item in candidates:
+            lines.append(
+                f"- {item.get('candidate_id')}: {item.get('start_xy_m')} → "
+                f"{item.get('end_xy_m')}; longitud {item.get('centerline_length_m')} m; "
+                f"nivel {item.get('support_storey')} a {item.get('supported_storey')}; "
+                f"cara superior objetivo {item.get('target_beam_top_elevation_m')} m; "
+                f"sección base × altura sin confirmar."
+            )
+        if beam_review.get("required_inputs"):
+            lines.append("- Información requerida: " + "; ".join(beam_review["required_inputs"]))
+    lines.extend([
         "",
         "## Hallazgos",
         "| Falta o falla | Medida tomada | Pendiente |",
         "|---|---|---|",
-    ]
+    ])
     for finding in review["findings"]:
         pending = "Sí" if finding["final_status"] == "PENDIENTE" else "No"
         evidence = str(finding["evidence"]).replace("|", "\\|")

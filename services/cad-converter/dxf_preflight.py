@@ -62,7 +62,7 @@ _SEMANTIC_TERMS = {
 }
 _DIMENSION_PLAUSIBILITY_RANGE_M = (0.03, 100.0)
 _AUTO_UNIT_MIN_DIMENSIONS = 3
-_AUTO_UNIT_MIN_SCORE = 0.9
+_AUTO_UNIT_MIN_SCORE = 0.5
 _AUTO_UNIT_MIN_SCORE_MARGIN = 0.5
 _MAX_DETAIL_ROWS = 500
 
@@ -230,15 +230,21 @@ def _score_scale_evidence(evidence: dict[str, list[float]]) -> dict[str, Any]:
     scores = {}
     for unit, factor in _SCALE_FACTORS.items():
         category_scores = {}
+        plausible_count = 0
+        evidence_count = 0
         for category, values in evidence.items():
             minimum, maximum = ranges[category]
+            category_plausible_count = sum(
+                minimum <= abs(value * factor) <= maximum for value in values
+            )
+            plausible_count += category_plausible_count
+            evidence_count += len(values)
             category_scores[category] = (
-                round(sum(minimum <= abs(value * factor) <= maximum for value in values) / len(values), 4)
+                round(category_plausible_count / len(values), 4)
                 if values else None
             )
-        usable = [score for score in category_scores.values() if score is not None]
         scores[unit] = {
-            "score": round(sum(usable) / len(usable), 4) if usable else None,
+            "score": round(plausible_count / evidence_count, 4) if evidence_count else None,
             "categories": category_scores,
         }
 
@@ -255,9 +261,13 @@ def _score_scale_evidence(evidence: dict[str, list[float]]) -> dict[str, Any]:
         best_unit, best_score = ranked[0]
         runner_score = ranked[1][1] if len(ranked) > 1 else 0.0
         margin = best_score - runner_score
-        if evidence_count >= 3 and best_score >= 0.5 and margin >= 0.2:
+        if (
+            evidence_count >= _AUTO_UNIT_MIN_DIMENSIONS
+            and best_score > _AUTO_UNIT_MIN_SCORE
+            and margin >= _AUTO_UNIT_MIN_SCORE_MARGIN
+        ):
             recommendation = best_unit
-            confidence = "ALTA" if best_score >= 0.8 and margin >= 0.3 else "MEDIA"
+            confidence = "ALTA" if best_score >= 0.9 else "MEDIA"
             source = ", ".join(
                 category for category, score in scores[best_unit]["categories"].items()
                 if score is not None and score >= 0.6
@@ -266,7 +276,7 @@ def _score_scale_evidence(evidence: dict[str, list[float]]) -> dict[str, Any]:
                 f"La evidencia favorece {best_unit} con puntuación {best_score:.0%}; "
                 f"la siguiente interpretación obtiene {runner_score:.0%}."
             )
-        elif evidence_count >= 3:
+        elif evidence_count >= _AUTO_UNIT_MIN_DIMENSIONS:
             reason = "La evidencia disponible no distingue una escala con confianza suficiente."
 
     return {
@@ -544,7 +554,7 @@ def analyze_dxf_document(
         "blocking_issues": blocking_issues,
         "warnings": [
             "El preanálisis no modifica el DXF ni confirma diseño de ingeniería.",
-            "La recomendación automática solo se emite si al menos tres cotas favorecen una unidad con plausibilidad mínima de 90 % y margen mínimo de 50 puntos frente a la alternativa; queda registrada para revisión.",
+            "La recomendación automática solo se emite si al menos tres evidencias geométricas favorecen una unidad por mayoría y con margen mínimo de 50 puntos frente a la alternativa; queda registrada para revisión.",
             "Los conteos de disciplina reflejan evidencia en nombres de capa, no una certificación de alcance.",
         ],
     }

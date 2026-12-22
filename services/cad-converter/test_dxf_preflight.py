@@ -56,6 +56,50 @@ class DxfPreflightTests(unittest.TestCase):
         self.assertIsNone(report["unit_analysis"]["recommended_unit"])
         self.assertIsNone(report["unit_analysis"]["recommendation_reason"])
 
+    def test_scale_recommendation_weights_all_measurements_not_evidence_categories(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        for offset in range(1, 11):
+            modelspace.add_linear_dim(
+                base=(0, offset),
+                p1=(0, 0),
+                p2=(2.6, 0),
+                dxfattribs={"layer": "A-COTAS"},
+            ).render()
+        door_block = document.blocks.new("DOOR")
+        door_block.add_line((0, 0), (900, 0))
+        modelspace.add_blockref("DOOR", (0, 0), dxfattribs={"layer": "A-DOOR"})
+
+        report = analyze_dxf_document(document, "plan.dxf", b"fixture")
+
+        self.assertEqual(report["unit_analysis"]["recommended_unit"], "m")
+        self.assertEqual(
+            report["unit_analysis"]["scale_evidence"]["scores"]["m"]["score"],
+            0.9091,
+        )
+
+    def test_scale_with_conflicting_evidence_does_not_choose_between_close_factors(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.MM
+        modelspace = document.modelspace()
+        for offset, length in enumerate((2.6, 2.6, 2600), 1):
+            modelspace.add_linear_dim(
+                base=(0, offset),
+                p1=(0, 0),
+                p2=(length, 0),
+                dxfattribs={"layer": "A-COTAS"},
+            ).render()
+
+        report = analyze_dxf_document(document, "plan.dxf", b"fixture")
+
+        self.assertIsNone(report["unit_analysis"]["recommended_unit"])
+        self.assertEqual(
+            report["unit_analysis"]["scale_evidence"]["confidence"],
+            "BAJA",
+        )
+        self.assertIn("evidencia", report["unit_analysis"]["recommendation_reason"])
+
     def test_keeps_mixed_door_window_layer_ambiguous_but_exempts_named_blocks(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
