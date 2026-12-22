@@ -37,15 +37,20 @@ class ConverterOutputTests(unittest.TestCase):
         ifc_hash = hashlib.sha256(ifc_content).hexdigest()
         report = {
             "conversion_review": {
-                "gate": {"state": "BORRADOR", "pending_findings": 1},
-                "verifications": {"ifc_opens": "pass"},
+                "gate": {"state": "LISTO_PARA_REVISION", "pending_findings": 0},
+                "verifications": {
+                    "ifc_opens": "pass",
+                    "ifc4_schema": "pass",
+                    "unique_global_ids": "pass",
+                    "elements_contained_in_storeys": "pass",
+                    "door_window_opening_relations": "pass",
+                    "ifc_class_counts": "pass",
+                    "maximum_height_matches_levels": "pass",
+                    "no_generated_elements_for_official": "pass",
+                },
                 "ifc_sha256": ifc_hash,
-                "header": {"converter_version": "2.7.9"},
-                "findings": [{
-                    "id": "WALL-THICKNESS-ASSUMED",
-                    "severity": "MEDIA",
-                    "final_status": "PENDIENTE",
-                }],
+                "header": {"converter_version": "2.8.0"},
+                "findings": [],
             },
         }
         report["review_hmac"] = sign_report(report, worker_token)
@@ -54,12 +59,8 @@ class ConverterOutputTests(unittest.TestCase):
         approval_request = {
             "ifc_sha256": ifc_hash,
             "report_sha256": report_hash,
-            "report_version": "2.7.9",
-            "decisions": [{
-                "finding_id": "WALL-THICKNESS-ASSUMED",
-                "decision": "ACCEPT_AS_IS",
-                "justification": "Revisado y aceptado para el alcance aprobado.",
-            }],
+            "report_version": "2.8.0",
+            "decisions": [],
         }
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
@@ -112,10 +113,7 @@ class ConverterOutputTests(unittest.TestCase):
                     self.assertTrue(approval_path.exists())
                     persisted = json.loads(approval_path.read_text(encoding="utf-8"))
                     self.assertEqual(persisted["report_sha256"], report_hash)
-                    self.assertEqual(
-                        persisted["decisions"][0]["finding_id"],
-                        "WALL-THICKNESS-ASSUMED",
-                    )
+                    self.assertEqual(persisted["decisions"], [])
             finally:
                 httpd.shutdown()
                 thread.join()

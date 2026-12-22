@@ -43,6 +43,8 @@ from conversion_review import (
     new_review,
     review_ifc_file,
     review_geometry,
+    review_generated_sensors,
+    review_interfloor_beams,
     review_invented_elements,
     review_levels,
     review_openings,
@@ -322,14 +324,24 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 decision_ids.add(finding_id)
             if (
-                gate_data.get("state") == "BLOQUEADO"
+                gate_data.get("state") != "LISTO_PARA_REVISION"
+                or pending_ids
                 or gate_data.get("pending_findings") != len(pending_ids)
                 or decision_ids != pending_ids
                 or any(
                     finding.get("severity") == "BLOQUEANTE"
                     for finding in pending_findings
                 )
-                or not verifications
+                or set(verifications) != {
+                    "ifc_opens",
+                    "ifc4_schema",
+                    "unique_global_ids",
+                    "elements_contained_in_storeys",
+                    "door_window_opening_relations",
+                    "ifc_class_counts",
+                    "maximum_height_matches_levels",
+                    "no_generated_elements_for_official",
+                }
                 or any(status != "pass" for status in verifications.values())
             ):
                 self._reply(409, "El IFC tiene bloqueos o verificaciones sin aprobar.")
@@ -413,7 +425,9 @@ class Handler(BaseHTTPRequestHandler):
                     storeys = default_storeys()
                     unit_override = self.headers.get("X-Unit-Override", "header")
                     roof_configuration = self.headers.get("X-Roof-Configuration", "none")
-                    unit_selection_mode = self.headers.get("X-Unit-Selection-Mode", "manual")
+                    unit_selection_mode = self.headers.get(
+                        "X-Unit-Selection-Mode", "automatic",
+                    )
                     auto_completion = self.headers.get("X-Auto-Completion", "false").lower() == "true"
                     source_filename = self.headers.get("X-Filename", "source.dxf")
                     if unit_selection_mode not in {"automatic", "manual", "declared"}:
@@ -477,6 +491,7 @@ class Handler(BaseHTTPRequestHandler):
                     review_openings(records, conversion_stats, conversion_review)
                     review_levels(storeys, conversion_review)
                     review_invented_elements(records, conversion_review)
+                    review_interfloor_beams(conversion_stats, conversion_review)
                     output_path = workdir / "pro.ifc"
                     ifc_info = build_ifc(
                         records,
@@ -485,7 +500,16 @@ class Handler(BaseHTTPRequestHandler):
                         "Conjunto Inteligente",
                         "Conjunto Inteligente",
                         str(output_path),
-                        twin=True,
+                        twin=(
+                            self.headers.get("X-Generate-Twin-Sensors", "")
+                            .strip()
+                            .lower()
+                            == "true"
+                        ),
+                    )
+                    review_generated_sensors(
+                        ifc_info.get("sensors", []),
+                        conversion_review,
                     )
                     review_ifc_file(
                         str(output_path),
@@ -557,21 +581,11 @@ class Handler(BaseHTTPRequestHandler):
                         "viewer_bytes": len(viewer_html.encode("utf-8")),
                         "warnings": [
                             "La geometría y clasificación fueron inferidas desde DXF.",
-                            "Las alturas, materiales, relaciones y sensores requieren revisión profesional.",
+                            "Las alturas, materiales y relaciones requieren revisión profesional; los sensores virtuales, si se habilitan, no representan equipos físicos verificados.",
                             "Los grupos MEP y sus trazados/componentes, cuando se autogeneran, son conceptuales y no están habilitados para control.",
                             "El IFC es un borrador; los elementos autogenerados requieren revisión profesional antes de construcción o control.",
                         ],
                     }
-                    pending_count = len(conversion_stats.get("wall_openings_unapplied", []))
-                    pending_count += len(
-                        conversion_stats.get("wall_openings_review_required", []),
-                    )
-                    pending_count += (
-                        1 if conversion_stats.get("auto_completion", {}).get(
-                            "status"
-                        ) == "GENERATED_CONCEPTUAL_REVIEW_REQUIRED"
-                        else 0
-                    )
                     review_report = build_report(conversion_review)
                     report["conversion_review"] = review_report
                     report["quality"] = review_report["gate"]["state"]
@@ -580,6 +594,12 @@ class Handler(BaseHTTPRequestHandler):
                         "pending_count": review_report["gate"]["pending_findings"],
                         "opening_association_review_required": conversion_stats.get(
                             "wall_openings_review_required", [],
+                        ),
+                        "opening_association_review_required_count": conversion_stats.get(
+                            "wall_openings_review_required_count", 0,
+                        ),
+                        "opening_details_truncated": review_report["openings"].get(
+                            "details_truncated", False,
                         ),
                     }
                     if report["auto_completion"]["status"] == "GENERATED_CONCEPTUAL_REVIEW_REQUIRED":
@@ -719,11 +739,11 @@ class Handler(BaseHTTPRequestHandler):
                     inferred_beams = conversion_stats.get("inferred_interfloor_beams")
                     if inferred_beams:
                         report["inferred_interfloor_beams"] = inferred_beams
-                        if inferred_beams.get("generated"):
+                        if inferred_beams.get("candidate_spans"):
                             report["warnings"].append(
-                                "Se generaron vigas conceptuales bajo los muros de plantas superiores; "
-                                "sus secciones y conexiones no están diseñadas. Requieren revisión "
-                                "estructural profesional y no son aptas para construcción."
+                                "La alineación de columnas produjo tramos candidatos de vigas entre "
+                                "niveles; no se crearon porque falta validar su trazado en el plano "
+                                "estructural y confirmar la sección."
                             )
                         if inferred_beams.get("skipped_opening_conflicts"):
                             report["warnings"].append(

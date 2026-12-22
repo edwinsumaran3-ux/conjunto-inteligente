@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +16,8 @@ from conversion_review import (
     evaluate_gate,
     new_review,
     review_ifc_file,
+    review_generated_sensors,
+    review_interfloor_beams,
     review_levels,
     review_openings,
     review_scale,
@@ -59,6 +62,88 @@ class ConversionReviewTests(unittest.TestCase):
         review["verifications"] = {"ifc_opens": "pass", "unique_global_ids": "pass"}
         gate = evaluate_gate(review)
         self.assertEqual(gate["state"], "LISTO_PARA_REVISION")
+
+    def test_interfloor_beam_candidates_are_reported_pending_without_geometry(self):
+        review = new_review(b"DXF", "plan.dxf")
+        candidates = [{
+            "candidate_id": "Planta Baja-Planta Alta-01",
+            "start_xy_m": [0.0, 0.0],
+            "end_xy_m": [3.0, 0.0],
+            "centerline_length_m": 3.0,
+            "target_beam_top_elevation_m": 3.35,
+            "section_base_m": None,
+            "section_height_m": None,
+        }]
+
+        review_interfloor_beams({
+            "inferred_interfloor_beams": {
+                "status": "CANDIDATES_ONLY_NOT_CREATED",
+                "generated": 0,
+                "candidate_spans": candidates,
+                "required_inputs": [
+                    "Structural plan confirming each beam span",
+                    "Confirmed beam section base and height",
+                ],
+            },
+        }, review)
+
+        report = build_report(review)
+        markdown = build_markdown_report(review)
+        self.assertEqual(report["interfloor_beams"]["candidate_spans"], candidates)
+        self.assertEqual(report["gate"]["state"], "BORRADOR")
+        self.assertEqual(report["gate"]["pending_findings"], 1)
+        self.assertIn("Vigas entre niveles", markdown)
+        self.assertIn("sección base × altura sin confirmar", markdown)
+
+    def test_pending_findings_cannot_be_accepted_to_make_ifc_official(self):
+        review = new_review(b"DXF", "plan.dxf")
+        add_finding(
+            review,
+            "ASSUMPTION-001",
+            "assumption",
+            "ALTA",
+            {"entity": "beam", "layer": None, "handle": None},
+            "Sección sin confirmar.",
+            {"section": None},
+            "ASUMIDO_REQUIERE_CONFIRMACION",
+            None,
+            None,
+            "PENDIENTE",
+        )
+        review["ifc_sha256"] = "ifc-hash"
+        review["approval"] = {
+            "ifc_sha256": "ifc-hash",
+            "report_version": review["source"]["converter_version"],
+            "decisions": [{
+                "finding_id": "ASSUMPTION-001",
+                "decision": "ACCEPT_AS_IS",
+            }],
+        }
+        review["verifications"] = {
+            "ifc_opens": "pass",
+            "unique_global_ids": "pass",
+        }
+
+        gate = evaluate_gate(review)
+
+        self.assertEqual(gate["state"], "BORRADOR")
+        self.assertEqual(gate["pending_findings"], 1)
+        self.assertFalse(gate["control_ready"])
+
+    def test_generated_elements_cannot_become_official(self):
+        review = new_review(b"DXF", "plan.dxf")
+        review["generated_element_count"] = 1
+        review["ifc_sha256"] = "ifc-hash"
+        review["approval"] = {
+            "ifc_sha256": "ifc-hash",
+            "report_version": review["source"]["converter_version"],
+        }
+        review["verifications"] = {
+            "ifc_opens": "pass",
+            "unique_global_ids": "pass",
+        }
+
+        self.assertEqual(evaluate_gate(review)["state"], "BORRADOR")
 
     def test_human_approval_is_in_the_review_structure(self):
         review = new_review(b"DXF", "plan.dxf")
@@ -133,6 +218,35 @@ class ConversionReviewTests(unittest.TestCase):
             review["findings"][0]["action"],
             "ASUMIDO_REQUIERE_CONFIRMACION",
         )
+        self.assertEqual(review["findings"][0]["severity"], "ALTA")
+
+    def test_scale_without_evidence_uses_declared_factor_and_marks_blocking_pending(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.FT
+        preflight = analyze_dxf_document(document, "plan.dxf", b"fixture")
+        review = new_review(b"fixture", "plan.dxf")
+
+        decision = review_scale(
+            document, review, preflight, "automatic", "automatic",
+        )
+
+        self.assertEqual(decision["factor"], 0.3048)
+        self.assertEqual(review["findings"][0]["severity"], "BLOQUEANTE")
+        self.assertEqual(review["findings"][0]["final_status"], "PENDIENTE")
+
+    def test_invalid_unit_header_does_not_abort_scale_review(self):
+        review = new_review(b"fixture", "plan.dxf")
+
+        decision = review_scale(
+            SimpleNamespace(header={"$INSUNITS": "invalid"}),
+            review,
+            {},
+            "header",
+            "automatic",
+        )
+
+        self.assertEqual(decision["factor"], 1.0)
+        self.assertEqual(review["findings"][0]["severity"], "BLOQUEANTE")
 
     def test_opening_ledger_accounts_for_cut_pending_and_excluded(self):
         review = new_review(b"DXF", "plan.dxf")
@@ -154,7 +268,12 @@ class ConversionReviewTests(unittest.TestCase):
 
         summary = review_openings(recs, stats, review)
 
-        self.assertEqual(summary, {"detected": 3, "cut": 1, "pending": 2})
+        self.assertEqual(summary, {
+            "detected": 3,
+            "cut": 1,
+            "pending": 2,
+            "details_truncated": False,
+        })
         self.assertNotIn("OPENING-CLOSE-001", {finding["id"] for finding in review["findings"]})
 
     def test_openings_excluded_before_wall_association_remain_pending(self):
@@ -178,7 +297,12 @@ class ConversionReviewTests(unittest.TestCase):
             review,
         )
 
-        self.assertEqual(summary, {"detected": 2, "cut": 1, "pending": 1})
+        self.assertEqual(summary, {
+            "detected": 2,
+            "cut": 1,
+            "pending": 1,
+            "details_truncated": False,
+        })
         self.assertIn(
             "OPENING-EXCLUDED-window-1",
             {finding["id"] for finding in review["findings"]},
@@ -187,6 +311,134 @@ class ConversionReviewTests(unittest.TestCase):
             "OPENING-CLOSE-001",
             {finding["id"] for finding in review["findings"]},
         )
+
+    def test_opening_details_are_capped_without_losing_pending_totals(self):
+        review = new_review(b"DXF", "plan.dxf")
+        unapplied = [
+            {"handle": f"WINDOW-{index}", "reason": "NO_COMPATIBLE_WALL"}
+            for index in range(501)
+        ]
+
+        summary = review_openings(
+            [],
+            {
+                "wall_openings_detected_count": 501,
+                "wall_openings_unapplied_count": 501,
+                "wall_openings_unapplied": unapplied,
+            },
+            review,
+        )
+
+        self.assertEqual(summary["pending"], 501)
+        self.assertTrue(summary["details_truncated"])
+        self.assertEqual(
+            sum(finding["rule"] == "opening association" for finding in review["findings"]),
+            500,
+        )
+        truncation = next(
+            finding for finding in review["findings"]
+            if finding["id"] == "OPENING-DETAILS-TRUNCATED"
+        )
+        self.assertEqual(truncation["evidence"]["pending_details_omitted"], 1)
+
+    def test_corrected_opening_associations_are_logged_as_resolved(self):
+        review = new_review(b"DXF", "plan.dxf")
+
+        review_openings(
+            [SimpleNamespace(ifc_class="IfcDoor")],
+            {
+                "wall_openings_detected_count": 1,
+                "wall_openings_cut_count": 1,
+                "wall_openings_cut_handles": ["DOOR-1"],
+                "wall_openings_corrected_count": 1,
+                "wall_openings_corrected": [{
+                    "handle": "DOOR-1",
+                    "name": "Door",
+                    "wall_handle": "WALL-1",
+                    "distance_m": 0.2,
+                    "opening_storey": "Planta Alta",
+                    "wall_storey": "Planta Baja",
+                }],
+            },
+            review,
+        )
+
+        correction = next(
+            finding for finding in review["findings"]
+            if finding["id"] == "OPENING-CORRECTED-DOOR-1"
+        )
+        self.assertEqual(correction["action"], "CORREGIDO_AUTOMATICO")
+        self.assertEqual(correction["final_status"], "RESUELTO")
+        self.assertEqual(correction["evidence"]["distance_m"], 0.2)
+
+    def test_generated_sensor_placeholders_are_reported_and_keep_draft_gate(self):
+        review = new_review(b"DXF", "plan.dxf")
+
+        review_generated_sensors(
+            [{"name": "Sensor temperatura 1", "storey": "Planta Baja"}],
+            review,
+        )
+
+        report = build_report(review)
+        self.assertEqual(report["generated_sensor_count"], 1)
+        self.assertEqual(report["generated_element_count"], 1)
+        self.assertEqual(report["gate"]["state"], "BORRADOR")
+        sensor_finding = next(
+            finding for finding in report["findings"]
+            if finding["id"] == "GENERATED-SENSORS"
+        )
+        self.assertEqual(sensor_finding["evidence"]["origin"], "GENERATED")
+
+    def test_generated_sensor_counts_match_ifc_and_cannot_clear_official_gate(self):
+        storeys = [
+            Storey(
+                "Planta Baja", 0.0, 3.0, "DXF_LEVEL_ELEVATION",
+                "DXF_LEVEL_ELEVATION",
+            ),
+        ]
+        space = MeshRec(
+            name="Room",
+            category="Espacios",
+            ifc_class="IfcSpace",
+            storey="Planta Baja",
+            elev=0.0,
+            color=(1.0, 1.0, 1.0, 0.0),
+            verts=[
+                (0.0, 0.0, 0.0), (4.0, 0.0, 0.0),
+                (4.0, 4.0, 0.0), (0.0, 4.0, 0.0),
+                (0.0, 0.0, 3.0), (4.0, 0.0, 3.0),
+                (4.0, 4.0, 3.0), (0.0, 4.0, 3.0),
+            ],
+            tris=[
+                (0, 1, 5), (0, 5, 4), (1, 2, 6), (1, 6, 5),
+                (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7),
+                (0, 3, 2), (0, 2, 1), (4, 5, 6), (4, 6, 7),
+            ],
+            psets={"BIMPro_Source": {"Origin": "DXF"}},
+            handle="SPACE-1",
+            is_space=True,
+            center=(2.0, 2.0, 1.5),
+        )
+        review = new_review(b"DXF", "plan.dxf")
+        review["summary"] = {"entities_read": 1, "elements_created": 1}
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "sensors.ifc"
+            ifc_info = build_ifc(
+                [space], storeys, "Test", "Tester", "Test", str(output),
+                twin=True,
+            )
+            review_generated_sensors(ifc_info["sensors"], review)
+            checks = review_ifc_file(str(output), review, [space], storeys)
+
+        self.assertEqual(checks["ifc_class_counts"], "pass")
+        self.assertEqual(review["ifc_class_counts"]["expected"]["IfcSensor"], 3)
+        self.assertEqual(review["ifc_class_counts"]["actual"]["IfcSensor"], 3)
+        self.assertEqual(
+            checks["no_generated_elements_for_official"],
+            "not-run",
+        )
+        self.assertEqual(evaluate_gate(review)["state"], "BORRADOR")
 
     def test_markdown_report_includes_ifc_measurements(self):
         review = new_review(b"DXF", "plan.dxf")
@@ -212,8 +464,14 @@ class ConversionReviewTests(unittest.TestCase):
 
         review_levels(
             [
-                Storey("Planta Baja", 0.0, 2.7, "DXF_LEVEL_ELEVATION"),
-                Storey("Planta Alta", 2.7, 5.4, "TEXT_LABEL_HEIGHT_ASSUMPTION"),
+                Storey(
+                    "Planta Baja", 0.0, 2.7, "DXF_LEVEL_ELEVATION",
+                    "DXF_LEVEL_ELEVATION",
+                ),
+                Storey(
+                    "Planta Alta", 2.7, 5.4, "TEXT_LABEL_HEIGHT_ASSUMPTION",
+                    "TEXT_LABEL_HEIGHT_ASSUMPTION",
+                ),
             ],
             review,
         )
@@ -255,8 +513,14 @@ class ConversionReviewTests(unittest.TestCase):
 
     def test_ifc_verification_and_embedded_review_pset(self):
         storeys = [
-            Storey("Planta Baja", 0.0, 2.7, "DXF_LEVEL_ELEVATION"),
-            Storey("Planta Alta", 2.7, 5.4, "DXF_LEVEL_ELEVATION"),
+            Storey(
+                "Planta Baja", 0.0, 2.7, "DXF_LEVEL_ELEVATION",
+                "DXF_LEVEL_ELEVATION",
+            ),
+            Storey(
+                "Planta Alta", 2.7, 5.4, "DXF_LEVEL_ELEVATION",
+                "DXF_LEVEL_ELEVATION",
+            ),
         ]
         wall = MeshRec(
             name="Muro nivel 2",
@@ -295,6 +559,12 @@ class ConversionReviewTests(unittest.TestCase):
             project_psets = ifcopenshell.util.element.get_psets(project)
 
         self.assertIn("Pset_ConversionReview", project_psets)
+        embedded_report = json.loads(
+            project_psets["Pset_ConversionReview"]["ReviewJSON"],
+        )
+        self.assertEqual(embedded_report["gate"]["state"], "LISTO_PARA_REVISION")
+        self.assertIsNone(embedded_report["ifc_sha256"])
+        self.assertIn("LevelsJSON", project_psets["Pset_ConversionReview"])
         self.assertEqual(evaluate_gate(review)["state"], "LISTO_PARA_REVISION")
 
 

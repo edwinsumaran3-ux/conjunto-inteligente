@@ -136,6 +136,11 @@ def make_opening_wall_records(wall_centers_y=(0.0,), window_center_y=0.04):
 
 
 class DxfToBimProTests(unittest.TestCase):
+    def test_invalid_insunits_value_does_not_abort_conversion(self):
+        document = SimpleNamespace(header={"$INSUNITS": "invalid"})
+
+        self.assertEqual(unit_scale_to_meters(document), 1.0)
+
     def test_structural_design_layers_keep_ifc_semantics(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
@@ -576,7 +581,10 @@ class DxfToBimProTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "two-storey.ifc"
-            build_ifc(records, storeys, "Test", "Tester", "Test Lab", str(output))
+            build_ifc(
+                records, storeys, "Test", "Tester", "Test Lab", str(output),
+                twin=True,
+            )
             model = ifcopenshell.open(str(output))
 
         self.assertEqual(len(model.by_type("IfcBuilding")), 1)
@@ -691,6 +699,14 @@ class DxfToBimProTests(unittest.TestCase):
             if sensor.ObjectPlacement.PlacementRelTo == upper_storey.ObjectPlacement
         ]
         self.assertEqual(len(upper_sensors), 3)
+        sensor_source = ifcopenshell.util.element.get_psets(
+            upper_sensors[0],
+        )["Pset_BIMPro_Source"]
+        self.assertEqual(sensor_source["Origin"], "GENERATED")
+        self.assertEqual(
+            sensor_source["GeometryStatus"],
+            "SENSOR_NOT_PRESENT_IN_SOURCE_DXF",
+        )
         self.assertTrue(all(sensor.ObjectPlacement.RelativePlacement.Location.Coordinates[2] == 2.4 for sensor in upper_sensors))
 
     def test_excludes_unlabelled_second_wall_cluster_and_reports_removed_elements(self):
@@ -1040,7 +1056,7 @@ class DxfToBimProTests(unittest.TestCase):
             1,
         )
 
-    def test_closed_2d_wall_plan_infers_centerlines_and_cuts_openings(self):
+    def test_unpaired_closed_2d_wall_lines_are_excluded_and_openings_remain_pending(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
@@ -1069,18 +1085,15 @@ class DxfToBimProTests(unittest.TestCase):
             document, DEFAULT_RULES, default_storeys(), stats=stats,
         )
 
-        self.assertEqual(stats["assumed_2d_wall_count"], 5)
-        self.assertEqual(stats["wall_openings_cut_count"], 2)
-        self.assertEqual(stats["wall_openings_unapplied"], [])
-        self.assertEqual(
-            sum(record.ifc_class == "IfcWall" for record in records),
-            stats["assumed_2d_wall_count"] - 1
-            + stats["wall_openings_generated_segment_count"],
+        self.assertEqual(stats["assumed_2d_wall_count"], 0)
+        self.assertEqual(stats["paired_2d_wall_count"], 0)
+        self.assertEqual(stats["wall_openings_cut_count"], 0)
+        pending_openings = (
+            stats["wall_openings_unapplied"]
+            + stats["unattached_windows_excluded_records"]
         )
-        self.assertTrue(all(
-            record.psets["BIMPro_Wall"]["ThicknessSource"] == "DEFAULT_ASSUMPTION"
-            for record in records if record.ifc_class == "IfcWall"
-        ))
+        self.assertEqual(len(pending_openings), 2)
+        self.assertFalse(any(record.ifc_class == "IfcWall" for record in records))
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "closed-2d-plan.ifc"
             build_ifc(
@@ -1093,11 +1106,11 @@ class DxfToBimProTests(unittest.TestCase):
                 twin=False,
             )
             model = ifcopenshell.open(str(output))
-        self.assertEqual(len(model.by_type("IfcOpeningElement")), 2)
-        self.assertEqual(len(model.by_type("IfcRelVoidsElement")), 2)
-        self.assertEqual(len(model.by_type("IfcRelFillsElement")), 2)
+        self.assertEqual(len(model.by_type("IfcOpeningElement")), 0)
+        self.assertEqual(len(model.by_type("IfcRelVoidsElement")), 0)
+        self.assertEqual(len(model.by_type("IfcRelFillsElement")), 0)
 
-    def test_closed_2d_wall_network_handles_shared_edges_without_duplicates(self):
+    def test_unpaired_shared_wall_edges_are_not_assumed_to_be_walls(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
@@ -1119,23 +1132,18 @@ class DxfToBimProTests(unittest.TestCase):
         )
 
         walls = [record for record in records if record.ifc_class == "IfcWall"]
-        self.assertEqual(stats["assumed_2d_wall_count"], 7)
-        self.assertEqual(len(walls), 7)
-        self.assertEqual(len(stats["assumed_2d_wall_handles"]), 8)
+        self.assertEqual(stats["assumed_2d_wall_count"], 0)
+        self.assertEqual(stats["paired_2d_wall_count"], 0)
+        self.assertEqual(len(walls), 0)
+        self.assertGreater(len(stats["unpaired_2d_wall_lines"]), 0)
 
     def test_generates_interfloor_slab_for_level_layer_walls_without_plan_markers(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
-        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
         for level in (1, 2):
             layer = f"A-MUROS-PISO{level}"
-            for index, start in enumerate(corners):
-                modelspace.add_line(
-                    start,
-                    corners[(index + 1) % len(corners)],
-                    dxfattribs={"layer": layer},
-                )
+            add_rectangle_wall_pairs(modelspace, 0, 0, 6, 4, 0.12, layer)
         modelspace.add_line(
             (1, 1),
             (4, 1),
@@ -1222,15 +1230,9 @@ class DxfToBimProTests(unittest.TestCase):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
-        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
         for level in (1, 2):
             layer = f"A-MUROS-FLOOR{level}"
-            for index, start in enumerate(corners):
-                modelspace.add_line(
-                    start,
-                    corners[(index + 1) % len(corners)],
-                    dxfattribs={"layer": layer},
-                )
+            add_rectangle_wall_pairs(modelspace, 0, 0, 6, 4, 0.12, layer)
         stats = {}
 
         records = extract_meshes(
@@ -1260,7 +1262,7 @@ class DxfToBimProTests(unittest.TestCase):
         )
         self.assertFalse(any(record.ifc_class == "IfcSlab" for record in records))
 
-    def test_existing_interfloor_beam_prevents_duplicate_inference(self):
+    def test_existing_interfloor_beam_is_preserved_without_inference(self):
         def column_record(name, x, handle):
             corners = [
                 (x - 0.15, -0.15), (x + 0.15, -0.15),
@@ -1331,10 +1333,14 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
         self.assertEqual(
             stats["inferred_interfloor_beams"]["status"],
-            "EXISTING_BEAMS_PRESERVED",
+            "CANDIDATES_ONLY_NOT_CREATED",
+        )
+        self.assertEqual(
+            len(stats["inferred_interfloor_beams"]["candidate_spans"]),
+            1,
         )
 
-    def test_interfloor_tie_beams_follow_adjacent_columns_at_slab_underside(self):
+    def test_interfloor_column_alignment_reports_spans_but_creates_no_beams(self):
         def column_record(name, x, y, handle, origin="DXF"):
             corners = [
                 (x - 0.15, y - 0.15), (x + 0.15, y - 0.15),
@@ -1399,41 +1405,97 @@ class DxfToBimProTests(unittest.TestCase):
         beams = [
             record for record in records
             if record.ifc_class == "IfcBeam"
-            and record.psets["BIMPro_Source"]["CapaDXF"]
-            == "INFERRED_INTERFLOOR_COLUMN_TIE_BEAM"
+            and record.category == "Vigas"
         ]
-        self.assertEqual(len(beams), 2)
-        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 2)
+        self.assertEqual(beams, [])
+        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
+        def column_record(name, x, y, handle, origin="DXF"):
+            corners = [
+                (x - 0.15, y - 0.15), (x + 0.15, y - 0.15),
+                (x + 0.15, y + 0.15), (x - 0.15, y + 0.15),
+            ]
+            verts = (
+                [(px, py, 0.0) for px, py in corners]
+                + [(px, py, 6.4) for px, py in corners]
+            )
+            return MeshRec(
+                name=name,
+                category="Columnas",
+                ifc_class="IfcColumn",
+                storey="Planta Baja",
+                elev=0.0,
+                color=(0.5, 0.5, 0.5, 0.0),
+                verts=verts,
+                tris=[],
+                psets={"BIMPro_Source": {"Origin": origin, "CapaDXF": "COLUM"}},
+                handle=handle,
+            )
+
+        def box_record(name, category, ifc_class, storey, bounds, bottom_z, top_z):
+            x0, y0, x1, y1 = bounds
+            corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            verts = (
+                [(x, y, bottom_z) for x, y in corners]
+                + [(x, y, top_z) for x, y in corners]
+            )
+            return MeshRec(
+                name=name,
+                category=category,
+                ifc_class=ifc_class,
+                storey=storey,
+                elev=bottom_z,
+                color=(0.5, 0.5, 0.5, 0.0),
+                verts=verts,
+                tris=[],
+                psets={"BIMPro_Source": {}},
+                handle="",
+            )
+
+        records = [
+            column_record("Pilar 1", 0.0, 0.0, "C1"),
+            column_record("Pilar 2", 3.0, 0.0, "C2"),
+            column_record("Pilar 3", 6.0, 0.0, "C3"),
+            column_record("Columna conceptual", 4.5, 0.0, "AUTO1", "GENERATED"),
+            box_record(
+                "Muro superior", "Muros", "IfcWall", "Planta Alta",
+                (0.0, 1.45, 6.0, 1.55), 3.2, 6.4,
+            ),
+            box_record(
+                "Losa intermedia", "Losas", "IfcSlab", "Planta Baja",
+                (-0.5, -0.5, 6.5, 2.0), 3.2, 3.35,
+            ),
+        ]
+        stats = {}
+        storeys = [Storey("Planta Baja", 0.0, 3.2), Storey("Planta Alta", 3.2, 6.4)]
+
+        _add_interfloor_support_beams_for_storeys(records, storeys, stats)
+
+        beams = [
+            record for record in records
+            if record.ifc_class == "IfcBeam" and record.category == "Vigas"
+        ]
+        self.assertEqual(beams, [])
+        self.assertEqual(stats["inferred_interfloor_beams"]["generated"], 0)
         self.assertEqual(
             stats["inferred_interfloor_beams"]["status"],
-            "GENERATED_FROM_ADJACENT_COLUMNS",
+            "CANDIDATES_ONLY_NOT_CREATED",
         )
-        self.assertTrue(all(record.storey == "Planta Baja" for record in beams))
-        for record in beams:
-            self.assertAlmostEqual(max(point[2] for point in record.verts), 3.2)
-            self.assertAlmostEqual(
-                max(point[2] for point in record.verts)
-                - min(point[2] for point in record.verts),
-                0.20,
-            )
-            self.assertAlmostEqual(
-                max(point[1] for point in record.verts)
-                - min(point[1] for point in record.verts),
-                0.12,
-            )
-        self.assertTrue(all(abs(record.center[1]) < 0.01 for record in beams))
+        candidates = stats["inferred_interfloor_beams"]["candidate_spans"]
+        self.assertEqual(len(candidates), 2)
+        self.assertEqual(candidates[0]["start_xy_m"], [0.0, 0.0])
+        self.assertEqual(candidates[0]["end_xy_m"], [3.0, 0.0])
+        self.assertAlmostEqual(candidates[0]["centerline_length_m"], 3.0)
+        self.assertAlmostEqual(candidates[0]["slab_lower_face_elevation_m"], 3.2)
+        self.assertAlmostEqual(candidates[0]["slab_upper_face_elevation_m"], 3.35)
+        self.assertAlmostEqual(candidates[0]["target_beam_top_elevation_m"], 3.35)
+        self.assertIsNone(candidates[0]["section_base_m"])
+        self.assertIsNone(candidates[0]["section_height_m"])
 
     def test_generates_roof_and_conceptual_beams_for_single_storey_residential_house(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
-        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
-        for index, start in enumerate(corners):
-            modelspace.add_line(
-                start,
-                corners[(index + 1) % len(corners)],
-                dxfattribs={"layer": "A-MUROS"},
-            )
+        add_rectangle_wall_pairs(modelspace, 0, 0, 6, 4, 0.12)
         stats = {}
 
         records = extract_meshes(
@@ -1480,13 +1542,7 @@ class DxfToBimProTests(unittest.TestCase):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
-        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
-        for index, start in enumerate(corners):
-            modelspace.add_line(
-                start,
-                corners[(index + 1) % len(corners)],
-                dxfattribs={"layer": "A-MUROS"},
-            )
+        add_rectangle_wall_pairs(modelspace, 0, 0, 6, 4, 0.12)
         stats = {}
 
         records = extract_meshes(
@@ -1512,13 +1568,7 @@ class DxfToBimProTests(unittest.TestCase):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
-        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
-        for index, start in enumerate(corners):
-            modelspace.add_line(
-                start,
-                corners[(index + 1) % len(corners)],
-                dxfattribs={"layer": "A-MUROS"},
-            )
+        add_rectangle_wall_pairs(modelspace, 0, 0, 6, 4, 0.12)
         stats = {}
 
         records = extract_meshes(
@@ -1543,13 +1593,7 @@ class DxfToBimProTests(unittest.TestCase):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.M
         modelspace = document.modelspace()
-        corners = [(0, 0), (6, 0), (6, 4), (0, 4)]
-        for index, start in enumerate(corners):
-            modelspace.add_line(
-                start,
-                corners[(index + 1) % len(corners)],
-                dxfattribs={"layer": "A-MUROS"},
-            )
+        add_rectangle_wall_pairs(modelspace, 0, 0, 6, 4, 0.12)
         storeys = storeys_from_dxf(document, default_storeys())
         records = extract_meshes(
             document,
@@ -1637,6 +1681,24 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(
             stats["wall_openings_review_required"][0]["reason"],
             "ASSUMED_WALL_WITHIN_0_60M",
+        )
+
+    def test_corrects_opening_twenty_centimeters_from_parallel_wall(self):
+        records = make_opening_wall_records(window_center_y=0.20)
+        stats = {}
+
+        result = _segment_walls_for_openings(records, stats)
+        opening = next(record for record in result if record.ifc_class == "IfcWindow")
+
+        self.assertEqual(stats["wall_openings_cut_count"], 1)
+        self.assertEqual(
+            opening.psets["BIMPro_Opening"]["WallAssociationStatus"],
+            "CORRECTED_NEAREST_WALL",
+        )
+        self.assertEqual(stats["wall_openings_corrected_count"], 1)
+        self.assertAlmostEqual(
+            stats["wall_openings_corrected"][0]["distance_m"],
+            0.20,
         )
 
     def test_leaves_opening_pending_when_no_wall_is_within_sixty_centimeters(self):
@@ -1995,14 +2057,16 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(set(guids)), 2)
         self.assertTrue(all(validate_guid(guid) is None for guid in guids))
 
-    def test_builds_ifc_with_spatial_structure_and_sensors(self):
+    def test_builds_ifc_with_spatial_structure_without_synthetic_sensors_by_default(self):
         with tempfile.TemporaryDirectory() as directory:
             source = make_dxf(directory)
             document = ezdxf.readfile(str(source))
             storeys = default_storeys()
             records = extract_meshes(document, DEFAULT_RULES, storeys)
             output = Path(directory) / "model.ifc"
-            result = build_ifc(records, storeys, "Test", "Tester", "Test Lab", str(output))
+            result = build_ifc(
+                records, storeys, "Test", "Tester", "Test Lab", str(output),
+            )
             model = ifcopenshell.open(str(output))
             logger = json_logger()
             validate(str(output), logger, express_rules=True)
@@ -2016,8 +2080,8 @@ class DxfToBimProTests(unittest.TestCase):
             )
             self.assertGreater(len(model.by_type("IfcWall")), 0)
             self.assertGreater(len(model.by_type("IfcSpace")), 0)
-            self.assertGreater(len(model.by_type("IfcSensor")), 0)
-            self.assertEqual(len(result["sensors"]), len(result["spaces"]) * 3)
+            self.assertEqual(len(model.by_type("IfcSensor")), 0)
+            self.assertEqual(result["sensors"], [])
             mep_systems = model.by_type("IfcDistributionSystem")
             self.assertEqual(len(mep_systems), 0)
             self.assertEqual(result["mep_system_proposals"], [])

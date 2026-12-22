@@ -43,7 +43,7 @@ log = logging.getLogger("bimpro")
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
 APP_NAME = "DXF→BIM Pro"
-APP_VERSION = "2.7.9"
+APP_VERSION = "2.8.0"
 WINDOW_SYMBOL_GAP_M = 0.06
 WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
@@ -327,12 +327,13 @@ class Storey:
     elev: float
     top: float
     source: str = "UNSPECIFIED"
+    top_source: str = "UNSPECIFIED"
 
 def default_storeys() -> list:
     return [
-        Storey("Planta Baja", 0.0, 3.0, "DEFAULT_ASSUMPTION"),
-        Storey("Planta Alta", 3.0, 6.0, "DEFAULT_ASSUMPTION"),
-        Storey("Azotea", 6.0, 1e9, "DEFAULT_ASSUMPTION"),
+        Storey("Planta Baja", 0.0, 3.0, "DEFAULT_ASSUMPTION", "DEFAULT_ASSUMPTION"),
+        Storey("Planta Alta", 3.0, 6.0, "DEFAULT_ASSUMPTION", "DEFAULT_ASSUMPTION"),
+        Storey("Azotea", 6.0, 1e9, "DEFAULT_ASSUMPTION", "NOT_APPLICABLE"),
     ]
 
 def storey_of(z: float, storeys: list) -> Storey:
@@ -452,13 +453,19 @@ def _storeys_from_level_layers(doc) -> list[Storey] | None:
             "DXF_LEVEL_ELEVATION"
             if number in elevation_overrides else "LAYER_NUMBER_ASSUMPTION"
         )
-        storeys.append(Storey(name, elevation, top, source))
+        top_source = (
+            "DXF_LEVEL_ELEVATION"
+            if number < highest and number + 1 in elevation_overrides
+            else "LEVEL_HEIGHT_ASSUMPTION"
+        )
+        storeys.append(Storey(name, elevation, top, source, top_source))
     last_interval = elevations[highest] - elevations[highest - 1] if highest > 1 else 3.2
     storeys.append(Storey(
         "Azotea",
         elevations[highest] + last_interval,
         1e9,
         "INFERRED_FROM_LEVEL_INTERVAL",
+        "NOT_APPLICABLE",
     ))
     return storeys
 
@@ -497,14 +504,26 @@ def _storeys_from_floor_texts(doc) -> list[Storey] | None:
 
     if {"Planta Baja", "Planta Alta"} <= set(labels):
         if math.dist(labels["Planta Baja"], labels["Planta Alta"]) <= 1e-6:
-            return [Storey("Planta Baja", 0.0, 3.0, "TEXT_LABEL_POSITION")]
+            return [Storey(
+                "Planta Baja", 0.0, 3.0, "TEXT_LABEL_POSITION",
+                "SINGLE_LEVEL_HEIGHT_ASSUMPTION",
+            )]
         return [
-            Storey("Planta Baja", 0.0, 3.0, "TEXT_LABEL_POSITION"),
-            Storey("Planta Alta", 3.0, 6.0, "TEXT_LABEL_HEIGHT_ASSUMPTION"),
+            Storey(
+                "Planta Baja", 0.0, 3.0, "TEXT_LABEL_POSITION",
+                "TEXT_LABEL_HEIGHT_ASSUMPTION",
+            ),
+            Storey(
+                "Planta Alta", 3.0, 6.0, "TEXT_LABEL_HEIGHT_ASSUMPTION",
+                "TEXT_LABEL_HEIGHT_ASSUMPTION",
+            ),
         ]
     if labels:
         name = next(iter(labels))
-        return [Storey(name, 0.0, 3.0, "TEXT_LABEL_HEIGHT_ASSUMPTION")]
+        return [Storey(
+            name, 0.0, 3.0, "TEXT_LABEL_HEIGHT_ASSUMPTION",
+            "SINGLE_LEVEL_HEIGHT_ASSUMPTION",
+        )]
     return None
 
 
@@ -514,7 +533,10 @@ def storeys_from_dxf(doc, fallback: list[Storey] | None = None) -> list[Storey]:
         return discovered
     if fallback and len(fallback) == 1:
         return fallback
-    return [Storey("Planta Baja", 0.0, 3.0, "SINGLE_LEVEL_ASSUMPTION")]
+    return [Storey(
+        "Planta Baja", 0.0, 3.0, "SINGLE_LEVEL_ASSUMPTION",
+        "SINGLE_LEVEL_HEIGHT_ASSUMPTION",
+    )]
 
 
 def unit_scale_to_meters(doc, unit_override: str = "header") -> float:
@@ -528,10 +550,13 @@ def unit_scale_to_meters(doc, unit_override: str = "header") -> float:
         return dxf_units.conversion_factor(dxf_units.IN, dxf_units.M)
     if unit_override != "header":
         raise ValueError("La unidad debe ser 'header', 'm', 'mm', 'cm' o 'in'.")
-    units_code = int(doc.header.get("$INSUNITS", 0) or 0)
+    try:
+        units_code = int(doc.header.get("$INSUNITS", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        units_code = 0
     try:
         return dxf_units.conversion_factor(units_code, dxf_units.M)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 1.0
 
 def _normalized_semantics(value: str) -> str:
@@ -1729,10 +1754,6 @@ def _flat_slab_mesh(hull: list, bottom_z: float, thickness: float) -> tuple:
     return verts, tris
 
 
-INTERFLOOR_BEAM_WIDTH_M = 0.12
-INTERFLOOR_BEAM_DEPTH_M = 0.20
-
-
 def _horizontal_member_run(record: MeshRec) -> dict | None:
     if len(record.verts) < 8:
         return None
@@ -1791,70 +1812,6 @@ def _horizontal_member_center(run: dict) -> tuple[float, float]:
         run["axis"][0] * u + run["normal"][0] * v,
         run["axis"][1] * u + run["normal"][1] * v,
     )
-
-
-def _beam_already_connects_columns(
-    beams: list[MeshRec],
-    start: tuple[float, float],
-    end: tuple[float, float],
-    beam_width: float,
-    target_bottom: float,
-    target_top: float,
-) -> bool:
-    dx, dy = end[0] - start[0], end[1] - start[1]
-    target_length = math.hypot(dx, dy)
-    if target_length <= 1e-6:
-        return False
-    target_axis = (dx / target_length, dy / target_length)
-    target_normal = (-target_axis[1], target_axis[0])
-    target_v = (
-        start[0] * target_normal[0] + start[1] * target_normal[1]
-        + end[0] * target_normal[0] + end[1] * target_normal[1]
-    ) / 2
-    target_u = sorted((
-        start[0] * target_axis[0] + start[1] * target_axis[1],
-        end[0] * target_axis[0] + end[1] * target_axis[1],
-    ))
-    for beam in beams:
-        beam_run = _horizontal_member_run(beam)
-        if beam_run is None:
-            continue
-        existing_beam_bottom = min(point[2] for point in beam.verts)
-        existing_beam_top = max(point[2] for point in beam.verts)
-        if min(existing_beam_top, target_top) - max(existing_beam_bottom, target_bottom) < 0.05:
-            continue
-        if abs(
-            target_axis[0] * beam_run["axis"][0]
-            + target_axis[1] * beam_run["axis"][1]
-        ) < 0.98:
-            continue
-        beam_center = _horizontal_member_center(beam_run)
-        beam_v = (
-            beam_center[0] * target_normal[0]
-            + beam_center[1] * target_normal[1]
-        )
-        across_distance = abs(beam_v - target_v)
-        if across_distance > (beam_width + beam_run["thickness"]) / 2 + 0.05:
-            continue
-        beam_endpoints = [
-            (
-                beam_center[0] + beam_run["axis"][0] * endpoint,
-                beam_center[1] + beam_run["axis"][1] * endpoint,
-            )
-            for endpoint in (-beam_run["length"] / 2, beam_run["length"] / 2)
-        ]
-        beam_projection = [
-            point[0] * target_axis[0] + point[1] * target_axis[1]
-            for point in beam_endpoints
-        ]
-        overlap = max(
-            0.0,
-            min(target_u[1], max(beam_projection))
-            - max(target_u[0], min(beam_projection)),
-        )
-        if overlap / target_length >= 0.75:
-            return True
-    return False
 
 
 def _beam_overlaps_door(beam_verts: list, records: list) -> bool:
@@ -2021,14 +1978,17 @@ def _add_interfloor_support_beams_for_storeys(
     })
     result = {
         "generated": 0,
-        "items": [],
+        "candidate_spans": [],
         "wall_storeys": wall_storeys,
         "column_storeys": column_storeys,
         "skipped_existing": 0,
         "skipped_opening_conflicts": 0,
         "status": "NO_INTERFLOOR_SLAB",
+        "required_inputs": [
+            "Structural plan confirming each beam span",
+            "Confirmed beam section base and height",
+        ],
     }
-    beam_rule = next(rule for rule in DEFAULT_RULES if rule.ifc_class == "IfcBeam")
     for lower, upper in zip(ordered_storeys, ordered_storeys[1:]):
         if upper.name.casefold() == "azotea":
             continue
@@ -2037,8 +1997,7 @@ def _add_interfloor_support_beams_for_storeys(
             continue
         slab_bottom = min(point[2] for point in slab.verts)
         slab_top = max(point[2] for point in slab.verts)
-        beam_bottom = slab_bottom - INTERFLOOR_BEAM_DEPTH_M
-        columns = _interfloor_columns_at_slab(recs, beam_bottom, slab_top)
+        columns = _interfloor_columns_at_slab(recs, slab_bottom, slab_top)
         if not columns:
             result["status"] = "NO_SOURCE_COLUMNS_AT_INTERFLOOR"
             continue
@@ -2047,107 +2006,30 @@ def _add_interfloor_support_beams_for_storeys(
         if not pairs:
             result["status"] = "NO_ALIGNED_COLUMN_PAIRS"
             continue
-        for first, second in pairs:
+        for pair_index, (first, second) in enumerate(pairs, start=1):
             start = first["center"]
             end = second["center"]
             dx, dy = end[0] - start[0], end[1] - start[1]
             length = math.hypot(dx, dy)
             if length < 0.60:
                 continue
-            axis = (dx / length, dy / length)
-            normal = (-axis[1], axis[0])
-            beam_width = INTERFLOOR_BEAM_WIDTH_M
-            source_beams = [record for record in recs if record.ifc_class == "IfcBeam"]
-            if _beam_already_connects_columns(
-                source_beams, start, end, beam_width, beam_bottom, slab_bottom,
-            ):
-                result["skipped_existing"] += 1
-                continue
-
-            center = ((start[0] + end[0]) / 2, (start[1] + end[1]) / 2)
-            corners = [
-                (
-                    center[0] + axis[0] * along + normal[0] * across,
-                    center[1] + axis[1] * along + normal[1] * across,
-                )
-                for along, across in (
-                    (-length / 2, -beam_width / 2),
-                    (length / 2, -beam_width / 2),
-                    (length / 2, beam_width / 2),
-                    (-length / 2, beam_width / 2),
-                )
-            ]
-            verts, tris = _flat_slab_mesh(
-                corners, beam_bottom, INTERFLOOR_BEAM_DEPTH_M,
-            )
-            if _beam_overlaps_door(verts, recs):
-                result["skipped_opening_conflicts"] += 1
-                continue
-            name = f"Viga de amarre entre columnas {lower.name} {result['generated'] + 1:02d}"
-            psets = {
-                "BIMPro_Source": {
-                    "CapaDXF": "INFERRED_INTERFLOOR_COLUMN_TIE_BEAM",
-                    "CapaDXFOriginal": "",
-                    "Handle": "",
-                    "Regla": "Adjacent aligned source columns at an inter-floor slab",
-                    "ColumnHandles": ",".join(first["handles"] + second["handles"]),
-                    "UnitOverride": "inferred",
-                    "UnitScaleToMeters": 1.0,
-                    "Conversor": APP_NAME + " " + APP_VERSION,
-                    "Revision": "DRAFT",
-                },
-                "BIMPro_Construction": {
-                    "SystemType": "PROVISIONAL_INTERFLOOR_COLUMN_TIE_BEAM",
-                    "MemberRole": "COLUMN_TIE_BEAM_AT_INTERFLOOR_SLAB",
-                    "GeometryStatus": "INFERRED_FROM_ADJACENT_SOURCE_COLUMNS",
-                    "MaterialStatus": "STRUCTURAL_SPECIFICATION_PENDING",
-                    "MaterialSpecification": "PENDING_PROJECT_SPECIFICATION",
-                    "Thickness_m": INTERFLOOR_BEAM_DEPTH_M,
-                    "FootprintArea_m2": round(length * beam_width, 3),
-                    "SupportStorey": lower.name,
-                    "SupportedStorey": upper.name,
-                    "BeamWidth_m": round(beam_width, 3),
-                    "BeamDepth_m": INTERFLOOR_BEAM_DEPTH_M,
-                    "CostStatus": "PENDING_BUDGET_AND_MARKET_REFERENCE",
-                    "RequestedCostSources": "APPROVED_BUDGET_AND_DATED_MARKET_REFERENCE",
-                    "StructuralDesignStatus": "NOT_DESIGNED",
-                    "RequiresProfessionalReview": True,
-                    "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
-                },
-            }
-            recs.append(MeshRec(
-                name=name,
-                category="Vigas",
-                ifc_class="IfcBeam",
-                storey=lower.name,
-                elev=beam_bottom,
-                color=beam_rule.color,
-                verts=verts,
-                tris=tris,
-                psets=psets,
-                handle="",
-                center=(
-                    center[0],
-                    center[1],
-                    beam_bottom + INTERFLOOR_BEAM_DEPTH_M / 2,
-                ),
-            ))
-            result["generated"] += 1
-            result["items"].append({
-                "name": name,
+            result["candidate_spans"].append({
+                "candidate_id": f"{lower.name}-{upper.name}-{pair_index:02d}",
                 "source_columns": [first["handles"], second["handles"]],
                 "support_storey": lower.name,
                 "supported_storey": upper.name,
-                "length_m": round(length, 3),
-                "width_m": round(beam_width, 3),
-                "depth_m": INTERFLOOR_BEAM_DEPTH_M,
-                "slab_underside_elevation_m": round(slab_bottom, 3),
-                "status": "VISUALIZATION_ONLY_NOT_VERIFIED_FOR_CONSTRUCTION_OR_COSTING",
+                "start_xy_m": [round(start[0], 3), round(start[1], 3)],
+                "end_xy_m": [round(end[0], 3), round(end[1], 3)],
+                "centerline_length_m": round(length, 3),
+                "slab_lower_face_elevation_m": round(slab_bottom, 3),
+                "slab_upper_face_elevation_m": round(slab_top, 3),
+                "target_beam_top_elevation_m": round(slab_top, 3),
+                "section_base_m": None,
+                "section_height_m": None,
+                "status": "NOT_CREATED_REQUIRES_STRUCTURAL_PLAN_AND_SECTION",
             })
-    if result["generated"]:
-        result["status"] = "GENERATED_FROM_ADJACENT_COLUMNS"
-    elif result["skipped_existing"]:
-        result["status"] = "EXISTING_BEAMS_PRESERVED"
+    if result["candidate_spans"]:
+        result["status"] = "CANDIDATES_ONLY_NOT_CREATED"
     elif result["skipped_opening_conflicts"]:
         result["status"] = "SKIPPED_DOOR_CONFLICTS"
     if stats is not None:
@@ -2607,6 +2489,7 @@ def _exclude_geometry_beyond_house_distance(
             kept.append(record)
     if stats is not None:
         stats["geometry_over_100m_excluded"] = excluded[:500]
+        stats["geometry_over_100m_excluded_count"] = len(excluded)
         stats["geometry_over_100m_excluded_truncated"] = len(excluded) > 500
     return kept
 
@@ -2636,6 +2519,7 @@ def _exclude_unattached_windows(recs: list, stats: dict | None,
             _record_mesh_exclusion(stats, record, "WINDOW_NOT_ATTACHED_TO_WALL")
         if inferred_windows and stats is not None:
             stats["unattached_windows_excluded"] = len(inferred_windows)
+            stats["unattached_windows_excluded_count"] = len(inferred_windows)
             stats["unattached_windows_excluded_records"] = [
                 {
                     "handle": record.handle,
@@ -2698,6 +2582,7 @@ def _exclude_unattached_windows(recs: list, stats: dict | None,
     if excluded_count:
         if stats is not None:
             stats["unattached_windows_excluded"] = excluded_count
+            stats["unattached_windows_excluded_count"] = excluded_count
             stats["unattached_windows_excluded_records"] = [
                 {
                     "handle": record.handle,
@@ -2923,6 +2808,7 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
     plans_by_wall = {}
     unapplied = []
     review_required = []
+    corrected_associations = []
     excluded_opening_ids = set()
     cut_handles = []
     for opening in openings:
@@ -3005,6 +2891,15 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                 "name": opening.name,
                 "reason": "ASSUMED_WALL_WITHIN_0_60M",
                 "wall_handle": wall_record.handle,
+            })
+        elif association_status == "CORRECTED_NEAREST_WALL":
+            corrected_associations.append({
+                "handle": opening.handle,
+                "name": opening.name,
+                "wall_handle": wall_record.handle,
+                "distance_m": round(plan["center_offset"], 3),
+                "opening_storey": opening.storey,
+                "wall_storey": wall_record.storey,
             })
 
         opening.psets.setdefault("BIMPro_Opening", {})[
@@ -3111,13 +3006,26 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
         stats.setdefault("wall_openings_detected_count", len(openings))
         stats["wall_openings_cut_count"] = applied_count
         stats["wall_openings_cut_handles"] = cut_handles
+        stats["wall_openings_unapplied_count"] = len(unapplied)
+        stats["wall_openings_review_required_count"] = len(review_required)
+        stats["wall_openings_corrected_count"] = len(corrected_associations)
+        cut_handle_set = set(cut_handles)
+        stats["wall_openings_review_required_cut_count"] = len(
+            {
+                item.get("handle") for item in review_required
+                if item.get("handle") in cut_handle_set
+            }
+        )
         stats["wall_openings_generated_segment_count"] = generated_segment_count
         stats["wall_openings_unapplied"] = unapplied[:500]
         stats["wall_openings_review_required"] = review_required[:500]
+        stats["wall_openings_corrected"] = corrected_associations[:500]
         if len(unapplied) > 500:
             stats["wall_openings_unapplied_truncated"] = True
         if len(review_required) > 500:
             stats["wall_openings_review_required_truncated"] = True
+        if len(corrected_associations) > 500:
+            stats["wall_openings_corrected_truncated"] = True
     if unapplied:
         log.warning(
             "No se cortaron %d aberturas DXF por asociación geométrica insuficiente o ambigua",
@@ -3199,10 +3107,16 @@ def _add_provisional_pitched_roof(recs: list, storeys: list, stats: dict | None)
         record_result(False, reason="pitched_roof_geometry_not_reliable")
         return recs
     source_pset = {
+        "Origin": "GENERATED",
         "CapaDXF": "INFERRED_ROOF",
         "CapaDXFOriginal": "",
         "Handle": "",
+        "DXFEntity": "GENERATED",
         "Regla": "Convex hull of highest storey wall geometry",
+        "GeometryStatus": "GENERATED_FROM_TOP_STOREY_WALL_FOOTPRINT",
+        "DimensionStatus": "ASSUMED_PITCH_AND_THICKNESS_REQUIRES_REVIEW",
+        "BudgetEligibility": "NOT_APPROVED",
+        "RequiresProfessionalReview": True,
         "UnitOverride": "inferred",
         "UnitScaleToMeters": 1.0,
         "Conversor": APP_NAME + " " + APP_VERSION,
@@ -3516,10 +3430,16 @@ def _add_provisional_roof_beams(
         name = f"Viga provisional de cubierta {len(generated) + 1:02d}"
         psets = {
             "BIMPro_Source": {
+                "Origin": "GENERATED",
                 "CapaDXF": "INFERRED_ROOF_BEAM",
                 "CapaDXFOriginal": "",
                 "Handle": "",
+                "DXFEntity": "GENERATED",
                 "Regla": "Top-storey wall footprint and requested roof profile",
+                "GeometryStatus": "GENERATED_FROM_TOP_STOREY_WALL_FOOTPRINT",
+                "DimensionStatus": "ASSUMED_DEFAULT_SECTION_REQUIRES_REVIEW",
+                "BudgetEligibility": "NOT_APPROVED",
+                "RequiresProfessionalReview": True,
                 "UnitOverride": "inferred",
                 "UnitScaleToMeters": 1.0,
                 "Conversor": APP_NAME + " " + APP_VERSION,
@@ -4006,6 +3926,7 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
             "ConstructionUse": "VISUALIZATION_ONLY_NOT_FOR_CONSTRUCTION_OR_COSTING",
         }
         source_pset = {
+            "Origin": "GENERATED",
             "CapaDXF": (
                 "INFERRED_AZOTEA_SLAB" if roof else
                 "INFERRED_GROUND_FLOOR_SLAB" if ground_floor else
@@ -4013,7 +3934,12 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
             ),
             "CapaDXFOriginal": "",
             "Handle": "",
+            "DXFEntity": "GENERATED",
             "Regla": "Convex hull of main storey wall component",
+            "GeometryStatus": "GENERATED_FROM_MAIN_WALL_COMPONENT",
+            "DimensionStatus": "ASSUMED_DEFAULT_THICKNESS_REQUIRES_REVIEW",
+            "BudgetEligibility": "NOT_APPROVED",
+            "RequiresProfessionalReview": True,
             "UnitOverride": "inferred",
             "UnitScaleToMeters": 1.0,
             "Conversor": APP_NAME + " " + APP_VERSION,
@@ -4472,36 +4398,6 @@ def _paired_wall_axes(doc, scale: float) -> tuple[list[dict], list, set[str]]:
             if changed:
                 break
 
-    matched_handles = {
-        handle for axis in axes for handle in axis["handles"]
-    }
-    remaining_segments = [
-        segment for segment in segments if segment["handle"] not in matched_handles
-    ]
-    assumed_axes_by_geometry = {}
-    for segment_index in _closed_wall_network_segment_indices(remaining_segments, scale):
-        segment = remaining_segments[segment_index]
-        endpoints = sorted((
-            (round(segment["start"][0], 6), round(segment["start"][1], 6)),
-            (round(segment["end"][0], 6), round(segment["end"][1], 6)),
-        ))
-        geometry_key = (segment["layer"], *endpoints)
-        existing_axis = assumed_axes_by_geometry.get(geometry_key)
-        if existing_axis:
-            existing_axis["handles"] = sorted(set(
-                existing_axis["handles"] + [segment["handle"]]
-            ))
-            continue
-        axis = {
-            "start": segment["start"],
-            "end": segment["end"],
-            "thickness": ASSUMED_2D_WALL_THICKNESS_M,
-            "layer": segment["layer"],
-            "handles": [segment["handle"]],
-            "assumed": True,
-        }
-        assumed_axes_by_geometry[geometry_key] = axis
-        axes.append(axis)
     entity_handles = {
         str(getattr(entity.dxf, "handle", "")) for entity in entities
     }
@@ -4526,8 +4422,7 @@ def _paired_wall_records(
 ) -> tuple[list[MeshRec], set[str]]:
     axes, unpaired, all_handles = _paired_wall_axes(doc, scale)
     records = []
-    assumed_wall_handles = []
-    default_height = 2.70
+    invalid_wall_heights = []
     for index, axis in enumerate(axes, 1):
         assumed = bool(axis.get("assumed"))
         midpoint = (
@@ -4553,8 +4448,17 @@ def _paired_wall_records(
         if storey is None:
             storey = storeys[0]
         height = storey.top - storey.elev
-        if not math.isfinite(height) or not 1.5 <= height <= 10.0:
-            height = default_height
+        if not math.isfinite(height) or height <= 0.0:
+            invalid_wall_heights.append({
+                "handles": sorted(set(axis["handles"])),
+                "layer": axis["layer"],
+                "height_m": height,
+            })
+            continue
+        height_assumed = getattr(storey, "top_source", "UNSPECIFIED") not in {
+            "DXF_LEVEL_ELEVATION",
+            "DXF_DECLARED",
+        } or not 1.5 <= height <= 10.0
         start = (
             axis["start"][0] * scale + offset_x,
             axis["start"][1] * scale + offset_y,
@@ -4614,7 +4518,10 @@ def _paired_wall_records(
                     ),
                     "DimensionStatus": (
                         "ASSUMED_DEFAULT_THICKNESS_AND_LEVEL_HEIGHT"
-                        if assumed else "MEASURED_WALL_THICKNESS_ASSUMED_HEIGHT"
+                        if assumed else
+                        "MEASURED_WALL_THICKNESS_ASSUMED_LEVEL_HEIGHT"
+                        if height_assumed else
+                        "MEASURED_WALL_THICKNESS_AND_LEVEL_HEIGHT"
                     ),
                     "BudgetEligibility": "NOT_APPROVED",
                     "RequiresProfessionalReview": True,
@@ -4629,6 +4536,10 @@ def _paired_wall_records(
                         "DEFAULT_ASSUMPTION" if assumed else "PARALLEL_DXF_LINES"
                     ),
                     "Height_m": round(height, 3),
+                    "HeightSource": (
+                        "LEVEL_HEIGHT_ASSUMPTION"
+                        if height_assumed else storey.top_source
+                    ),
                     "SourceLineHandles": ",".join(handles),
                     "RequiresProfessionalReview": True,
                 },
@@ -4640,8 +4551,6 @@ def _paired_wall_records(
                 storey.elev + height / 2.0,
             ),
         ))
-        if assumed:
-            assumed_wall_handles.extend(handles)
 
     unpaired_rows = []
     for entity in unpaired:
@@ -4664,8 +4573,12 @@ def _paired_wall_records(
         stats["assumed_2d_wall_count"] = sum(
             axis.get("assumed", False) for axis in axes
         )
-        stats["assumed_2d_wall_handles"] = assumed_wall_handles[:500]
+        stats["assumed_2d_wall_handles"] = []
+        stats["invalid_wall_heights"] = invalid_wall_heights[:500]
+        stats["invalid_wall_height_count"] = len(invalid_wall_heights)
+        stats["invalid_wall_heights_truncated"] = len(invalid_wall_heights) > 500
         stats["unpaired_2d_wall_lines"] = unpaired_rows[:500]
+        stats["unpaired_2d_wall_line_count"] = len(unpaired_rows)
         stats["unpaired_2d_wall_lines_truncated"] = len(unpaired_rows) > 500
     return records, all_handles
 
@@ -5505,6 +5418,14 @@ class IFCBuilder:
             "SamplingInterval_s": 30,
             "LinkedSpace": space_el.Name if hasattr(space_el, "Name") else "",
         })
+        self.pset(sensor, "Pset_BIMPro_Source", {
+            "Origin": "GENERATED",
+            "DXFEntity": "GENERATED",
+            "Regla": "DIGITAL_TWIN_SENSOR_PLACEHOLDER",
+            "GeometryStatus": "SENSOR_NOT_PRESENT_IN_SOURCE_DXF",
+            "BudgetEligibility": "NOT_APPROVED",
+            "RequiresProfessionalReview": "true",
+        })
         return sensor
 
     def contained(self):
@@ -5527,7 +5448,7 @@ class IFCBuilder:
 # 5 · ENSAMBLADO — recs → IFC completo + gemelo digital
 # ══════════════════════════════════════════════════════════════════
 def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
-              out_path: str, twin: bool = True) -> dict:
+              out_path: str, twin: bool = False) -> dict:
     b = IFCBuilder(title, author, org)
     elements_by_cat = {}
     mep_elements = {}
@@ -5674,6 +5595,11 @@ def embed_conversion_review(ifc_path: str, review: dict) -> None:
     if len(projects) != 1:
         raise ValueError("El IFC debe contener exactamente un IfcProject.")
     report = build_report(review)
+    embedded_report = dict(report)
+    embedded_report["ifc_sha256"] = None
+    embedded_report["ifc_sha256_scope"] = (
+        "Final IFC SHA-256 is recorded in the external signed conversion report."
+    )
     properties = {
         "State": report["gate"]["state"],
         "SourceSHA256": report["header"]["sha256"],
@@ -5683,7 +5609,9 @@ def embed_conversion_review(ifc_path: str, review: dict) -> None:
         "OpeningsDetected": str(report["openings"]["detected"]),
         "OpeningsCut": str(report["openings"]["cut"]),
         "OpeningsPending": str(report["openings"]["pending"]),
+        "LevelsJSON": json.dumps(report["levels"], ensure_ascii=True, separators=(",", ":")),
         "FindingsJSON": json.dumps(report["findings"], ensure_ascii=True, separators=(",", ":")),
+        "ReviewJSON": json.dumps(embedded_report, ensure_ascii=True, separators=(",", ":")),
         "VerificationsJSON": json.dumps(report["verifications"], ensure_ascii=True, separators=(",", ":")),
         "AssumptionsJSON": json.dumps(report["assumptions"], ensure_ascii=True, separators=(",", ":")),
         "ProfessionalResponsibilitiesJSON": json.dumps(
@@ -6400,7 +6328,8 @@ def main(argv=None):
     ap.add_argument("--title", default="Proyecto BIM", help="Nombre del proyecto")
     ap.add_argument("--author", default="BIM Pro")
     ap.add_argument("--org", default="Estudio")
-    ap.add_argument("--no-twin", action="store_true", help="Omitir sensores IoT")
+    ap.add_argument("--no-twin", action="store_true", help="Mantener omisión de sensores IoT")
+    ap.add_argument("--twin-sensors", action="store_true", help="Generar sensores IoT virtuales")
     ap.add_argument("--viewer-only", action="store_true", help="Solo generar el visor HTML")
     args = ap.parse_args(argv)
 
@@ -6422,8 +6351,15 @@ def main(argv=None):
     ifc_info = {}
     if not args.viewer_only:
         try:
-            ifc_info = build_ifc(recs, storeys, args.title, args.author, args.org,
-                                 args.out + ".ifc", twin=not args.no_twin)
+            ifc_info = build_ifc(
+                recs,
+                storeys,
+                args.title,
+                args.author,
+                args.org,
+                args.out + ".ifc",
+                twin=args.twin_sensors and not args.no_twin,
+            )
             meta["sensors"] = ifc_info.get("sensors", [])
             geo, meta = build_viewer_payload(recs, storeys, meta["sensors"], args.title)
         except ImportError:
