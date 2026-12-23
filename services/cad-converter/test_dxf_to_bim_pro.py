@@ -180,6 +180,52 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(model.by_type("IfcFooting")), 1)
         self.assertEqual(len(model.by_type("IfcBeam")), 1)
 
+    def test_source_slab_layers_export_floor_and_roof_predefined_types(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        layers = {
+            "LOSA-ENTREPISO NIVEL 2": "FLOOR",
+            "LOSA-CUBIERTA NIVEL 2": "ROOF",
+            "LOSA-OTRA NIVEL 2": None,
+        }
+        for index, layer in enumerate(layers):
+            modelspace.add_lwpolyline(
+                [(0, 0), (2, 0), (2, 2), (0, 2)],
+                close=True,
+                dxfattribs={"layer": layer, "elevation": index * 3.0},
+            )
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), roof_configuration="none",
+        )
+        slabs = {
+            record.psets["BIMPro_Source"]["CapaDXF"]: record
+            for record in records
+            if record.ifc_class == "IfcSlab"
+        }
+        self.assertEqual(set(slabs), set(layers))
+        for layer, predefined_type in layers.items():
+            self.assertEqual(
+                slabs[layer].psets["BIMPro_Source"].get("IfcPredefinedType"),
+                predefined_type,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "source-slab-types.ifc"
+            build_ifc(records, default_storeys(), "Source slabs", "Test", "Test", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+
+        exported_types = {}
+        for slab in model.by_type("IfcSlab"):
+            source = ifcopenshell.util.element.get_psets(slab)["BIMPro_Source"]
+            exported_types[source["CapaDXF"]] = slab.PredefinedType
+        self.assertEqual(exported_types, {
+            "LOSA-ENTREPISO NIVEL 2": "FLOOR",
+            "LOSA-CUBIERTA NIVEL 2": "ROOF",
+            "LOSA-OTRA NIVEL 2": "NOTDEFINED",
+        })
+
     def test_recognizes_common_second_floor_text_markers(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.MM
