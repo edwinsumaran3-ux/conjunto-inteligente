@@ -87,6 +87,27 @@ const IFC_PREVIEW_COLORS: [RegExp, number][] = [
 ];
 const ROOF_PREVIEW_OPACITY = 0.32;
 
+function isRoofSurface(ifcType: string, predefinedType: string) {
+  const type = ifcType.toUpperCase();
+  const predefined = predefinedType.toUpperCase();
+  return type === "IFCROOF"
+    || (type === "IFCSLAB" && predefined === "ROOF")
+    || (type === "IFCCOVERING" && predefined === "ROOFING");
+}
+
+export function pickThroughRoofSurface(hits: readonly THREE.Intersection[]) {
+  const nearest = hits[0];
+  if (!nearest) return undefined;
+  const userData = nearest.object.userData;
+  if (!isRoofSurface(String(userData.ifcType ?? ""), String(userData.predefinedType ?? ""))) {
+    return nearest;
+  }
+  return hits.find((hit) => {
+    const data = hit.object.userData;
+    return !isRoofSurface(String(data.ifcType ?? ""), String(data.predefinedType ?? ""));
+  }) ?? nearest;
+}
+
 export function ifcMaterialPreview(
   ifcType: string,
   baseOpacity: number,
@@ -95,12 +116,10 @@ export function ifcMaterialPreview(
   predefinedType = "",
 ) {
   const type = ifcType.toUpperCase();
-  const slabRoof = type === "IFCSLAB" && predefinedType.toUpperCase() === "ROOF";
-  const coveringRoof = type === "IFCCOVERING" && predefinedType.toUpperCase() === "ROOFING";
   const shell = SHELL.includes(type.toLowerCase());
   const ghost = xray && shell && !selected;
   const equip = xray && !shell;
-  const translucentRoof = (/^IFCROOF/i.test(type) || slabRoof || coveringRoof) && !xray;
+  const translucentRoof = isRoofSurface(type, predefinedType) && !xray;
   return {
     transparent: ghost || equip || translucentRoof || baseOpacity < 1,
     opacity: ghost ? 0.14 : equip ? 0.999 : translucentRoof ? Math.min(baseOpacity, ROOF_PREVIEW_OPACITY) : baseOpacity,
@@ -890,7 +909,8 @@ export class Viewer {
     if (!this.group) return null; const b = this.canvas.getBoundingClientRect(); const ndc = new THREE.Vector2(((clientX - b.left) / b.width) * 2 - 1, -((clientY - b.top) / b.height) * 2 + 1);
     this.ray.setFromCamera(ndc, this.cam);
     // en rayos X el clic atraviesa muros y losas translúcidos; un plano de corte activo descarta lo recortado
-    const hit = this.ray.intersectObjects(this.group.children, true).find((h) => h.object.visible && !(this.xray && SHELL.includes(String(h.object.userData.ifcType).toLowerCase()) && !this.selected.includes(h.object as THREE.Mesh)) && (this.section == null || this.clip.distanceToPoint(h.point) >= -1e-6));   // ignora lo recortado por el plano de corte
+    const hits = this.ray.intersectObjects(this.group.children, true).filter((h) => h.object.visible && !(this.xray && SHELL.includes(String(h.object.userData.ifcType).toLowerCase()) && !this.selected.includes(h.object as THREE.Mesh)) && (this.section == null || this.clip.distanceToPoint(h.point) >= -1e-6));
+    const hit = pickThroughRoofSurface(hits);
     if (!hit) return null; const m = hit.object as THREE.Mesh, u = m.userData; return { mesh: m, globalId: u.globalId, expressID: u.expressID, name: u.name, ifcType: u.ifcType };
   }
   /** Centro del conjunto de mallas en píxeles CSS relativos al contenedor. */
