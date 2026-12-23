@@ -643,6 +643,24 @@ def review_levels(storeys: list, review: dict) -> dict:
             assumed,
             "PENDIENTE",
         )
+    two_dimensional_layer_levels = [
+        level for level in level_rows
+        if level["elevation_source"] in {
+            "LAYER_NUMBER_2D_ASSUMPTION",
+            "TEXT_LABEL_2D_ASSUMPTION",
+        }
+    ]
+    if two_dimensional_layer_levels:
+        add_finding(
+            review, "LEVEL-003", "levels", "MEDIA",
+            {"entity": "DXF", "layer": None, "handle": None},
+            "El DXF no aporta cotas Z estructurales; las capas 2D no permiten determinar la altura real de cada elemento.",
+            {"levels": two_dimensional_layer_levels},
+            "ASUMIDO_REQUIERE_CONFIRMACION",
+            None,
+            elevations,
+            "PENDIENTE",
+        )
     result = {
         "elevations": elevations,
         "levels": level_rows,

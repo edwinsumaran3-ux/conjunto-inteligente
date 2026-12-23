@@ -49,6 +49,7 @@ WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
 WINDOW_SYMBOL_MAX_WIDTH_M = 1.5
 WINDOW_SYMBOL_MAX_DEPTH_M = 0.20
+SOURCE_Z_LEVEL_TOLERANCE_M = 0.50
 DOOR_SYMBOL_GAP_M = 0.10
 DOOR_SYMBOL_MIN_WIDTH_M = 0.60
 DOOR_SYMBOL_MAX_WIDTH_M = 2.40
@@ -456,6 +457,7 @@ def _storeys_from_level_layers(doc) -> list[Storey] | None:
     ):
         raise ValueError("Las elevaciones IFC de los niveles deben aumentar estrictamente.")
 
+    has_source_z = _has_nonzero_source_z(doc)
     storeys = []
     for number in range(1, highest + 1):
         name = "Planta Baja" if number == 1 else "Planta Alta" if number == 2 else f"Planta {number}"
@@ -463,7 +465,12 @@ def _storeys_from_level_layers(doc) -> list[Storey] | None:
         top = elevations[number + 1] if number < highest else elevation + 3.2
         source = (
             "DXF_LEVEL_ELEVATION"
-            if number in elevation_overrides else "LAYER_NUMBER_ASSUMPTION"
+            if number in elevation_overrides
+            else (
+                "LAYER_NUMBER_2D_ASSUMPTION"
+                if not has_source_z
+                else "LAYER_NUMBER_ASSUMPTION"
+            )
         )
         top_source = (
             "DXF_LEVEL_ELEVATION"
@@ -484,6 +491,11 @@ def _storeys_from_level_layers(doc) -> list[Storey] | None:
 
 def _storeys_from_floor_texts(doc) -> list[Storey] | None:
     labels = {}
+    height_source = (
+        "TEXT_LABEL_HEIGHT_ASSUMPTION"
+        if _has_nonzero_source_z(doc)
+        else "TEXT_LABEL_2D_ASSUMPTION"
+    )
     for entity in doc.modelspace().query("TEXT MTEXT"):
         text = entity.plain_text() if entity.dxftype() == "MTEXT" else entity.dxf.text
         normalized = re.sub(r"[^A-Z0-9]+", " ", text.upper())
@@ -523,17 +535,17 @@ def _storeys_from_floor_texts(doc) -> list[Storey] | None:
         return [
             Storey(
                 "Planta Baja", 0.0, 3.0, "TEXT_LABEL_POSITION",
-                "TEXT_LABEL_HEIGHT_ASSUMPTION",
+                height_source,
             ),
             Storey(
-                "Planta Alta", 3.0, 6.0, "TEXT_LABEL_HEIGHT_ASSUMPTION",
-                "TEXT_LABEL_HEIGHT_ASSUMPTION",
+                "Planta Alta", 3.0, 6.0, height_source,
+                height_source,
             ),
         ]
     if labels:
         name = next(iter(labels))
         return [Storey(
-            name, 0.0, 3.0, "TEXT_LABEL_HEIGHT_ASSUMPTION",
+            name, 0.0, 3.0, height_source,
             "SINGLE_LEVEL_HEIGHT_ASSUMPTION",
         )]
     return None
@@ -880,6 +892,125 @@ def planar_loops(e, curve_tolerance: float = 0.01) -> list:
     except Exception as ex:
         log.debug("Entidad %s omitida: %s", t, ex)
     return []
+
+
+def _source_geometry_z_bounds(e, xf, curve_tolerance: float = 0.01) -> tuple[float, float] | None:
+    entity_type = e.dxftype()
+    if entity_type == "SOLID":
+        points = [_point_coordinates(point) for point in e.wcs_vertices()]
+    elif entity_type == "3DFACE":
+        points = [_point_coordinates(getattr(e, f"vtx{index}")) for index in range(4)]
+    elif entity_type == "MESH":
+        points = [_point_coordinates(point) for point in e.vertices]
+    else:
+        points = [
+            point
+            for loop, _ in planar_loops(e, curve_tolerance)
+            for point in loop
+        ]
+    if not points:
+        return None
+    elevations = [xf(*point)[2] for point in points]
+    return min(elevations), max(elevations)
+
+
+def _has_nonzero_source_z(doc) -> bool:
+    for entity in doc.modelspace():
+        bounds = _source_geometry_z_bounds(
+            entity, lambda x, y, z: (x, y, z),
+        )
+        if bounds and any(abs(elevation) > 1e-6 for elevation in bounds):
+            return True
+    return False
+
+
+def _storeys_from_source_z_geometry(doc, rules, scale: float) -> list[Storey] | None:
+    evidence = []
+    for entity in doc.modelspace():
+        layer = str(entity.dxf.get("layer", ""))
+        rule, _, _ = _rule_for_element(layer, None, rules)
+        if rule.ifc_class not in {"IfcBeam", "IfcSlab"}:
+            continue
+        bounds = _source_geometry_z_bounds(
+            entity,
+            lambda x, y, z: (x * scale, y * scale, z * scale),
+        )
+        if bounds is None:
+            continue
+        low, high = bounds
+        if abs(low) > 1e-6 or abs(high) > 1e-6:
+            evidence.append((low, high, layer))
+    if not evidence:
+        return None
+
+    grouped = []
+    for low, high, layer in sorted(evidence):
+        if (
+            not grouped
+            or low - grouped[-1]["anchor"] > SOURCE_Z_LEVEL_TOLERANCE_M
+        ):
+            grouped.append({"anchor": low, "elevation": low, "layers": [layer]})
+        else:
+            grouped[-1]["layers"].append(layer)
+    if len(grouped) < 2:
+        return None
+
+    if not any(abs(group["elevation"]) <= SOURCE_Z_LEVEL_TOLERANCE_M for group in grouped):
+        return [
+            Storey(
+                f"Nivel {index + 1} (Z={group['elevation']:.2f} m)",
+                group["elevation"],
+                grouped[index + 1]["elevation"]
+                if index + 1 < len(grouped)
+                else group["elevation"] + 3.2,
+                "SOURCE_GEOMETRY_Z",
+                "SOURCE_GEOMETRY_Z"
+                if index + 1 < len(grouped)
+                else "LEVEL_HEIGHT_ASSUMPTION",
+            )
+            for index, group in enumerate(grouped)
+        ]
+
+    storeys = []
+    for index, group in enumerate(grouped):
+        elevation = group["elevation"]
+        layer_text = " ".join(group["layers"]).upper()
+        if index == 0 and abs(elevation) <= SOURCE_Z_LEVEL_TOLERANCE_M:
+            name = "Planta Baja"
+        elif (
+            index == len(grouped) - 1
+            and ("CUBIERTA" in layer_text or "ROOF" in layer_text or "TECHO" in layer_text)
+        ):
+            name = "Azotea"
+        elif index == 1:
+            name = "Planta Alta"
+        else:
+            name = f"Planta {index + 1}"
+        top = (
+            grouped[index + 1]["elevation"]
+            if index + 1 < len(grouped)
+            else elevation + 3.2
+        )
+        storeys.append(Storey(
+            name,
+            elevation,
+            top,
+            "SOURCE_GEOMETRY_Z",
+            "SOURCE_GEOMETRY_Z"
+            if index + 1 < len(grouped)
+            else "LEVEL_HEIGHT_ASSUMPTION",
+        ))
+    return storeys
+
+
+def _storey_for_source_elevation(elevation: float, storeys: list[Storey]) -> Storey | None:
+    if not storeys:
+        return None
+    nearest = min(storeys, key=lambda storey: abs(storey.elev - elevation))
+    if abs(nearest.elev - elevation) > SOURCE_Z_LEVEL_TOLERANCE_M:
+        return None
+    return nearest
+
 
 def _point_coordinates(point) -> tuple[float, float, float]:
     if hasattr(point, "x"):
@@ -4599,16 +4730,26 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                    roof_configuration="none", source_filename=None, source_sha256=None,
                    auto_completion: bool = False) -> list:
     rules = rules or DEFAULT_RULES
+    supplied_storeys = storeys
     storeys = storeys_from_dxf(doc, storeys)
+    if supplied_storeys is not None:
+        supplied_storeys[:] = storeys
+        storeys = supplied_storeys
     if roof_configuration not in ROOF_CONFIGURATIONS:
         raise ValueError("La configuración de cubiertas seleccionada no es válida.")
     scale = unit_scale_to_meters(doc, unit_override)
+    source_z_storeys = _storeys_from_source_z_geometry(doc, rules, scale)
+    if source_z_storeys:
+        storeys[:] = source_z_storeys
+    actual_z_levels = bool(source_z_storeys)
+    source_z_evidence = _has_nonzero_source_z(doc)
     msp = doc.modelspace()
     floor_markers = _floor_markers(doc, scale, storeys)
     reference_marker = min(floor_markers, key=lambda marker: marker[2].elev) if floor_markers else None
     recs = []
     counters = {}
     block_counts = {}
+    level_assignment_counts = Counter()
 
     def chain(outer, inner):
         return lambda x, y, z: outer(*inner(x, y, z))
@@ -4665,6 +4806,9 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 rule_override, classification_override[0], classification_override[1],
             )
         layer_level_number = _layer_level_number(layer)
+        source_z_bounds = _source_geometry_z_bounds(
+            e, xf, 0.01 / max(scale, 1e-12),
+        )
         furniture_match = _furniture_catalog_match(block_name) if block_name else None
         if block_name:
             rule = _named_spiral_stair_rule(block_name, rule, rules)
@@ -4714,21 +4858,53 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 else f"Planta {layer_level_number}"
             )
             layer_storey = next((item for item in storeys if item.name == target_name), None)
+        source_z_storey = (
+            _storey_for_source_elevation(source_z_bounds[0], storeys)
+            if actual_z_levels and source_z_bounds
+            and any(abs(value) > 1e-6 for value in source_z_bounds)
+            else None
+        )
         if layer_storey is not None:
-            st = layer_storey
+            st = source_z_storey or layer_storey
         elif floor_markers:
-            center_x = sum(v[0] for v in verts) / len(verts)
-            center_y = sum(v[1] for v in verts) / len(verts)
-            marker = forced_marker or min(
-                floor_markers,
-                key=lambda item: math.hypot(item[0] - center_x, item[1] - center_y),
-            )
-            st = marker[2]
-            offset_x = reference_marker[0] - marker[0]
-            offset_y = reference_marker[1] - marker[1]
-            verts = [(x + offset_x, y + offset_y, z) for x, y, z in verts]
+            if source_z_storey is not None:
+                st = source_z_storey
+            else:
+                center_x = sum(v[0] for v in verts) / len(verts)
+                center_y = sum(v[1] for v in verts) / len(verts)
+                marker = forced_marker or min(
+                    floor_markers,
+                    key=lambda item: math.hypot(item[0] - center_x, item[1] - center_y),
+                )
+                st = marker[2]
+                offset_x = reference_marker[0] - marker[0]
+                offset_y = reference_marker[1] - marker[1]
+                verts = [(x + offset_x, y + offset_y, z) for x, y, z in verts]
         else:
-            st = storey_of(min(zs), storeys)
+            st = source_z_storey or storey_of(min(zs), storeys)
+
+        if source_z_storey is not None and st is source_z_storey:
+            level_assignment = "SOURCE_GEOMETRY_Z"
+        elif (
+            source_z_bounds
+            and source_z_evidence
+            and not actual_z_levels
+            and any(abs(value) > 1e-6 for value in source_z_bounds)
+        ):
+            level_assignment = "SOURCE_Z_LEVEL_GROUPING_INSUFFICIENT_REQUIRES_REVIEW"
+        elif source_z_bounds and actual_z_levels and all(
+            abs(value) <= 1e-6 for value in source_z_bounds
+        ):
+            level_assignment = "ZERO_Z_LAYER_FALLBACK_REQUIRES_REVIEW"
+        elif source_z_bounds and actual_z_levels:
+            level_assignment = "SOURCE_Z_UNMATCHED_REQUIRES_REVIEW"
+        elif layer_storey is not None:
+            level_assignment = layer_storey.source
+        elif floor_markers:
+            level_assignment = "TEXT_LABEL_POSITION_OR_HEIGHT_ASSUMPTION"
+        else:
+            level_assignment = st.source
+        level_assignment_counts[level_assignment] += 1
         key = (rule.category, layer)
         counters[key] = counters.get(key, 0) + 1
         handle = str(getattr(e.dxf, "handle", ""))
@@ -4748,7 +4924,11 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             "UnitOverride": unit_override,
             "UnitScaleToMeters": scale,
             "Conversor": APP_NAME + " " + APP_VERSION,
+            "LevelAssignment": level_assignment,
         }
+        if source_z_bounds is not None:
+            source_pset["SourceZMin_m"] = round(source_z_bounds[0], 4)
+            source_pset["SourceZMax_m"] = round(source_z_bounds[1], 4)
         if source_filename:
             source_pset["SourceFilename"] = source_filename
         if source_sha256:
@@ -5015,6 +5195,16 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         stats["auto_completion"] = {"status": "DISABLED_BY_DEFAULT"}
     recs = _add_interfloor_support_beams_for_storeys(recs, storeys, stats)
     if stats is not None:
+        stats["level_assignment"] = {
+            "actual_source_z_levels_used": actual_z_levels,
+            "source_z_evidence_found": source_z_evidence,
+            "assignment_counts": dict(level_assignment_counts),
+            "source_z_storeys": [
+                {"name": storey.name, "elevation_m": storey.elev}
+                for storey in storeys
+                if storey.source == "SOURCE_GEOMETRY_Z"
+            ],
+        }
         stats["preserved_generic_geometry_count"] = sum(
             record.category == "Geometría CAD preservada" for record in recs
         )
@@ -5257,7 +5447,7 @@ class IFCBuilder:
         z_values = [float(vertex[2]) for vertex in rec.verts]
         z_offset = (
             rec.elev
-            if rec.verts and rec.elev > 0 and min(z_values) >= rec.elev - 0.05
+            if rec.verts and abs(rec.elev) > 1e-6 and min(z_values) >= rec.elev - 0.05
             else 0.0
         )
 

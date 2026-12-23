@@ -482,6 +482,29 @@ class ConversionReviewTests(unittest.TestCase):
             for finding in review["findings"]
         ))
 
+    def test_zero_z_layer_levels_report_missing_real_elevations(self):
+        review = new_review(b"DXF", "plan.dxf")
+
+        review_levels(
+            [
+                Storey(
+                    "Planta Baja", 0.0, 3.2,
+                    "LAYER_NUMBER_2D_ASSUMPTION", "LEVEL_HEIGHT_ASSUMPTION",
+                ),
+                Storey(
+                    "Planta Alta", 3.2, 6.4,
+                    "LAYER_NUMBER_2D_ASSUMPTION", "LEVEL_HEIGHT_ASSUMPTION",
+                ),
+            ],
+            review,
+        )
+
+        self.assertTrue(any(
+            finding["id"] == "LEVEL-003"
+            and finding["final_status"] == "PENDIENTE"
+            for finding in review["findings"]
+        ))
+
     def test_assumed_wall_thickness_is_reported_as_an_assumption(self):
         review = new_review(b"DXF", "plan.dxf")
         wall = SimpleNamespace(
