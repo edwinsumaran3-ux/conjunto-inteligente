@@ -168,6 +168,18 @@ DEFAULT_RULES = [
     LayerRule(r".*",                                     "IfcBuildingElementProxy", "Otros",   "ignore",0.40, 0.05, (0.70, 0.70, 0.72, 0.0)),
 ]
 
+
+def _slab_predefined_type(layer: str) -> str | None:
+    tokens = set(re.findall(r"[A-Z0-9]+", layer.upper()))
+    roof_markers = {"AZOTEA", "CUBIERTA", "TECHO", "ROOF"}
+    floor_markers = {"ENTREPISO", "FIRME", "FLOOR", "PISO"}
+    is_roof = bool(tokens & roof_markers)
+    is_floor = bool(tokens & floor_markers)
+    if is_roof == is_floor:
+        return None
+    return "ROOF" if is_roof else "FLOOR"
+
+
 MOBILIARIO_IFC_CLASSES = {
     "SILLA_OFICINA": {
         "ifc_class": "IfcFurnishingElement", "predefined_type": "NOTDEFINED",
@@ -4743,6 +4755,10 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             source_pset["SourceSHA256"] = source_sha256
         if block_name:
             source_pset["BloqueDXF"] = block_name
+        if rule.ifc_class == "IfcSlab":
+            slab_predefined_type = _slab_predefined_type(layer)
+            if slab_predefined_type:
+                source_pset["IfcPredefinedType"] = slab_predefined_type
         record_psets = {"BIMPro_Source": source_pset}
         if rule.ifc_class in {"IfcWindow", "IfcDoor"}:
             record_psets["BIMPro_Opening"] = {
@@ -5326,6 +5342,8 @@ class IFCBuilder:
             predefined_type = rec.psets.get("BIMPro_Stair", {}).get("IfcPredefinedType")
             if not predefined_type:
                 predefined_type = rec.psets.get("BIMPro_Construction", {}).get("IfcPredefinedType")
+            if not predefined_type:
+                predefined_type = rec.psets.get("BIMPro_Source", {}).get("IfcPredefinedType")
             if predefined_type:
                 extra["PredefinedType"] = predefined_type
             kw.update(extra)
