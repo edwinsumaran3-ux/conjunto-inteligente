@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import ezdxf
 import ifcopenshell
+import ifcopenshell.geom
 import ifcopenshell.util.element
 import ifcopenshell.util.placement
 import numpy
@@ -35,6 +36,7 @@ from dxf_to_bim_pro import (
     _floor_markers,
     _rule_for_element,
     _storeys_from_level_layers,
+    _storeys_from_source_z_geometry,
     _space_camera_views,
     _segment_walls_for_openings,
     _spiral_stair_geometry,
@@ -196,8 +198,9 @@ class DxfToBimProTests(unittest.TestCase):
                 dxfattribs={"layer": layer, "elevation": index * 3.0},
             )
 
+        storeys = default_storeys()
         records = extract_meshes(
-            document, DEFAULT_RULES, default_storeys(), roof_configuration="none",
+            document, DEFAULT_RULES, storeys, roof_configuration="none",
         )
         slabs = {
             record.psets["BIMPro_Source"]["CapaDXF"]: record
@@ -213,7 +216,7 @@ class DxfToBimProTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "source-slab-types.ifc"
-            build_ifc(records, default_storeys(), "Source slabs", "Test", "Test", str(output), twin=False)
+            build_ifc(records, storeys, "Source slabs", "Test", "Test", str(output), twin=False)
             model = ifcopenshell.open(str(output))
 
         exported_types = {}
@@ -293,6 +296,124 @@ class DxfToBimProTests(unittest.TestCase):
             [("Planta Baja", 0.0), ("Planta Alta", 2.7), ("Azotea", 5.4)],
         )
 
+    def test_actual_z_overrides_repeated_layer_level_and_updates_shared_storeys(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        for elevation in (-0.35, 2.35, 5.05):
+            modelspace.add_line(
+                (0, 0, elevation), (2, 0, elevation),
+                dxfattribs={"layer": "VIGA NIVEL 2"},
+            )
+        for layer, elevation in (
+            ("LOSA-ENTREPISO NIVEL 2", 2.5),
+            ("LOSA-CUBIERTA NIVEL 2", 5.2),
+        ):
+            modelspace.add_lwpolyline(
+                [(0, 0), (2, 0), (2, 2), (0, 2)],
+                close=True,
+                dxfattribs={"layer": layer, "elevation": elevation},
+            )
+
+        storeys = storeys_from_dxf(document, default_storeys())
+        records = extract_meshes(
+            document, DEFAULT_RULES, storeys, unit_override="m",
+        )
+        beams = sorted(
+            (record for record in records if record.ifc_class == "IfcBeam"),
+            key=lambda record: record.elev,
+        )
+        slabs = [record for record in records if record.ifc_class == "IfcSlab"]
+
+        self.assertEqual(
+            [(storey.name, storey.elev) for storey in storeys],
+            [("Planta Baja", -0.35), ("Planta Alta", 2.35), ("Azotea", 5.05)],
+        )
+        self.assertEqual(
+            [(beam.storey, beam.elev) for beam in beams],
+            [
+                ("Planta Baja", -0.35),
+                ("Planta Alta", 2.35),
+                ("Azotea", 5.05),
+            ],
+        )
+        self.assertEqual(
+            {slab.storey for slab in slabs},
+            {"Planta Alta", "Azotea"},
+        )
+        self.assertTrue(all(
+            record.psets["BIMPro_Source"]["LevelAssignment"] == "SOURCE_GEOMETRY_Z"
+            for record in beams + slabs
+        ))
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "actual-z-levels.ifc"
+            build_ifc(records, storeys, "Actual Z levels", "Test", "Test", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+        self.assertEqual(
+            [(storey.Name, storey.Elevation) for storey in sorted(
+                model.by_type("IfcBuildingStorey"),
+                key=lambda item: item.Elevation,
+            )],
+            [("Planta Baja", -0.35), ("Planta Alta", 2.35), ("Azotea", 5.05)],
+        )
+        settings = ifcopenshell.geom.settings()
+        settings.set("use-world-coords", True)
+        beam_bottoms = sorted(
+            min(ifcopenshell.geom.create_shape(settings, beam).geometry.verts[2::3])
+            for beam in model.by_type("IfcBeam")
+        )
+        for actual, expected in zip(beam_bottoms, [-0.35, 2.35, 5.05]):
+            self.assertAlmostEqual(actual, expected, places=3)
+        slab_bottoms = sorted(
+            min(ifcopenshell.geom.create_shape(settings, slab).geometry.verts[2::3])
+            for slab in model.by_type("IfcSlab")
+        )
+        for actual, expected in zip(slab_bottoms, [2.5, 5.2]):
+            self.assertAlmostEqual(actual, expected, places=3)
+
+    def test_source_z_level_inference_ignores_column_and_wall_evidence(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        for elevation in (-0.35, 2.35, 5.05):
+            modelspace.add_line(
+                (0, 0, elevation), (2, 0, elevation),
+                dxfattribs={"layer": "VIGA NIVEL 2"},
+            )
+        for layer, elevation in (
+            ("LOSA-ENTREPISO NIVEL 2", 2.5),
+            ("LOSA-CUBIERTA NIVEL 2", 5.2),
+        ):
+            modelspace.add_lwpolyline(
+                [(0, 0), (2, 0), (2, 2), (0, 2)],
+                close=True,
+                dxfattribs={"layer": layer, "elevation": elevation},
+            )
+        modelspace.add_3dface(
+            [(0, 0, -0.8), (1, 0, -0.8), (1, 1, 2.5), (0, 1, 2.5)],
+            dxfattribs={"layer": "COLUMNA NIVEL 1"},
+        )
+        modelspace.add_line(
+            (0, 0, 0), (2, 0, 0),
+            dxfattribs={"layer": "MURO-EXT NIVEL 1"},
+        )
+        modelspace.add_line(
+            (0, 0, 2.7), (2, 0, 2.7),
+            dxfattribs={"layer": "MURO-EXT NIVEL 2"},
+        )
+
+        storeys = _storeys_from_source_z_geometry(document, DEFAULT_RULES, 1.0)
+
+        self.assertEqual(
+            [(storey.name, storey.elev) for storey in storeys],
+            [
+                ("Planta Baja", -0.35),
+                ("Planta Alta", 2.35),
+                ("Azotea", 5.05),
+            ],
+        )
+
     def test_no_level_evidence_uses_one_storey_instead_of_default_three(self):
         document = ezdxf.new("R2018", setup=True)
 
@@ -303,6 +424,22 @@ class DxfToBimProTests(unittest.TestCase):
             [("Planta Baja", 0.0)],
         )
         self.assertEqual(storeys[0].source, "SINGLE_LEVEL_ASSUMPTION")
+
+    def test_layer_levels_with_zero_z_are_explicitly_marked_as_2d_assumptions(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.modelspace().add_line(
+            (0, 0), (2, 0), dxfattribs={"layer": "VIGA NIVEL 1"},
+        )
+        document.modelspace().add_line(
+            (0, 1), (2, 1), dxfattribs={"layer": "VIGA NIVEL 2"},
+        )
+
+        storeys = storeys_from_dxf(document, default_storeys())
+
+        self.assertEqual(
+            [storey.source for storey in storeys[:2]],
+            ["LAYER_NUMBER_2D_ASSUMPTION"] * 2,
+        )
 
     def test_spatial_floor_labels_split_side_by_side_layouts(self):
         document = ezdxf.new("R2018", setup=True)
@@ -321,7 +458,7 @@ class DxfToBimProTests(unittest.TestCase):
             ["Planta Baja", "Planta Alta"],
         )
         self.assertEqual({marker[2].name for marker in markers}, {"Planta Baja", "Planta Alta"})
-        self.assertEqual(storeys[1].source, "TEXT_LABEL_HEIGHT_ASSUMPTION")
+        self.assertEqual(storeys[1].source, "TEXT_LABEL_2D_ASSUMPTION")
 
     def test_ifc_places_absolute_upper_floor_geometry_at_declared_elevation(self):
         storeys = [
