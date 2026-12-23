@@ -120,5 +120,21 @@ class ConverterOutputTests(unittest.TestCase):
                 httpd.server_close()
 
 
+class ConverterAvailabilityTests(unittest.TestCase):
+    def test_health_answers_while_a_conversion_holds_the_slot(self):
+        httpd = server.create_server(("127.0.0.1", 0))
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/health"
+            with server._conversion_slot():
+                with urllib.request.urlopen(url, timeout=5) as response:
+                    self.assertEqual(response.read(), b"ok")
+        finally:
+            httpd.shutdown()
+            thread.join()
+            httpd.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

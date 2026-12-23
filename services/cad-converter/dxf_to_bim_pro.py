@@ -5925,12 +5925,13 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
     }
 
 
-def embed_conversion_review(ifc_path: str, review: dict) -> None:
+def embed_conversion_review(ifc_path: str, review: dict, model=None) -> None:
     import ifcopenshell
     from ifcopenshell import guid
     from conversion_review import build_report
 
-    model = ifcopenshell.open(ifc_path)
+    if model is None:
+        model = ifcopenshell.open(ifc_path)
     projects = model.by_type("IfcProject")
     if len(projects) != 1:
         raise ValueError("El IFC debe contener exactamente un IfcProject.")
