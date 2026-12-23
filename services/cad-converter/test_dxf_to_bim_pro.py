@@ -414,6 +414,43 @@ class DxfToBimProTests(unittest.TestCase):
             ],
         )
 
+    def test_pxx_plan_linework_is_preserved_as_curve_proxy(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_lwpolyline(
+            [(0, 0), (2, 0), (2, 2)],
+            dxfattribs={"layer": "P01_NEGRO"},
+        )
+        modelspace.add_lwpolyline(
+            [(10, 10), (12, 10)],
+            dxfattribs={"layer": "P01_NEGRO"},
+        )
+
+        storeys = storeys_from_dxf(document, default_storeys())
+        records = extract_meshes(
+            document, DEFAULT_RULES, storeys, unit_override="m",
+        )
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].category, "Geometría CAD preservada")
+        self.assertEqual(records[0].ifc_class, "IfcBuildingElementProxy")
+        self.assertEqual(len(records[0].lines), 3)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "pxx-linework.ifc"
+            build_ifc(records, storeys, "Pxx linework", "Test", "Test", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+
+        proxy = model.by_type("IfcBuildingElementProxy")[0]
+        self.assertEqual(
+            proxy.Representation.Representations[0].RepresentationType,
+            "Curve3D",
+        )
+        self.assertEqual(len(model.by_type("IfcIndexedPolyCurve")), 1)
+        polycurve = model.by_type("IfcIndexedPolyCurve")[0]
+        self.assertEqual(len(polycurve.Segments), 3)
+
     def test_no_level_evidence_uses_one_storey_instead_of_default_three(self):
         document = ezdxf.new("R2018", setup=True)
 

@@ -768,8 +768,8 @@ async function processSelectedCad(force = false) {
     }
 
     if (selectedCadFile !== file) return;
-    if (dxf.size > 10 * 1024 * 1024) {
-      throw new Error("El DXF supera el límite de análisis de 10 MiB. Se descargó el DXF convertido para revisarlo manualmente.");
+    if (dxf.size > 100 * 1024 * 1024) {
+      throw new Error("El DXF supera el límite de conversión de 100 MiB.");
     }
     setMsg("Preanalizando unidades, geometría, capas y evidencia del DXF…");
     const preflight = await api.preflightDxf(dxf, filename);
@@ -808,14 +808,19 @@ async function processSelectedCad(force = false) {
       return;
     }
 
-    setMsg("Analizando la evidencia previa con los agentes locales…");
-    const analysis: SignedCadAgentAnalysis = await api.analyzeDxf(dxf, filename);
-    if (analysis.agents.length === 0) {
-      throw new Error("La conversión se detuvo porque ningún agente CAD devolvió un informe.");
+    let analysis: SignedCadAgentAnalysis | null = null;
+    if (dxf.size <= 2 * 1024 * 1024) {
+      setMsg("Analizando la evidencia previa con los agentes locales…");
+      analysis = await api.analyzeDxf(dxf, filename);
+      if (analysis.agents.length === 0) {
+        throw new Error("La conversión se detuvo porque ningún agente CAD devolvió un informe.");
+      }
+      if (selectedCadFile !== file) return;
+      renderCadAgentResults(analysis);
+      if (selectedCadFile !== file) return;
+    } else {
+      setMsg("DXF grande: análisis automático omitido; se continúa con la conversión BIM Pro.");
     }
-    if (selectedCadFile !== file) return;
-    renderCadAgentResults(analysis);
-    if (selectedCadFile !== file) return;
 
     setMsg("Creando IFC4 3D desde el DXF y registrando el modelo…");
     const conversion = await api.convertDxfToIfc(
@@ -826,8 +831,10 @@ async function processSelectedCad(force = false) {
       selectedDxfRoofConfiguration,
       unitSelectionMode,
     );
-    const attachedAnalysis = await api.attachCadAgentAnalysis(conversion.conversion_id, analysis);
-    conversion.report = attachedAnalysis.report;
+    if (analysis) {
+      const attachedAnalysis = await api.attachCadAgentAnalysis(conversion.conversion_id, analysis);
+      conversion.report = attachedAnalysis.report;
+    }
     renderDxfConversionSummary(conversion.report);
     if (takeoffSelection) {
       void startCs05DiagnosticTakeoff(conversion, file, takeoffSelection).catch((error) => {
@@ -895,7 +902,10 @@ async function processSelectedCad(force = false) {
     }
     setMsg(ifcMessage);
     toast(ifcMessage, "info", 7000);
-    const result = `${ifcMessage} Análisis CAD incorporado al reporte de conversión · ${analysis.agents.length} roles` +
+    const agentMessage = analysis
+      ? `Análisis CAD incorporado al reporte de conversión · ${analysis.agents.length} roles`
+      : "Análisis CAD automático omitido por el tamaño del DXF";
+    const result = `${ifcMessage} ${agentMessage}` +
       ` · ${warningCount} advertencia(s) DWG→DXF.`;
     statusText.textContent = result;
     setMsg(result);

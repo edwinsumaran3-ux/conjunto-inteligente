@@ -50,6 +50,7 @@ WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
 WINDOW_SYMBOL_MAX_WIDTH_M = 1.5
 WINDOW_SYMBOL_MAX_DEPTH_M = 0.20
 SOURCE_Z_LEVEL_TOLERANCE_M = 0.50
+PXX_LAYER_PATTERN = re.compile(r"^P\d+_", re.IGNORECASE)
 DOOR_SYMBOL_GAP_M = 0.10
 DOOR_SYMBOL_MIN_WIDTH_M = 0.60
 DOOR_SYMBOL_MAX_WIDTH_M = 2.40
@@ -162,6 +163,7 @@ DEFAULT_RULES = [
     LayerRule(r"AZOTEA|TECHO|ROOF",                      "IfcRoof",              "Cubiertas",  "slab", 0.15, 0.00, (0.42, 0.40, 0.40, 0.0)),
     LayerRule(r"LOSA|FIRME|ENTREPISO|SLAB",              "IfcSlab",              "Losas",      "slab", 0.15, 0.00, (0.63, 0.63, 0.65, 0.0)),
     LayerRule(r"^M[-_](?:THIN|VISIBLE|HIDDEN)$",         "IfcBuildingElementProxy", "Geometría CAD preservada", "solid",0.15, 0.03, (0.55, 0.58, 0.62, 0.0)),
+    LayerRule(r"^P\d+_",                                 "IfcBuildingElementProxy", "Geometría CAD preservada", "solid",0.15, 0.03, (0.55, 0.58, 0.62, 0.0)),
     LayerRule(r"ESPACIO|ESTANCIA|AREA|SPACE|HABIT|ROOM", "IfcSpace",            "Espacios",   "space",2.60, 0.00, (0.45, 0.65, 0.80, 0.85)),
     LayerRule(r"MOBILIARIO|MUEBLE|FURNITURE",            "IfcFurnishingElement", "Mobiliario", "solid",0.85, 0.03, (0.62, 0.50, 0.36, 0.0)),
     *MEP_LAYER_RULES,
@@ -916,6 +918,9 @@ def _source_geometry_z_bounds(e, xf, curve_tolerance: float = 0.01) -> tuple[flo
 
 def _has_nonzero_source_z(doc) -> bool:
     for entity in doc.modelspace():
+        layer = str(entity.dxf.get("layer", ""))
+        if PXX_LAYER_PATTERN.match(layer):
+            continue
         bounds = _source_geometry_z_bounds(
             entity, lambda x, y, z: (x, y, z),
         )
@@ -1215,6 +1220,7 @@ class MeshRec:
     is_space: bool = False
     center: tuple = (0.0, 0.0, 0.0)
     origin: str = ""
+    lines: list = ()
 
     def __post_init__(self):
         source = self.psets.get("BIMPro_Source", {})
@@ -3992,6 +3998,83 @@ def _merge_insert_records(records: list, block_name: str, handle: str, block_cou
     )
 
 
+def _make_pxx_proxy_records(
+    layer_lines: dict,
+    layer_handles: dict,
+    layer_rules: dict,
+    storeys: list,
+    scale: float,
+    source_filename: str | None,
+    source_sha256: str | None,
+    stats: dict | None,
+) -> list:
+    records = []
+    for index, layer in enumerate(sorted(layer_lines), start=1):
+        lines = layer_lines[layer]
+        if not lines:
+            continue
+        points = [point for line in lines for point in line]
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        zs = [point[2] for point in points]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        min_z, max_z = min(zs), max(zs)
+        bbox = [
+            (min_x, min_y, min_z),
+            (max_x, min_y, min_z),
+            (max_x, max_y, min_z),
+            (min_x, max_y, min_z),
+        ]
+        st = storeys[0]
+        rule = layer_rules[layer]
+        source = {
+            "Origin": "DXF",
+            "CapaDXF": layer,
+            "CapaDXFOriginal": layer,
+            "Handle": layer_handles[layer][0],
+            "DXFEntity": "AGGREGATED_LWPOLYLINE_LAYER",
+            "Regla": rule.pattern,
+            "ClassificationStatus": "PROPOSED",
+            "ClassificationEvidence": f"PXX_LAYER_LINEWORK:{layer}",
+            "GeometryStatus": "SOURCE_2D_LINEWORK_PRESERVED",
+            "DimensionStatus": "SOURCE_2D_REQUIRES_REVIEW",
+            "BudgetEligibility": "NOT_APPROVED",
+            "RequiresProfessionalReview": True,
+            "UnitScaleToMeters": scale,
+            "Conversor": APP_NAME + " " + APP_VERSION,
+            "SourceEntityCount": len(layer_handles[layer]),
+            "SourceLineSegmentCount": len(lines),
+        }
+        if source_filename:
+            source["SourceFilename"] = source_filename
+        if source_sha256:
+            source["SourceSHA256"] = source_sha256
+        records.append(MeshRec(
+            name=f"Geometría CAD preservada {index:02d}",
+            category=rule.category,
+            ifc_class=rule.ifc_class,
+            storey=st.name,
+            elev=st.elev,
+            color=rule.color,
+            verts=bbox,
+            tris=[],
+            psets={"BIMPro_Source": source},
+            handle=layer_handles[layer][0],
+            center=((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (min_z + max_z) / 2.0),
+            lines=lines,
+        ))
+    if stats is not None:
+        stats["pxx_preserved_layer_count"] = len(records)
+        stats["pxx_preserved_source_entity_count"] = sum(
+            record.psets["BIMPro_Source"]["SourceEntityCount"] for record in records
+        )
+        stats["pxx_preserved_line_segment_count"] = sum(
+            record.psets["BIMPro_Source"]["SourceLineSegmentCount"] for record in records
+        )
+    return records
+
+
 def _add_provisional_residential_slabs(recs: list, storeys: list,
                                        stats: dict | None,
                                        thickness: float = 0.15,
@@ -4750,6 +4833,9 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
     counters = {}
     block_counts = {}
     level_assignment_counts = Counter()
+    pxx_layer_lines = {}
+    pxx_layer_handles = {}
+    pxx_layer_rules = {}
 
     def chain(outer, inner):
         return lambda x, y, z: outer(*inner(x, y, z))
@@ -4805,6 +4891,21 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             rule, classification_status, classification_evidence = (
                 rule_override, classification_override[0], classification_override[1],
             )
+        if PXX_LAYER_PATTERN.match(layer) and t == "HATCH":
+            return
+        if PXX_LAYER_PATTERN.match(layer) and t == "LWPOLYLINE":
+            for loop, closed in planar_loops(e, 0.01 / max(scale, 1e-12)):
+                points = [xf(*point) for point in loop]
+                if closed and len(points) > 2:
+                    points.append(points[0])
+                pxx_layer_lines.setdefault(layer, []).extend(
+                    (start, end) for start, end in zip(points, points[1:])
+                )
+            pxx_layer_handles.setdefault(layer, []).append(
+                str(getattr(e.dxf, "handle", ""))
+            )
+            pxx_layer_rules[layer] = rule
+            return
         layer_level_number = _layer_level_number(layer)
         source_z_bounds = _source_geometry_z_bounds(
             e, xf, 0.01 / max(scale, 1e-12),
@@ -5121,6 +5222,16 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         ):
             continue
         process(ent, lambda x, y, z: (x * scale, y * scale, z * scale))
+    recs.extend(_make_pxx_proxy_records(
+        pxx_layer_lines,
+        pxx_layer_handles,
+        pxx_layer_rules,
+        storeys,
+        scale,
+        source_filename,
+        source_sha256,
+        stats,
+    ))
     if floor_markers:
         recs = _exclude_unlabelled_layout_clusters(
             recs, floor_markers, reference_marker, stats,
@@ -5490,6 +5601,27 @@ class IFCBuilder:
         rep = f.createIfcShapeRepresentation(self.body_ctx, "Body", "Tessellation", (tfs,))
         return f.createIfcProductDefinitionShape(None, None, (rep,))
 
+    def _curve(self, rec):
+        f = self.f
+        unique_points = {}
+        segments = []
+        for line in rec.lines:
+            indices = []
+            for point in line:
+                key = tuple(round(value, 6) for value in point)
+                if key not in unique_points:
+                    unique_points[key] = len(unique_points) + 1
+                indices.append(unique_points[key])
+            segments.append(f.createIfcLineIndex(tuple(indices)))
+        point_list = f.createIfcCartesianPointList3D(tuple(unique_points))
+        polycurve = f.createIfcIndexedPolyCurve(
+            point_list, tuple(segments), False,
+        )
+        rep = f.createIfcShapeRepresentation(
+            self.body_ctx, "FootPrint", "Curve3D", (polycurve,),
+        )
+        return f.createIfcProductDefinitionShape(None, None, (rep,))
+
     EXTRA = {
         "IfcWall":                 dict(PredefinedType="NOTDEFINED"),
         "IfcWindow":               dict(PredefinedType="NOTDEFINED"),
@@ -5522,7 +5654,7 @@ class IFCBuilder:
                   Description="Convertido desde DXF, handle " + (rec.handle or "n/a"),
                   ObjectType=metadata.get("ObjectType"),
                   ObjectPlacement=self._place(self.storey_places[rec.storey], (0, 0, 0)),
-                  Representation=self._tessel(rec))
+                  Representation=self._curve(rec) if rec.lines else self._tessel(rec))
         if rec.ifc_class == "IfcSpace":
             kw.update(LongName=rec.name, CompositionType="ELEMENT",
                       PredefinedType="INTERNAL", ElevationWithFlooring=rec.elev)
