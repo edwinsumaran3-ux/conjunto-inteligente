@@ -1,4 +1,5 @@
 import hashlib
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -6,7 +7,12 @@ from fastapi.testclient import TestClient
 
 from fastapi import FastAPI
 
-from app.api.cad_bim import _compact_evidence, extract_dxf_evidence
+from app.api.cad_bim import (
+    MAX_DXF_BYTES,
+    _compact_evidence,
+    extract_dxf_evidence,
+    extract_dxf_evidence_stream,
+)
 from app.core.config import get_settings
 from app.api.cad_bim import router as cad_bim_router
 
@@ -86,9 +92,95 @@ def test_extract_dxf_evidence_uses_declared_ansi_codepage():
     assert any("replacement characters" in warning for warning in evidence["warnings"])
 
 
+def test_extract_dxf_evidence_accepts_utf8_bom():
+    evidence = extract_dxf_evidence(b"\xef\xbb\xbf" + DXF_SAMPLE)
+
+    assert evidence["entity_count"] == 2
+    assert evidence["entity_types"] == {"LINE": 1, "TEXT": 1}
+
+
+def test_extract_dxf_evidence_does_not_warn_for_valid_ansi_codepage():
+    dxf = DXF_SAMPLE.replace(
+        b"9\n$INSUNITS\n70\n4",
+        b"9\n$DWGCODEPAGE\n3\nANSI_1252\n9\n$INSUNITS\n70\n4",
+    ).replace(b"Wall label", b"Wall \xf1 label")
+
+    evidence = extract_dxf_evidence(dxf)
+
+    assert evidence["text_labels"] == ["Wall \xf1 label"]
+    assert not any("replacement characters" in warning for warning in evidence["warnings"])
+
+
 def test_extract_dxf_evidence_rejects_missing_entity_section():
     with pytest.raises(ValueError, match="ENTITIES"):
         extract_dxf_evidence(b"0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF\n")
+
+
+@pytest.mark.parametrize("size_mib", [2, 10, 50, 100])
+def test_extract_dxf_evidence_stream_accepts_large_dxf(size_mib):
+    header = (
+        b"0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n"
+        b"0\nENDSEC\n0\nSECTION\n2\nENTITIES\n"
+    )
+    tail = b"0\nLINE\n8\nP01\n0\nENDSEC\n0\nEOF\n"
+    target = size_mib * 1024 * 1024 - len(header) - len(tail)
+    comment_chunk_bytes = 64 * 1024
+    full_chunks, remainder = divmod(target - 5, comment_chunk_bytes)
+    remainder += 5
+    comment_chunk = (
+        b"999\n" + b"x" * (comment_chunk_bytes - 5) + b"\n"
+    )
+
+    async def chunks():
+        yield header
+        for _ in range(full_chunks):
+            yield comment_chunk
+        yield b"999\n" + b"x" * (remainder - 5) + b"\n"
+        yield tail
+
+    evidence = asyncio.run(extract_dxf_evidence_stream(chunks()))
+
+    assert evidence["source_bytes"] == size_mib * 1024 * 1024
+    assert evidence["entity_count"] == 1
+    assert evidence["entity_types"] == {"LINE": 1}
+
+
+def test_extract_dxf_evidence_stream_rejects_over_100_mib():
+    comment_chunk = b"999\n" + b"x" * (64 * 1024 - 5) + b"\n"
+
+    async def chunks():
+        yield b"0\nSECTION\n2\nENTITIES\n"
+        for _ in range(MAX_DXF_BYTES // len(comment_chunk) + 2):
+            yield comment_chunk
+
+    with pytest.raises(ValueError, match="exceeds 100 MiB"):
+        asyncio.run(extract_dxf_evidence_stream(chunks()))
+
+
+def test_extract_dxf_evidence_stream_rejects_oversized_lines():
+    async def chunks():
+        yield b"0\nSECTION\n2\nENTITIES\n999\n"
+        yield b"x" * (64 * 1024 + 1)
+
+    with pytest.raises(ValueError, match="line exceeding 64 KiB"):
+        asyncio.run(extract_dxf_evidence_stream(chunks()))
+
+
+def test_extract_dxf_evidence_bounds_layer_names_and_layer_count():
+    header = b"0\nSECTION\n2\nENTITIES\n"
+    entities = b"".join(
+        f"0\nLINE\n8\n{name}\n".encode()
+        for name in ["L" * 121, *(f"LAYER_{index}" for index in range(1000))]
+    )
+    dxf = header + entities + b"0\nENDSEC\n0\nEOF\n"
+
+    evidence = extract_dxf_evidence(dxf)
+
+    assert evidence["entity_count"] == 1001
+    assert evidence["entity_types"] == {"LINE": 1001}
+    assert len(evidence["layers"]) == 80
+    assert any("Layer extraction reached its safety limit" in warning for warning in evidence["warnings"])
+    assert any("layer names were truncated" in warning for warning in evidence["warnings"])
 
 
 def test_compact_evidence_bounds_repeated_model_context():

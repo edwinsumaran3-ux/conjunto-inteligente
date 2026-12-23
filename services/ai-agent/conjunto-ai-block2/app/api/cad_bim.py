@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import codecs
 import logging
 import re
 import secrets
@@ -17,7 +18,13 @@ from app.providers.http import ProviderError
 router = APIRouter(prefix="/cad-bim", tags=["cad-bim"])
 logger = logging.getLogger(__name__)
 
-MAX_DXF_BYTES = 10 * 1024 * 1024
+MAX_DXF_BYTES = 100 * 1024 * 1024
+MAX_HEADER_BUFFER_BYTES = 1024 * 1024
+MAX_DXF_LINE_CHARS = 64 * 1024
+MAX_DXF_NAME_CHARS = 120
+MAX_TRACKED_LAYERS = 1000
+MAX_TRACKED_ENTITY_TYPES = 100
+DXF_PARSE_CHUNK_BYTES = 64 * 1024
 MAX_TEXT_LABELS = 40
 MAX_PRIORITY_TEXT_LABELS = 100
 MAX_COORDINATES = 100_000
@@ -91,170 +98,281 @@ def _dxf_codepage(content: bytes) -> str | None:
     return None
 
 
-def _decode_dxf_text(content: bytes) -> tuple[str, bool]:
-    if content.startswith(b"\xef\xbb\xbf"):
-        content = content[3:]
-
-    codepage = _dxf_codepage(content)
-    if codepage:
-        if codepage in {"UTF-8", "UTF8", "ANSI_65001"}:
-            encoding = "utf-8"
-        elif codepage.startswith("ANSI_") and codepage[5:].isdigit():
-            encoding = f"cp{codepage[5:]}"
-        elif codepage.startswith("DOS") and codepage[3:].isdigit():
-            encoding = f"cp{codepage[3:]}"
-        else:
-            raise ValueError(f"Unsupported DXF codepage: {codepage}.")
-        try:
-            return content.decode(encoding), False
-        except LookupError as exc:
-            raise ValueError(f"Unsupported DXF codepage: {codepage}.") from exc
-        except UnicodeDecodeError:
-            return content.decode(encoding, errors="replace"), True
-
-    try:
-        return content.decode("utf-8"), False
-    except UnicodeDecodeError as exc:
-        raise ValueError("DXF must use UTF-8 or declare a supported $DWGCODEPAGE.") from exc
+def _encoding_for_codepage(codepage: str) -> str:
+    if codepage in {"UTF-8", "UTF8", "ANSI_65001"}:
+        return "utf-8"
+    if codepage.startswith("ANSI_") and codepage[5:].isdigit():
+        return f"cp{codepage[5:]}"
+    if codepage.startswith("DOS") and codepage[3:].isdigit():
+        return f"cp{codepage[3:]}"
+    raise ValueError(f"Unsupported DXF codepage: {codepage}.")
 
 
-def extract_dxf_evidence(content: bytes) -> dict:
-    if not content or len(content) > MAX_DXF_BYTES:
-        raise ValueError("DXF is empty or exceeds 10 MiB.")
-    text, codepage_replacements = _decode_dxf_text(content)
-    lines = text.splitlines()
-    if len(lines) < 4 or lines[-1].strip().upper() != "EOF":
-        raise ValueError("DXF structure is incomplete.")
+class _DxfEvidenceAccumulator:
+    def __init__(self) -> None:
+        self.source_sha256 = hashlib.sha256()
+        self.source_bytes = 0
+        self.raw_header = bytearray()
+        self.header_ready = False
+        self.decoder = None
+        self.text_pending = ""
+        self.pending_code: int | None = None
+        self.expect_section_name = False
+        self.in_entities = False
+        self.expect_unit_code = False
+        self.unit_code: int | None = None
+        self.entity_counts: Counter[str] = Counter()
+        self.layer_counts: dict[str, Counter[str]] = {}
+        self.labels: list[str] = []
+        self.priority_labels: list[str] = []
+        self.priority_label_set: set[str] = set()
+        self.xs: list[float] = []
+        self.ys: list[float] = []
+        self.current_type: str | None = None
+        self.current_layer = "0"
+        self.x_count = 0
+        self.y_count = 0
+        self.coordinate_truncated = False
+        self.codepage_replacements = False
+        self.layers_truncated = False
+        self.layer_names_truncated = False
+        self.entity_types_truncated = False
+        self.entity_count = 0
+        self.saw_eof = False
 
-    pairs: list[tuple[int, str]] = []
-    for index in range(0, len(lines) - 1, 2):
-        try:
-            code = int(lines[index].strip())
-        except ValueError:
-            continue
-        pairs.append((code, lines[index + 1].strip()))
-
-    unit_code = None
-    for index, (code, value) in enumerate(pairs[:-1]):
-        if code == 9 and value == "$INSUNITS" and pairs[index + 1][0] == 70:
-            try:
-                unit_code = int(pairs[index + 1][1])
-            except ValueError:
-                unit_code = None
-            break
-
-    in_entities = False
-    expect_section_name = False
-    entity_counts: Counter[str] = Counter()
-    layer_counts: dict[str, Counter[str]] = {}
-    labels: list[str] = []
-    priority_labels: list[str] = []
-    priority_label_set: set[str] = set()
-    xs: list[float] = []
-    ys: list[float] = []
-    current_type: str | None = None
-    current_layer = "0"
-    x_count = 0
-    y_count = 0
-    coordinate_truncated = False
-
-    for code, value in pairs:
-        if code == 0 and value.upper() == "SECTION":
-            expect_section_name = True
-            in_entities = False
-            current_type = None
-            continue
-        if expect_section_name:
-            expect_section_name = False
-            in_entities = code == 2 and value.upper() == "ENTITIES"
-            continue
-        if not in_entities:
-            continue
-        if code == 0:
-            if current_type is not None:
-                layer_counts.setdefault(current_layer, Counter())[current_type] += 1
-            if value.upper() == "ENDSEC":
-                in_entities = False
-                current_type = None
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.source_sha256.update(chunk)
+        self.source_bytes += len(chunk)
+        if self.source_bytes > MAX_DXF_BYTES:
+            raise ValueError("DXF exceeds 100 MiB.")
+        for offset in range(0, len(chunk), DXF_PARSE_CHUNK_BYTES):
+            piece = chunk[offset:offset + DXF_PARSE_CHUNK_BYTES]
+            if self.header_ready:
+                self._feed_text(self.decoder.decode(piece, final=False))
                 continue
-            current_type = value.upper()
-            entity_counts[current_type] += 1
-            current_layer = "0"
-            continue
-        if current_type is None:
-            continue
+            self.raw_header.extend(piece)
+            codepage = _dxf_codepage(bytes(self.raw_header))
+            if codepage:
+                self._start_decoder(_encoding_for_codepage(codepage), "replace")
+            elif (
+                b"ENTITIES" in self.raw_header
+                or len(self.raw_header) >= MAX_HEADER_BUFFER_BYTES
+            ):
+                self._start_decoder("utf-8", "strict")
+
+    def _feed_text(self, text: str) -> None:
+        if "\ufffd" in text:
+            self.codepage_replacements = True
+        start = 0
+        while True:
+            newline = text.find("\n", start)
+            if newline < 0:
+                fragment = text[start:]
+                if len(self.text_pending) + len(fragment) > MAX_DXF_LINE_CHARS:
+                    raise ValueError("DXF contains a line exceeding 64 KiB.")
+                self.text_pending += fragment
+                return
+            line = self.text_pending + text[start:newline]
+            if len(line) > MAX_DXF_LINE_CHARS:
+                raise ValueError("DXF contains a line exceeding 64 KiB.")
+            self.text_pending = ""
+            self._process_line(line.rstrip("\r"))
+            start = newline + 1
+
+    def _start_decoder(self, encoding: str, errors: str) -> None:
+        self.decoder = codecs.getincrementaldecoder(encoding)(errors=errors)
+        self.header_ready = True
+        raw_header = bytes(self.raw_header)
+        if raw_header.startswith(codecs.BOM_UTF8):
+            raw_header = raw_header[len(codecs.BOM_UTF8):]
+        self._feed_text(self.decoder.decode(raw_header, final=False))
+        self.raw_header.clear()
+
+    def _process_line(self, line: str) -> None:
+        if self.pending_code is None:
+            try:
+                self.pending_code = int(line.strip())
+            except ValueError:
+                self.pending_code = None
+            return
+        value = line.strip()
+        code = self.pending_code
+        self.pending_code = None
+        self._process_pair(code, value)
+
+    def _process_pair(self, code: int, value: str) -> None:
+        if code == 0 and value.upper() == "EOF":
+            self.saw_eof = True
+            self.current_type = None
+            return
+        if code == 9 and value == "$INSUNITS":
+            self.expect_unit_code = True
+        elif self.expect_unit_code:
+            self.expect_unit_code = False
+            if code == 70:
+                try:
+                    self.unit_code = int(value)
+                except ValueError:
+                    self.unit_code = None
+
+        if code == 0 and value.upper() == "SECTION":
+            self.expect_section_name = True
+            self.in_entities = False
+            self.current_type = None
+            return
+        if self.expect_section_name:
+            self.expect_section_name = False
+            self.in_entities = code == 2 and value.upper() == "ENTITIES"
+            return
+        if not self.in_entities:
+            return
+        if code == 0:
+            if self.current_type is not None:
+                self._record_layer_entity()
+            if value.upper() == "ENDSEC":
+                self.in_entities = False
+                self.current_type = None
+                return
+            self.current_type = value.upper()
+            if len(self.current_type) > MAX_DXF_NAME_CHARS:
+                self.current_type = self.current_type[:MAX_DXF_NAME_CHARS]
+                self.entity_types_truncated = True
+            self.entity_count += 1
+            if (
+                self.current_type in self.entity_counts
+                or len(self.entity_counts) < MAX_TRACKED_ENTITY_TYPES
+            ):
+                self.entity_counts[self.current_type] += 1
+            else:
+                self.entity_types_truncated = True
+            self.current_layer = "0"
+            return
+        if self.current_type is None:
+            return
         if code == 8:
-            current_layer = value or "0"
-        elif code in (1, 3) and current_type in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"} and value:
+            if len(value) > MAX_DXF_NAME_CHARS:
+                self.layer_names_truncated = True
+            self.current_layer = (value[:MAX_DXF_NAME_CHARS] or "0")
+        elif code in (1, 3) and self.current_type in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"} and value:
             label = value[:200]
             if re.search(r"\b(?:P|V|D|W|M|E|G|L)\s*[-_]?\s*\d+\b", label, re.IGNORECASE):
-                if label not in priority_label_set and len(priority_labels) < MAX_PRIORITY_TEXT_LABELS:
-                    priority_labels.append(label)
-                    priority_label_set.add(label)
-            elif len(labels) < MAX_TEXT_LABELS:
-                labels.append(label)
+                if label not in self.priority_label_set and len(self.priority_labels) < MAX_PRIORITY_TEXT_LABELS:
+                    self.priority_labels.append(label)
+                    self.priority_label_set.add(label)
+            elif len(self.labels) < MAX_TEXT_LABELS:
+                self.labels.append(label)
         elif code in range(10, 19):
-            if x_count >= MAX_COORDINATES:
-                coordinate_truncated = True
+            if self.x_count >= MAX_COORDINATES:
+                self.coordinate_truncated = True
             else:
                 try:
-                    xs.append(float(value))
-                    x_count += 1
+                    self.xs.append(float(value))
+                    self.x_count += 1
                 except ValueError:
                     pass
         elif code in range(20, 29):
-            if y_count >= MAX_COORDINATES:
-                coordinate_truncated = True
+            if self.y_count >= MAX_COORDINATES:
+                self.coordinate_truncated = True
             else:
                 try:
-                    ys.append(float(value))
-                    y_count += 1
+                    self.ys.append(float(value))
+                    self.y_count += 1
                 except ValueError:
                     pass
 
-    if not entity_counts:
-        raise ValueError("DXF contains no ENTITIES section.")
+    def _record_layer_entity(self) -> None:
+        layer_counts = self.layer_counts.get(self.current_layer)
+        if layer_counts is None:
+            if len(self.layer_counts) >= MAX_TRACKED_LAYERS:
+                self.layers_truncated = True
+                return
+            layer_counts = self.layer_counts.setdefault(self.current_layer, Counter())
+        if self.current_type in self.entity_counts:
+            layer_counts[self.current_type] += 1
 
-    layer_names = list(layer_counts)
-    hint_text = " ".join(layer_names + labels).upper()
-    discipline_hints = {
-        discipline: [term for term in terms if term in hint_text]
-        for discipline, terms in DISCIPLINE_HINTS.items()
-    }
-    discipline_hints = {key: value for key, value in discipline_hints.items() if value}
-    warnings = []
-    if codepage_replacements:
-        warnings.append(
-            "Some text bytes do not map to the declared DXF codepage; replacement characters were used."
-        )
-    if unit_code in (None, 0):
-        warnings.append("Source drawing units are unspecified; do not normalize dimensions.")
-    if not xs or not ys:
-        warnings.append("No coordinate extent could be verified from the parsed entities.")
-    if coordinate_truncated:
-        warnings.append("Coordinate extraction reached its safety limit.")
+    def finish(self) -> dict:
+        if not self.header_ready:
+            self._start_decoder("utf-8", "strict")
+        if self.decoder is not None:
+            self._feed_text(self.decoder.decode(b"", final=True))
+        if self.text_pending:
+            self._process_line(self.text_pending)
+            self.text_pending = ""
+        if not self.entity_count:
+            raise ValueError("DXF contains no ENTITIES section.")
+        if not self.saw_eof:
+            raise ValueError("DXF structure is incomplete.")
 
-    return {
-        "source_format": "DXF",
-        "source_bytes": len(content),
-        "units_code": unit_code,
-        "units": UNIT_NAMES.get(unit_code, "other_or_unknown"),
-        "entity_count": sum(entity_counts.values()),
-        "entity_types": dict(entity_counts.most_common(40)),
-        "layers": [
-            {"name": name[:120], "entity_count": sum(counts.values()), "types": dict(counts.most_common(10))}
-            for name, counts in sorted(layer_counts.items(), key=lambda item: (-sum(item[1].values()), item[0]))[:80]
-        ],
-        "coordinate_extent": {
-            "x_min": min(xs) if xs else None,
-            "x_max": max(xs) if xs else None,
-            "y_min": min(ys) if ys else None,
-            "y_max": max(ys) if ys else None,
-        },
-        "text_labels": priority_labels + labels,
-        "discipline_layer_hints": discipline_hints,
-        "warnings": warnings,
-    }
+        layer_names = list(self.layer_counts)
+        hint_text = " ".join(layer_names + self.labels).upper()
+        discipline_hints = {
+            discipline: [term for term in terms if term in hint_text]
+            for discipline, terms in DISCIPLINE_HINTS.items()
+        }
+        discipline_hints = {key: value for key, value in discipline_hints.items() if value}
+        warnings = []
+        if self.codepage_replacements:
+            warnings.append(
+                "Some text bytes do not map to the declared DXF codepage; replacement characters were used."
+            )
+        if self.unit_code in (None, 0):
+            warnings.append("Source drawing units are unspecified; do not normalize dimensions.")
+        if not self.xs or not self.ys:
+            warnings.append("No coordinate extent could be verified from the parsed entities.")
+        if self.coordinate_truncated:
+            warnings.append("Coordinate extraction reached its safety limit.")
+        if self.layers_truncated:
+            warnings.append("Layer extraction reached its safety limit.")
+        if self.layer_names_truncated:
+            warnings.append("Some layer names were truncated to the evidence limit.")
+        if self.entity_types_truncated:
+            warnings.append("Entity type extraction reached its safety limit.")
+        return {
+            "source_format": "DXF",
+            "source_bytes": self.source_bytes,
+            "units_code": self.unit_code,
+            "units": UNIT_NAMES.get(self.unit_code, "other_or_unknown"),
+            "entity_count": self.entity_count,
+            "entity_types": dict(self.entity_counts.most_common(40)),
+            "layers": [
+                {
+                    "name": name[:120],
+                    "entity_count": sum(counts.values()),
+                    "types": dict(counts.most_common(10)),
+                }
+                for name, counts in sorted(
+                    self.layer_counts.items(),
+                    key=lambda item: (-sum(item[1].values()), item[0]),
+                )[:80]
+            ],
+            "coordinate_extent": {
+                "x_min": min(self.xs) if self.xs else None,
+                "x_max": max(self.xs) if self.xs else None,
+                "y_min": min(self.ys) if self.ys else None,
+                "y_max": max(self.ys) if self.ys else None,
+            },
+            "text_labels": self.priority_labels + self.labels,
+            "discipline_layer_hints": discipline_hints,
+            "warnings": warnings,
+            "source_sha256": self.source_sha256.hexdigest(),
+        }
+
+
+def extract_dxf_evidence(content: bytes) -> dict:
+    if not content:
+        raise ValueError("DXF is empty.")
+    accumulator = _DxfEvidenceAccumulator()
+    accumulator.feed(content)
+    return accumulator.finish()
+
+
+async def extract_dxf_evidence_stream(chunks) -> dict:
+    accumulator = _DxfEvidenceAccumulator()
+    async for chunk in chunks:
+        accumulator.feed(chunk)
+    return accumulator.finish()
 
 
 def _compact_evidence(evidence: dict) -> dict:
@@ -354,15 +472,11 @@ async def analyze_cad_dxf(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Tenant ID is not a valid UUID.") from exc
 
-    content = bytearray()
-    async for chunk in request.stream():
-        content.extend(chunk)
-        if len(content) > MAX_DXF_BYTES:
-            raise HTTPException(status_code=413, detail="DXF exceeds 10 MiB.")
-    source_content = bytes(content)
     try:
-        evidence = extract_dxf_evidence(source_content)
+        evidence = await extract_dxf_evidence_stream(request.stream())
     except ValueError as exc:
+        if "exceeds 100 MiB" in str(exc):
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     request_id = uuid4()
@@ -423,7 +537,7 @@ async def analyze_cad_dxf(
         "professional_validation_status": "PENDING_PROFESSIONAL_VALIDATION",
         "source": {
             "filename": x_filename,
-            "sha256": hashlib.sha256(source_content).hexdigest(),
+            "sha256": evidence.pop("source_sha256"),
             **evidence,
         },
         "agents": reports,
