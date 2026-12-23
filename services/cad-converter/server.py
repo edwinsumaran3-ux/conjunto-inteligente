@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import gc
 import hashlib
 import hmac
 import io
@@ -8,11 +10,14 @@ import json
 import logging
 import os
 import re
+import socketserver
 import subprocess
 import tempfile
+import threading
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 
 import ezdxf
@@ -56,6 +61,11 @@ from conversion_review import (
 )
 
 try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
     import resource
 except ImportError:
     resource = None
@@ -70,6 +80,48 @@ CONVERSION_TIMEOUT_SECONDS = 90
 DWG2DXF = os.getenv("DWG2DXF_BIN", "/usr/local/bin/dwg2dxf")
 TOKEN = os.getenv("DWG_CONVERTER_TOKEN", "")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+_thread_lock = threading.Lock()
+_LOCK_PATH = Path(tempfile.gettempdir()) / "cad-converter.lock"
+
+
+@contextmanager
+def _conversion_slot():
+    """One conversion at a time, across threads or forked request processes.
+
+    A file lock is released by the kernel if the process holding it is killed
+    (for example by the out-of-memory killer), so the slot cannot stay taken.
+    """
+    if fcntl is None:
+        with _thread_lock:
+            yield
+        return
+    with open(_LOCK_PATH, "a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        yield
+
+
+def _release_memory() -> None:
+    """Free parsed CAD/IFC object graphs and hand the pages back to the OS."""
+    gc.collect()
+    try:
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError, TypeError):
+        pass  # malloc_trim only exists with glibc
+
+
+def create_server(address: tuple[str, int]) -> HTTPServer:
+    """Serve each request in its own process where the OS can fork.
+
+    The memory a conversion used goes back to the system when its process exits,
+    and the listening process stays free to accept health checks.
+    """
+    if not hasattr(os, "fork"):
+        return ThreadingHTTPServer(address, Handler)
+
+    class ForkingHTTPServer(socketserver.ForkingMixIn, HTTPServer):
+        pass
+
+    return ForkingHTTPServer(address, Handler)
 
 
 def _looks_like_dxf(content: bytes) -> bool:
@@ -170,6 +222,11 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(200, "ok")
 
     def do_POST(self) -> None:
+        # One conversion at a time keeps memory bounded; GET /health is not blocked.
+        with _conversion_slot():
+            self._handle_post()
+
+    def _handle_post(self) -> None:
         if self.path not in {"/convert", "/convert-ifc", "/convert-ifc-pro", "/preflight", "/approve"}:
             self._reply(404, "not found")
             return
@@ -492,6 +549,14 @@ class Handler(BaseHTTPRequestHandler):
                     review_levels(storeys, conversion_review)
                     review_invented_elements(records, conversion_review)
                     review_interfloor_beams(conversion_stats, conversion_review)
+                    # Read what the report still needs, then release the parsed DXF and
+                    # the upload buffer: together they are the largest objects here.
+                    source_dxf_version = document.dxfversion
+                    source_units_code = int(document.header.get("$INSUNITS", 0) or 0)
+                    source_entity_count = len(document.modelspace())
+                    unit_scale = unit_scale_to_meters(document, unit_override)
+                    document = content = None
+                    _release_memory()
                     output_path = workdir / "pro.ifc"
                     ifc_info = build_ifc(
                         records,
@@ -511,21 +576,17 @@ class Handler(BaseHTTPRequestHandler):
                         ifc_info.get("sensors", []),
                         conversion_review,
                     )
+                    # Parse the IFC once: ifcopenshell does not give back the memory
+                    # of a closed file, so every extra open adds to the peak.
+                    model = ifcopenshell.open(str(output_path))
                     review_ifc_file(
-                        str(output_path),
-                        conversion_review,
-                        records,
-                        storeys,
+                        str(output_path), conversion_review, records, storeys, model=model,
                     )
-                    embed_conversion_review(str(output_path), conversion_review)
+                    embed_conversion_review(str(output_path), conversion_review, model=model)
                     review_ifc_file(
-                        str(output_path),
-                        conversion_review,
-                        records,
-                        storeys,
+                        str(output_path), conversion_review, records, storeys, model=model,
                     )
                     output = output_path.read_bytes()
-                    model = ifcopenshell.open(str(output_path))
                     sensors = ifc_info.get("sensors", [])
                     spaces = ifc_info.get("spaces", [])
                     mep_system_proposals = ifc_info.get("mep_system_proposals", [])
@@ -542,12 +603,12 @@ class Handler(BaseHTTPRequestHandler):
                         "processed_at_utc": datetime.now(timezone.utc).isoformat(),
                         "converter_version": APP_VERSION,
                         "preflight": preflight_report,
-                        "source_dxf_version": document.dxfversion,
-                        "source_units_code": int(document.header.get("$INSUNITS", 0) or 0),
+                        "source_dxf_version": source_dxf_version,
+                        "source_units_code": source_units_code,
                         "unit_override": unit_override,
                         "unit_selection_mode": unit_selection_mode,
                         "roof_configuration": roof_configuration,
-                        "unit_scale_to_meters": unit_scale_to_meters(document, unit_override),
+                        "unit_scale_to_meters": unit_scale,
                         "unit_decision": {
                             "status": (
                                 "AUTO_SELECTED_FROM_DIMENSION_EVIDENCE"
@@ -559,7 +620,7 @@ class Handler(BaseHTTPRequestHandler):
                                 else "HEADER_USED"
                             ),
                             "selected_interpretation": unit_override,
-                            "factor_to_meters": unit_scale_to_meters(document, unit_override),
+                            "factor_to_meters": unit_scale,
                             "selection_mode": unit_selection_mode,
                             "automatic_selection_applied": (
                                 unit_selection_mode == "automatic"
@@ -568,7 +629,7 @@ class Handler(BaseHTTPRequestHandler):
                             "evidence_source": scale_decision["source"],
                             "confidence": scale_decision["confidence"],
                         },
-                        "source_entity_count": len(document.modelspace()),
+                        "source_entity_count": source_entity_count,
                         "converted_entity_count": len(records),
                         "ifc_entity_count": len(model.by_type("IfcRoot")),
                         "sensor_count": len(sensors),
@@ -893,4 +954,4 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not TOKEN:
         raise SystemExit("DWG_CONVERTER_TOKEN must be configured")
-    HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+    create_server(("0.0.0.0", 8080)).serve_forever()
