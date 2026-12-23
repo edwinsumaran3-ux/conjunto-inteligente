@@ -1,8 +1,11 @@
 from io import BytesIO
 import hashlib
+import json
+from unittest.mock import Mock
 from urllib.error import HTTPError
 from uuid import uuid4
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -49,20 +52,33 @@ def test_proxy_sends_tenant_scoped_dxf_to_local_agent(monkeypatch):
             "sha256": hashlib.sha256(b"0\nEOF\n").hexdigest(),
             "extent_xy": [0.0, 1.0, 1.25, 2.0],
         },
-        "agents": [{
-            "agent": "cad_drawing_analyst",
-            "label": "Analista CAD",
-            "status": "analysis-only",
-            "requires_human_review": True,
-            "professional_validation_required": True,
-            "report": "Evidencia analizada.",
-        }],
+        "professional_validation_required": True,
+        "professional_validation_status": "PENDING_PROFESSIONAL_VALIDATION",
+        "agents": [
+            {
+                "agent": name,
+                "label": name,
+                "status": "analysis-only",
+                "requires_human_review": True,
+                "professional_validation_required": True,
+                "professional_validation_status": "PENDING_PROFESSIONAL_VALIDATION",
+                "report": "Evidencia analizada.",
+            }
+            for name in sorted(cad_agent.REQUIRED_CAD_AGENT_NAMES)
+        ],
         "warnings": [],
         "ifc_generated": False,
     }
 
-    def fake_post(url, token, tenant, filename, content):
-        forwarded.update(url=url, token=token, tenant=tenant, filename=filename, content=content)
+    def fake_post(url, token, tenant, filename, content_path, source_sha256):
+        forwarded.update(
+            url=url,
+            token=token,
+            tenant=tenant,
+            filename=filename,
+            content=content_path.read_bytes(),
+            source_sha256=source_sha256,
+        )
         return dict(expected)
 
     monkeypatch.setenv("CAD_AGENT_URL", "http://cad-agent:8000")
@@ -95,7 +111,46 @@ def test_proxy_sends_tenant_scoped_dxf_to_local_agent(monkeypatch):
         "tenant": tenant_id,
         "filename": "plan.dxf",
         "content": b"0\nEOF\n",
+        "source_sha256": hashlib.sha256(b"0\nEOF\n").hexdigest(),
     }
+
+
+def test_proxy_rejects_analysis_missing_a_required_agent(monkeypatch, tmp_path):
+    malformed = {
+        "status": "analysis-only",
+        "source": {"sha256": hashlib.sha256(b"0\nEOF\n").hexdigest()},
+        "professional_validation_required": True,
+        "professional_validation_status": "PENDING_PROFESSIONAL_VALIDATION",
+        "agents": [
+            {
+                "agent": name,
+                "status": "analysis-only",
+                "report": "Evidencia analizada.",
+                "requires_human_review": True,
+                "professional_validation_required": True,
+                "professional_validation_status": "PENDING_PROFESSIONAL_VALIDATION",
+            }
+            for name in sorted(cad_agent.REQUIRED_CAD_AGENT_NAMES)[:-1]
+        ],
+        "ifc_generated": False,
+    }
+    response = Mock(status=200)
+    response.read.return_value = json.dumps(malformed).encode()
+    connection = Mock()
+    connection.getresponse.return_value = response
+    monkeypatch.setattr(cad_agent.http.client, "HTTPConnection", lambda *args, **kwargs: connection)
+    content_path = tmp_path / "plan.dxf"
+    content_path.write_bytes(b"0\nEOF\n")
+
+    with pytest.raises(ValueError, match="all required agent reports"):
+        cad_agent._post_to_agent(
+            "http://cad-agent:8000/cad-bim/analyze",
+            "internal-token",
+            "tenant-1",
+            "plan.dxf",
+            content_path,
+            hashlib.sha256(b"0\nEOF\n").hexdigest(),
+        )
 
 
 def test_agent_analysis_signature_detects_modified_reports():

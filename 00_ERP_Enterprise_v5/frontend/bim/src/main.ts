@@ -808,19 +808,14 @@ async function processSelectedCad(force = false) {
       return;
     }
 
-    let analysis: SignedCadAgentAnalysis | null = null;
-    if (dxf.size <= 2 * 1024 * 1024) {
-      setMsg("Analizando la evidencia previa con los agentes locales…");
-      analysis = await api.analyzeDxf(dxf, filename);
-      if (analysis.agents.length === 0) {
-        throw new Error("La conversión se detuvo porque ningún agente CAD devolvió un informe.");
-      }
-      if (selectedCadFile !== file) return;
-      renderCadAgentResults(analysis);
-      if (selectedCadFile !== file) return;
-    } else {
-      setMsg("DXF grande: análisis automático omitido; se continúa con la conversión BIM Pro.");
+    setMsg("Analizando la evidencia previa con los agentes locales…");
+    const analysis: SignedCadAgentAnalysis = await api.analyzeDxf(dxf, filename);
+    if (analysis.agents.length === 0) {
+      throw new Error("La conversión se detuvo porque ningún agente CAD devolvió un informe.");
     }
+    if (selectedCadFile !== file) return;
+    renderCadAgentResults(analysis);
+    if (selectedCadFile !== file) return;
 
     setMsg("Creando IFC4 3D desde el DXF y registrando el modelo…");
     const conversion = await api.convertDxfToIfc(
@@ -831,10 +826,8 @@ async function processSelectedCad(force = false) {
       selectedDxfRoofConfiguration,
       unitSelectionMode,
     );
-    if (analysis) {
-      const attachedAnalysis = await api.attachCadAgentAnalysis(conversion.conversion_id, analysis);
-      conversion.report = attachedAnalysis.report;
-    }
+    const attachedAnalysis = await api.attachCadAgentAnalysis(conversion.conversion_id, analysis);
+    conversion.report = attachedAnalysis.report;
     renderDxfConversionSummary(conversion.report);
     if (takeoffSelection) {
       void startCs05DiagnosticTakeoff(conversion, file, takeoffSelection).catch((error) => {
@@ -902,10 +895,7 @@ async function processSelectedCad(force = false) {
     }
     setMsg(ifcMessage);
     toast(ifcMessage, "info", 7000);
-    const agentMessage = analysis
-      ? `Análisis CAD incorporado al reporte de conversión · ${analysis.agents.length} roles`
-      : "Análisis CAD automático omitido por el tamaño del DXF";
-    const result = `${ifcMessage} ${agentMessage}` +
+    const result = `${ifcMessage} Análisis CAD incorporado al reporte de conversión · ${analysis.agents.length} roles` +
       ` · ${warningCount} advertencia(s) DWG→DXF.`;
     statusText.textContent = result;
     setMsg(result);
