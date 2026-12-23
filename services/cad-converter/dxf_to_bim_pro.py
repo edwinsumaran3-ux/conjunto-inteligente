@@ -901,7 +901,7 @@ def _source_geometry_z_bounds(e, xf, curve_tolerance: float = 0.01) -> tuple[flo
     if entity_type == "SOLID":
         points = [_point_coordinates(point) for point in e.wcs_vertices()]
     elif entity_type == "3DFACE":
-        points = [_point_coordinates(getattr(e, f"vtx{index}")) for index in range(4)]
+        points = [_point_coordinates(e.dxf.get(f"vtx{index}")) for index in range(4)]
     elif entity_type == "MESH":
         points = [_point_coordinates(point) for point in e.vertices]
     else:
@@ -1042,7 +1042,7 @@ def geometry_of(e, rule, xf, curve_tolerance: float = 0.01) -> tuple:
             tris.append((0, 2, 3))
         return vs, tris
     if t == "3DFACE":
-        vs = [xf(*_point_coordinates(v)) for v in (e.vtx0, e.vtx1, e.vtx2, e.vtx3)]
+        vs = [xf(*_point_coordinates(v)) for v in (e.dxf.vtx0, e.dxf.vtx1, e.dxf.vtx2, e.dxf.vtx3)]
         tris = [(0, 1, 2)]
         if vs[2] != vs[3]:
             tris.append((0, 2, 3))

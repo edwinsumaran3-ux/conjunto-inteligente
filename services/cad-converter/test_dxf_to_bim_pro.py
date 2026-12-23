@@ -646,23 +646,21 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(vertices[2], (2.0, 1.0, 0.0))
         self.assertEqual(triangles, [(0, 1, 2), (0, 2, 3)])
 
-    def test_3d_face_geometry_accepts_numpy_array_vertices(self):
-        entity = SimpleNamespace(
-            dxftype=lambda: "3DFACE",
-            vtx0=numpy.array((0.0, 0.0, 0.0)),
-            vtx1=numpy.array((2.0, 0.0, 0.0)),
-            vtx2=numpy.array((2.0, 1.0, 1.0)),
-            vtx3=numpy.array((0.0, 1.0, 1.0)),
+    def test_3d_face_entity_converts_and_keeps_source_z(self):
+        document = ezdxf.new("R2018")
+        document.units = ezdxf.units.M
+        entity = document.modelspace().add_3dface(
+            [(0, 0, 0), (2, 0, 0), (2, 1, 1), (0, 1, 1)],
+            dxfattribs={"layer": "A-MUROS"},
         )
 
-        vertices, triangles = geometry_of(
-            entity,
-            None,
-            lambda x, y, z: (x, y, z),
-        )
+        vertices, triangles = geometry_of(entity, None, lambda x, y, z: (x, y, z))
+        storeys = storeys_from_dxf(document, default_storeys())
+        records = extract_meshes(document, DEFAULT_RULES, storeys, "m")
 
         self.assertEqual(vertices[2], (2.0, 1.0, 1.0))
         self.assertEqual(triangles, [(0, 1, 2), (0, 2, 3)])
+        self.assertTrue(records)
 
     def test_explicit_metre_override_takes_precedence_over_dxf_header(self):
         document = ezdxf.new("R2018", setup=True)
