@@ -1846,6 +1846,43 @@ async function downloadSelectedConstructionReport(format: "details" | "xlsx") {
   }
 }
 
+async function downloadSelectedBimViewer() {
+  if (!connected()) {
+    const message = "Inicia sesión para descargar el visor HTML del proyecto.";
+    setMsg(message);
+    $("conn-panel").hidden = false;
+    $("conn-toggle").setAttribute("aria-expanded", "true");
+    toast(message, "info");
+    return;
+  }
+  const modelVersionId = $<HTMLSelectElement>("mv").value;
+  if (!modelVersionId || modelVersionId === "community" || modelVersionId === "demo") {
+    const message = "Selecciona un modelo IFC importado; los escenarios DEMO no tienen un visor guardado.";
+    setMsg(message);
+    toast(message, "warn");
+    return;
+  }
+
+  const button = $<HTMLButtonElement>("viewer-html");
+  button.disabled = true;
+  try {
+    const blob = await api.bimProViewerForModel(modelVersionId);
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `visor-bim-${modelVersionId}.html`;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    const message = "Visor BIM Pro HTML descargado.";
+    setMsg(message);
+    toast(message, "ok");
+  } catch (error) {
+    fail(error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 $("conn-toggle").addEventListener("click", () => { const p = $<HTMLElement>("conn-panel"); p.hidden = !p.hidden; $("conn-toggle").setAttribute("aria-expanded", String(!p.hidden)); });
 $("login").addEventListener("click", async () => {
   if (loginPending) return;
@@ -2040,6 +2077,7 @@ $<HTMLButtonElement>("convert-generated-dxf").addEventListener("click", () => {
 });
 $<HTMLButtonElement>("print-design").addEventListener("click", () => window.print());
 $<HTMLButtonElement>("report-html").addEventListener("click", () => { void downloadSelectedConstructionReport("details"); });
+$<HTMLButtonElement>("viewer-html").addEventListener("click", () => { void downloadSelectedBimViewer(); });
 $<HTMLButtonElement>("report-xlsx").addEventListener("click", () => { void downloadSelectedConstructionReport("xlsx"); });
 $("mv").addEventListener("change", loadSelected); $("up").addEventListener("click", () => $("file").click());
 $("up-cad").addEventListener("click", () => $("cad-file").click());

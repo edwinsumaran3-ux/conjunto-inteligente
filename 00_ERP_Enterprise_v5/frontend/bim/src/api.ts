@@ -591,6 +591,11 @@ export class Api {
   async bimProViewer(conversionId: string): Promise<Blob> {
     return (await this.req(`/bim/conversions/${encodeURIComponent(conversionId)}/viewer`)).blob();
   }
+  async bimProViewerForModel(modelVersionId: string): Promise<Blob> {
+    return (await this.req(
+      `/bim/models/${encodeURIComponent(modelVersionId)}/viewer`,
+    )).blob();
+  }
   analyzeDxf(file: Blob, filename: string): Promise<SignedCadAgentAnalysis> {
     return this.req("/bim/cad/analyze", {
       method: "POST",

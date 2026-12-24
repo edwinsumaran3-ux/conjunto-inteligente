@@ -897,3 +897,45 @@ async def get_bim_pro_viewer(
             "Cache-Control": "private, max-age=300",
         },
     )
+
+
+@router.get("/models/{model_version_id}/viewer")
+async def download_latest_bim_pro_viewer(
+    model_version_id: UUID,
+    auth: AuthContext = Depends(get_auth_context),
+    session: AsyncSession = Depends(get_tenant_session),
+):
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT c.viewer_html, c.output_filename
+                  FROM twin_bim_conversions c
+                 WHERE c.tenant_id=:tenant
+                   AND c.model_version_id=:model_version_id
+                   AND c.viewer_html IS NOT NULL
+                 ORDER BY c.created_at DESC, c.id DESC
+                 LIMIT 1
+                """
+            ),
+            {
+                "tenant": UUID(auth.tenant_id),
+                "model_version_id": model_version_id,
+            },
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail="El modelo seleccionado no tiene un visor BIM Pro guardado.",
+        )
+    return Response(
+        content=bytes(row["viewer_html"]),
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{_safe_stem(row["output_filename"])}-viewer.html"'
+            ),
+            "Cache-Control": "private, max-age=300",
+        },
+    )

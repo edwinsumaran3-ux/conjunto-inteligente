@@ -361,6 +361,22 @@ describe("cliente del API del gemelo", () => {
     expect(new Headers(f.mock.calls[0][1]?.headers).has("Authorization")).toBe(true);
     expect(await result.text()).toContain("BIM Pro");
   });
+  it("descarga el visor de la última conversión del modelo seleccionado", async () => {
+    const response = new Response("<!doctype html><title>BIM Pro</title>", {
+      status: 200,
+      headers: { "Content-Type": "text/html" },
+    });
+    const f = vi.fn<typeof fetch>().mockResolvedValue(response);
+    vi.stubGlobal("fetch", f);
+
+    const result = await new Api("http://x", "tok").bimProViewerForModel("model-1");
+
+    expect(f.mock.calls[0][0]).toMatch(
+      /^http:\/\/x\/api\/v1\/digital-twin\/bim\/models\/model-1\/viewer\?_request=/,
+    );
+    expect(new Headers(f.mock.calls[0][1]?.headers).get("Authorization")).toBe("Bearer tok");
+    expect(await result.text()).toContain("BIM Pro");
+  });
   it("descarga el informe del modelo seleccionado con autenticación", async () => {
     const f = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response("<html>detalle</html>", { status: 200 }))
