@@ -4,7 +4,7 @@ import io
 import json
 import zipfile
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -46,6 +46,85 @@ def test_post_to_converter_returns_ifc_and_report():
 
 def test_safe_stem_removes_paths_and_unsafe_characters():
     assert dxf_to_ifc._safe_stem(r"..\plans\Torre central!.dxf") == "Torre_central"
+
+
+def test_download_latest_bim_pro_viewer_for_model_is_tenant_scoped():
+    tenant_id = str(uuid4())
+    subject_id = str(uuid4())
+    model_version_id = uuid4()
+    query_text = []
+
+    class FakeResult:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return {
+                "viewer_html": b"<!doctype html><title>Casa Ianua</title>",
+                "output_filename": "Casa_Ianua_3D.ifc",
+            }
+
+    class FakeSession:
+        async def execute(self, statement, params):
+            query_text.append(str(statement))
+            assert params == {
+                "tenant": UUID(tenant_id),
+                "model_version_id": model_version_id,
+            }
+            return FakeResult()
+
+    async def override_session():
+        yield FakeSession()
+
+    test_app = FastAPI()
+    test_app.include_router(dxf_to_ifc.router, prefix="/api/v1")
+    test_app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+        tenant_id, subject_id,
+    )
+    test_app.dependency_overrides[get_tenant_session] = override_session
+
+    response = TestClient(test_app).get(
+        f"/api/v1/digital-twin/bim/models/{model_version_id}/viewer",
+    )
+
+    assert response.status_code == 200
+    assert response.content == b"<!doctype html><title>Casa Ianua</title>"
+    assert response.headers["Content-Type"].startswith("text/html")
+    assert response.headers["Content-Disposition"] == (
+        'attachment; filename="Casa_Ianua_3D-viewer.html"'
+    )
+    assert "c.tenant_id=:tenant" in query_text[0]
+    assert "ORDER BY c.created_at DESC, c.id DESC" in query_text[0]
+
+
+def test_download_latest_bim_pro_viewer_returns_not_found_when_model_has_no_viewer():
+    class FakeResult:
+        def mappings(self):
+            return self
+
+        def first(self):
+            return None
+
+    class FakeSession:
+        async def execute(self, _statement, _params):
+            return FakeResult()
+
+    async def override_session():
+        yield FakeSession()
+
+    test_app = FastAPI()
+    test_app.include_router(dxf_to_ifc.router, prefix="/api/v1")
+    test_app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+        str(uuid4()), str(uuid4()),
+    )
+    test_app.dependency_overrides[get_tenant_session] = override_session
+
+    response = TestClient(test_app).get(
+        f"/api/v1/digital-twin/bim/models/{uuid4()}/viewer",
+    )
+
+    assert response.status_code == 404
+    assert "no tiene un visor BIM Pro guardado" in response.json()["detail"]
 
 
 def test_model_version_is_scoped_to_converter_revision():
