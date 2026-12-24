@@ -100,7 +100,7 @@ body{font-family:var(--sans);background:var(--bg-base);color:var(--tx);display:f
 .agent-team-list span{color:var(--mut);font-size:.62rem;line-height:1.4}
 .agent-team .agent-run-hint{margin-top:12px;padding:9px 10px;border-left:2px solid var(--blue);background:rgba(101,169,255,.06)}
 .agent-team .agent-run-hint b{color:var(--tx)}
-.viewer-fallback-svg .bottom-left,.viewer-fallback-svg #msg{display:none}.viewer-fallback-svg #toolbar [data-act="wire"],.viewer-fallback-svg #toolbar [data-act="xray"],.viewer-fallback-svg #toolbar [data-act="isolate"],.viewer-fallback-svg #toolbar [data-act="section"],.viewer-fallback-svg #toolbar [data-act="interior"],.viewer-fallback-svg #interior-controls{display:none}
+.viewer-fallback-svg .bottom-left,.viewer-fallback-svg #msg{display:none}.viewer-fallback-svg #toolbar [data-act="wire"],.viewer-fallback-svg #toolbar [data-act="section"],.viewer-fallback-svg #toolbar [data-act="interior"],.viewer-fallback-svg #interior-controls{display:none}
 @media print{
   @page{size:A4 portrait;margin:12mm}
   html,body{height:auto!important;min-height:0!important;overflow:visible!important;background:#fff!important}

@@ -137,6 +137,23 @@ def _warning_count(stderr_path: Path) -> int:
         return sum(1 for line in stderr if line.lstrip().startswith(b"Warning:"))
 
 
+def _inferred_window_summary(conversion_stats: dict) -> dict:
+    count = int(conversion_stats.get("inferred_window_symbol_count", 0))
+    cut_count = int(conversion_stats.get("inferred_window_cut_count", 0))
+    return {
+        "count": count,
+        "source_entity_count": conversion_stats.get(
+            "inferred_window_source_entity_count", 0,
+        ),
+        "height_m": 1.20,
+        "sill_height_m": 0.90,
+        "opening_cut_in_walls": cut_count == count,
+        "cut_count": cut_count,
+        "uncut_count": count - cut_count,
+        "status": "INFERRED_REQUIRES_REVIEW",
+    }
+
+
 def _approver_identity(token: str) -> str | None:
     if not token:
         return None
@@ -689,19 +706,13 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     inferred_window_count = conversion_stats.get("inferred_window_symbol_count", 0)
                     if inferred_window_count:
-                        report["inferred_windows"] = {
-                            "count": inferred_window_count,
-                            "source_entity_count": conversion_stats.get(
-                                "inferred_window_source_entity_count", 0,
-                            ),
-                            "height_m": 1.20,
-                            "sill_height_m": 0.90,
-                            "opening_cut_in_walls": False,
-                            "status": "INFERRED_REQUIRES_REVIEW",
-                        }
+                        inferred_windows = _inferred_window_summary(conversion_stats)
+                        report["inferred_windows"] = inferred_windows
                         report["warnings"].append(
                             f"Se infirieron {inferred_window_count} paneles de ventana desde símbolos 2D; "
-                            "antepecho y altura asumidos (0,90 m y 1,20 m), sin corte de vanos en muros."
+                            f"{inferred_windows['cut_count']} con vano cortado y "
+                            f"{inferred_windows['uncut_count']} sin corte confirmado; "
+                            "antepecho y altura asumidos (0,90 m y 1,20 m), requieren revisión."
                         )
                     if report["classification_summary"]["excluded_entity_count"]:
                         report["warnings"].append(
