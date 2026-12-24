@@ -1,7 +1,7 @@
 // @vitest-environment node
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { createEquipmentProxyMeshes, fitCameraPose, ifcDisplayColor, ifcFacadeColor, ifcMaterialPreview, interiorCameraViews } from "./scene3d";
+import { createEquipmentProxyMeshes, fitCameraPose, ifcDisplayColor, ifcFacadeColor, ifcMaterialPreview, interactionPixelRatio, interiorCameraViews } from "./scene3d";
 
 const identity = { globalId: "pump-guid", expressID: 7, name: "Bomba B1", ifcType: "IFCPUMP" };
 
@@ -14,6 +14,14 @@ function unionBounds(meshes: THREE.Mesh[]) {
   meshes.forEach((mesh) => result.expandByObject(mesh));
   return result;
 }
+
+describe("resolución del visor durante la navegación", () => {
+  it("reduce la resolución solo durante la interacción y no supera 0,75", () => {
+    expect(interactionPixelRatio(1.5)).toBe(0.75);
+    expect(interactionPixelRatio(0.85)).toBe(0.75);
+    expect(interactionPixelRatio(0.5)).toBe(0.5);
+  });
+});
 
 describe("representación 3D paramétrica de activos IFC", () => {
   it("deja ver las vigas a través de cubiertas IfcRoof y losas ROOF sin volver translúcidas las losas de piso", () => {
