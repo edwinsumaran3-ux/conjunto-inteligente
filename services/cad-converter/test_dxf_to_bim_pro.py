@@ -662,6 +662,92 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(triangles, [(0, 1, 2), (0, 2, 3)])
         self.assertTrue(records)
 
+    def test_merges_edge_connected_3d_faces_and_preserves_source_handles(self):
+        document = ezdxf.new("R2018")
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        first = modelspace.add_3dface(
+            [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        second = modelspace.add_3dface(
+            [(1, 0, 0), (2, 0, 0), (2, 1, 0), (1, 1, 0)],
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        separate = modelspace.add_3dface(
+            [(4, 0, 0), (5, 0, 0), (5, 1, 0), (4, 1, 0)],
+            dxfattribs={"layer": "A-MUROS"},
+        )
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), "m")
+        walls = [record for record in records if record.ifc_class == "IfcWall"]
+        merged = next(
+            record for record in walls
+            if record.psets["BIMPro_Source"].get("SourceEntityCount") == 2
+        )
+
+        self.assertEqual(len(walls), 2)
+        self.assertEqual(len(merged.tris), 4)
+        self.assertEqual(
+            set(merged.psets["BIMPro_Source"]["SourceEntityHandles"].split(",")),
+            {first.dxf.handle, second.dxf.handle},
+        )
+        self.assertEqual(
+            next(record for record in walls if record is not merged).handle,
+            separate.dxf.handle,
+        )
+
+    def test_ianua_dxf_keeps_three_storeys_and_classifies_pitched_roof(self):
+        source = Path(__file__).resolve().parents[2] / "Casa_Ianua_3D.dxf"
+        document = ezdxf.readfile(str(source))
+        storeys = default_storeys()
+        records = extract_meshes(document, DEFAULT_RULES, storeys)
+
+        self.assertEqual(
+            [storey.name for storey in storeys],
+            ["Planta Baja", "Planta Alta", "Azotea"],
+        )
+        roofs = [record for record in records if record.ifc_class == "IfcRoof"]
+        self.assertEqual(len(roofs), 1)
+        self.assertEqual(roofs[0].storey, "Azotea")
+        self.assertGreater(
+            max(vertex[2] for vertex in roofs[0].verts)
+            - min(vertex[2] for vertex in roofs[0].verts),
+            1.0,
+        )
+        self.assertGreater(
+            roofs[0].psets["BIMPro_Source"]["SourceEntityCount"],
+            1,
+        )
+
+    def test_ianua_dxf_preserves_and_cuts_doors_and_windows(self):
+        source = Path(__file__).resolve().parents[2] / "Casa_Ianua_3D.dxf"
+        document = ezdxf.readfile(str(source))
+        stats = {}
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), stats=stats,
+        )
+
+        self.assertEqual(
+            sum(record.ifc_class == "IfcDoor" for record in records),
+            10,
+        )
+        self.assertEqual(
+            sum(record.ifc_class == "IfcWindow" for record in records),
+            17,
+        )
+        self.assertEqual(stats["wall_openings_cut_count"], 27)
+        self.assertEqual(stats["wall_openings_source_geometry_cut_count"], 1)
+        self.assertEqual(stats["wall_openings_unapplied_count"], 0)
+        self.assertTrue(any(
+            record.ifc_class == "IfcWindow"
+            and record.handle == "45E"
+            and record.psets["BIMPro_Opening"]["WallCutStatus"]
+            == "SOURCE_GEOMETRY_ALREADY_OPEN"
+            for record in records
+        ))
+
     def test_explicit_metre_override_takes_precedence_over_dxf_header(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.MM
@@ -1131,6 +1217,8 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(window.psets["BIMPro_Window"]["Height_m"], 1.2)
         self.assertEqual(len(window.psets["BIMPro_Window"]["SourceEntityHandles"].split(",")), 7)
         self.assertEqual(stats["inferred_window_symbol_count"], 1)
+        self.assertEqual(stats["inferred_window_cut_count"], 1)
+        self.assertEqual(stats["wall_openings_cut_count"], 2)
         self.assertEqual(stats["inferred_window_source_entity_count"], 7)
         self.assertEqual(stats["excluded_entity_reason_counts"]["MIXED_LAYER_CLASSIFICATION"], 8)
         self.assertEqual(min(point[2] for point in window.verts), 0.9)
@@ -1206,6 +1294,37 @@ class DxfToBimProTests(unittest.TestCase):
         ))
         self.assertEqual(stats["inferred_door_symbol_count"], 2)
         self.assertEqual(stats["inferred_door_source_entity_count"], 8)
+
+    def test_recognizes_hinged_door_on_mixed_layer_and_cuts_wall(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_line((0, 0), (5, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0, 0.12), (5, 0.12), dxfattribs={"layer": "A-MUROS"})
+        mixed_layer = "A-PUERTASVENTANAS"
+        modelspace.add_line((1.5, -0.04), (1.5, 0.16), dxfattribs={"layer": mixed_layer})
+        modelspace.add_line((2.4, -0.04), (2.4, 0.16), dxfattribs={"layer": mixed_layer})
+        modelspace.add_arc(
+            (1.5, 0.06), 0.9, 0, 90, dxfattribs={"layer": mixed_layer},
+        )
+        stats = {}
+
+        records = extract_meshes(document, DEFAULT_RULES, default_storeys(), stats=stats)
+
+        doors = [record for record in records if record.ifc_class == "IfcDoor"]
+        walls = [record for record in records if record.ifc_class == "IfcWall"]
+        self.assertEqual(len(doors), 1)
+        self.assertEqual(
+            doors[0].psets["BIMPro_Source"]["ClassificationStatus"],
+            "INFERRED_REQUIRES_REVIEW",
+        )
+        self.assertEqual(doors[0].psets["BIMPro_Opening"]["WallCutStatus"], "SEGMENTED")
+        self.assertEqual(stats["wall_openings_cut_count"], 1)
+        self.assertFalse(any(
+            min(point[0] for point in wall.verts) <= 1.95 <= max(point[0] for point in wall.verts)
+            and min(point[2] for point in wall.verts) <= 1.0 <= max(point[2] for point in wall.verts)
+            for wall in walls
+        ))
 
     def test_associates_opening_with_wall_when_storey_labels_differ(self):
         records = make_opening_wall_records(window_center_y=0.20)
@@ -1926,7 +2045,11 @@ class DxfToBimProTests(unittest.TestCase):
         result = _segment_walls_for_openings(records, stats)
 
         self.assertEqual(stats["wall_openings_cut_count"], 0)
-        self.assertFalse(any(record.ifc_class == "IfcWindow" for record in result))
+        window = next(record for record in result if record.ifc_class == "IfcWindow")
+        self.assertEqual(
+            window.psets["BIMPro_Opening"]["WallCutStatus"],
+            "NO_COMPATIBLE_WALL",
+        )
         self.assertEqual(
             stats["wall_openings_unapplied"][0]["reason"],
             "NO_COMPATIBLE_WALL",

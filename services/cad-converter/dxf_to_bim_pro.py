@@ -49,6 +49,7 @@ WINDOW_SYMBOL_MIN_ENTITIES = 5
 WINDOW_SYMBOL_MIN_WIDTH_M = 0.35
 WINDOW_SYMBOL_MAX_WIDTH_M = 1.5
 WINDOW_SYMBOL_MAX_DEPTH_M = 0.20
+MAX_WALL_OPENING_WIDTH_M = 6.0
 SOURCE_Z_LEVEL_TOLERANCE_M = 0.50
 PXX_LAYER_PATTERN = re.compile(r"^P\d+_", re.IGNORECASE)
 DOOR_SYMBOL_GAP_M = 0.10
@@ -160,7 +161,7 @@ DEFAULT_RULES = [
     LayerRule(r"COLUM|COLUMN|PILAR",                     "IfcColumn",            "Columnas",   "solid",2.70, 0.30, (0.55, 0.55, 0.58, 0.0)),
     LayerRule(r"VIGA|BEAM",                              "IfcBeam",              "Vigas",      "solid",0.50, 0.20, (0.50, 0.50, 0.54, 0.0)),
     LayerRule(r"ESCALERA|STAIR|RAMP",                    "IfcStair",             "Escaleras",  "solid",2.70, 0.00, (0.58, 0.56, 0.52, 0.0)),
-    LayerRule(r"AZOTEA|TECHO|ROOF",                      "IfcRoof",              "Cubiertas",  "slab", 0.15, 0.00, (0.42, 0.40, 0.40, 0.0)),
+    LayerRule(r"AZOTEA|CUBIERTA|TECHO|ROOF",             "IfcRoof",              "Cubiertas",  "slab", 0.15, 0.00, (0.42, 0.40, 0.40, 0.0)),
     LayerRule(r"LOSA|FIRME|ENTREPISO|SLAB",              "IfcSlab",              "Losas",      "slab", 0.15, 0.00, (0.63, 0.63, 0.65, 0.0)),
     LayerRule(r"^M[-_](?:THIN|VISIBLE|HIDDEN)$",         "IfcBuildingElementProxy", "Geometría CAD preservada", "solid",0.15, 0.03, (0.55, 0.58, 0.62, 0.0)),
     LayerRule(r"^P\d+_",                                 "IfcBuildingElementProxy", "Geometría CAD preservada", "solid",0.15, 0.03, (0.55, 0.58, 0.62, 0.0)),
@@ -931,10 +932,11 @@ def _has_nonzero_source_z(doc) -> bool:
 
 def _storeys_from_source_z_geometry(doc, rules, scale: float) -> list[Storey] | None:
     evidence = []
+    roof_evidence_by_layer = {}
     for entity in doc.modelspace():
         layer = str(entity.dxf.get("layer", ""))
         rule, _, _ = _rule_for_element(layer, None, rules)
-        if rule.ifc_class not in {"IfcBeam", "IfcSlab"}:
+        if rule.ifc_class not in {"IfcBeam", "IfcSlab", "IfcRoof"}:
             continue
         bounds = _source_geometry_z_bounds(
             entity,
@@ -944,7 +946,14 @@ def _storeys_from_source_z_geometry(doc, rules, scale: float) -> list[Storey] | 
             continue
         low, high = bounds
         if abs(low) > 1e-6 or abs(high) > 1e-6:
-            evidence.append((low, high, layer))
+            if rule.ifc_class == "IfcRoof":
+                roof_evidence_by_layer.setdefault(layer, []).append((low, high, layer))
+            else:
+                evidence.append((low, high, layer))
+    evidence.extend(
+        min(layer_evidence, key=lambda item: item[0])
+        for layer_evidence in roof_evidence_by_layer.values()
+    )
     if not evidence:
         return None
 
@@ -2223,6 +2232,44 @@ def _connected_entity_groups(rows: list, max_gap: float) -> list:
     return list(groups.values())
 
 
+def _connected_3dface_groups(entities: list, scale: float) -> list:
+    parents = list(range(len(entities)))
+    edge_owners = {}
+
+    def root(index):
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    for index, entity in enumerate(entities):
+        points = [
+            tuple(
+                round(float(value) * scale, 6)
+                for value in _point_coordinates(entity.dxf.get(f"vtx{vertex}"))
+            )
+            for vertex in range(4)
+        ]
+        if points[-1] == points[-2]:
+            points.pop()
+        for first, second in zip(points, points[1:] + points[:1]):
+            if first == second:
+                continue
+            edge = tuple(sorted((first, second)))
+            owner = edge_owners.get(edge)
+            if owner is None:
+                edge_owners[edge] = index
+                continue
+            first_root, second_root = root(index), root(owner)
+            if first_root != second_root:
+                parents[second_root] = first_root
+
+    groups = {}
+    for index, entity in enumerate(entities):
+        groups.setdefault(root(index), []).append(entity)
+    return list(groups.values())
+
+
 def _window_symbols(msp, scale: float, rules: list) -> list:
     entities_by_layer = {}
     for entity in msp:
@@ -2301,8 +2348,9 @@ def _door_symbol_groups(msp, scale: float, rules: list) -> tuple[list, dict]:
     entities_by_layer = {}
     for entity in msp:
         layer = str(getattr(entity.dxf, "layer", "0"))
+        mixed_layer = _mixed_door_window_layer(layer)
         if (
-            match_rule(layer, rules).ifc_class != "IfcDoor"
+            (not mixed_layer and match_rule(layer, rules).ifc_class != "IfcDoor")
             or entity.dxftype() not in {"LINE", "ARC"}
         ):
             continue
@@ -2326,7 +2374,16 @@ def _door_symbol_groups(msp, scale: float, rules: list) -> tuple[list, dict]:
 
     symbols = []
     for layer, rows in entities_by_layer.items():
-        for members in _connected_entity_groups(rows, DOOR_SYMBOL_GAP_M):
+        groups = _connected_entity_groups(rows, DOOR_SYMBOL_GAP_M)
+        if _mixed_door_window_layer(layer):
+            groups = [
+                members for members in groups
+                if any(row["entity"].dxftype() == "ARC" for row in members)
+            ]
+            entities_by_layer[layer] = [
+                row for members in groups for row in members
+            ]
+        for members in groups:
             lines = [
                 (row["entity"], _line_xy(row["entity"], scale))
                 for row in members if row["entity"].dxftype() == "LINE"
@@ -2775,24 +2832,23 @@ def _inferred_window_panel(verts: list, tris: list) -> tuple | None:
 
 
 def _rectangular_wall_profile(record: MeshRec) -> dict | None:
-    if record.ifc_class != "IfcWall" or len(record.verts) != 8:
+    if record.ifc_class != "IfcWall" or not record.verts:
         return None
-    z_levels = sorted({round(point[2], 6) for point in record.verts})
-    if len(z_levels) != 2 or z_levels[1] - z_levels[0] < 1.5:
+    z_bottom = min(point[2] for point in record.verts)
+    z_top = max(point[2] for point in record.verts)
+    if z_top - z_bottom < 1.5:
         return None
-    bottom = {
-        (round(point[0], 6), round(point[1], 6))
-        for point in record.verts if round(point[2], 6) == z_levels[0]
-    }
-    top = {
-        (round(point[0], 6), round(point[1], 6))
-        for point in record.verts if round(point[2], 6) == z_levels[1]
-    }
-    if len(bottom) != 4 or bottom != top:
+    bottom = _convex_hull_xy([
+        point[:2] for point in record.verts if abs(point[2] - z_bottom) <= 1e-5
+    ])
+    top = _convex_hull_xy([
+        point[:2] for point in record.verts if abs(point[2] - z_top) <= 1e-5
+    ])
+    if len(bottom) != 4 or len(top) != 4 or any(
+        math.dist(bottom[index], top[index]) > 0.005 for index in range(4)
+    ):
         return None
-    footprint = _convex_hull_xy(list(bottom))
-    if len(footprint) != 4:
-        return None
+    footprint = bottom
     edges = [
         (footprint[(index + 1) % 4][0] - footprint[index][0],
          footprint[(index + 1) % 4][1] - footprint[index][1])
@@ -2839,8 +2895,8 @@ def _rectangular_wall_profile(record: MeshRec) -> dict | None:
         ),
         "length": axis_length,
         "thickness": thickness,
-        "z_bottom": z_levels[0],
-        "z_top": z_levels[1],
+        "z_bottom": z_bottom,
+        "z_top": z_top,
     }
 
 
@@ -2899,7 +2955,7 @@ def _opening_cut_plan(
         else max_center_offset
     )
     if not (
-        0.50 <= width <= 3.0
+        0.50 <= width <= MAX_WALL_OPENING_WIDTH_M
         and wall_overlap >= min(0.35, width * 0.15)
         and depth <= max(0.35, wall["thickness"] * 2.5)
         and width >= max(depth, 0.02) * 2.5
@@ -2941,11 +2997,118 @@ def _opening_cut_plan(
     }
 
 
-def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
-    walls = [
-        (record, _rectangular_wall_profile(record))
-        for record in recs if record.category == "Muros"
+def _source_geometry_has_opening(wall: MeshRec, opening: MeshRec) -> bool:
+    if wall.ifc_class != "IfcWall" or not wall.tris or not opening.verts:
+        return False
+    z_bottom = min(point[2] for point in opening.verts)
+    z_top = max(point[2] for point in opening.verts)
+    footprint = _convex_hull_xy([
+        point[:2] for point in opening.verts
+        if abs(point[2] - z_bottom) <= 1e-5
+    ])
+    if len(footprint) != 4 or z_top - z_bottom < 0.6:
+        return False
+    edges = [
+        (
+            footprint[(index + 1) % 4][0] - footprint[index][0],
+            footprint[(index + 1) % 4][1] - footprint[index][1],
+        )
+        for index in range(4)
     ]
+    longest_edge = max(edges, key=lambda edge: math.hypot(*edge))
+    width = math.hypot(*longest_edge)
+    if not 0.5 <= width <= MAX_WALL_OPENING_WIDTH_M:
+        return False
+    unit = (longest_edge[0] / width, longest_edge[1] / width)
+    normal = (-unit[1], unit[0])
+    origin = footprint[0]
+    along = [
+        (point[0] - origin[0]) * unit[0]
+        + (point[1] - origin[1]) * unit[1]
+        for point in footprint
+    ]
+    normal_coordinates = [
+        (point[0] - origin[0]) * normal[0]
+        + (point[1] - origin[1]) * normal[1]
+        for point in footprint
+    ]
+    wall_along = [
+        (point[0] - origin[0]) * unit[0]
+        + (point[1] - origin[1]) * unit[1]
+        for point in wall.verts
+    ]
+    wall_normal = [
+        (point[0] - origin[0]) * normal[0]
+        + (point[1] - origin[1]) * normal[1]
+        for point in wall.verts
+    ]
+    wall_depth = max(wall_normal) - min(wall_normal)
+    if not (
+        0.05 <= wall_depth <= 0.6
+        and max(wall_along) - min(wall_along) >= width * 0.8
+        and abs((min(wall_normal) + max(wall_normal)) / 2
+                - (min(normal_coordinates) + max(normal_coordinates)) / 2) <= 0.3
+        and min(point[2] for point in wall.verts) <= z_bottom + 0.05
+        and max(point[2] for point in wall.verts) >= z_top - 0.05
+    ):
+        return False
+
+    def triangle_contains(point, first, second, third):
+        ab = tuple(second[index] - first[index] for index in range(3))
+        ac = tuple(third[index] - first[index] for index in range(3))
+        ap = tuple(point[index] - first[index] for index in range(3))
+        cross = (
+            ab[1] * ac[2] - ab[2] * ac[1],
+            ab[2] * ac[0] - ab[0] * ac[2],
+            ab[0] * ac[1] - ab[1] * ac[0],
+        )
+        cross_length = math.sqrt(sum(value * value for value in cross))
+        if cross_length < 1e-12 or abs(sum(
+            ap[index] * cross[index] for index in range(3)
+        )) / cross_length > 1e-4:
+            return False
+        dot00 = sum(value * value for value in ab)
+        dot01 = sum(ab[index] * ac[index] for index in range(3))
+        dot11 = sum(value * value for value in ac)
+        dot20 = sum(ap[index] * ab[index] for index in range(3))
+        dot21 = sum(ap[index] * ac[index] for index in range(3))
+        denominator = dot00 * dot11 - dot01 * dot01
+        if abs(denominator) < 1e-12:
+            return False
+        second_weight = (dot11 * dot20 - dot01 * dot21) / denominator
+        third_weight = (dot00 * dot21 - dot01 * dot20) / denominator
+        return (
+            second_weight >= -1e-7
+            and third_weight >= -1e-7
+            and second_weight + third_weight <= 1 + 1e-7
+        )
+
+    face_coordinates = (min(wall_normal), max(wall_normal))
+    for face_coordinate in face_coordinates:
+        for along_fraction in (0.2, 0.5, 0.8):
+            for height_fraction in (0.2, 0.5, 0.8):
+                distance = min(along) + (max(along) - min(along)) * along_fraction
+                point = (
+                    origin[0] + unit[0] * distance + normal[0] * face_coordinate,
+                    origin[1] + unit[1] * distance + normal[1] * face_coordinate,
+                    z_bottom + (z_top - z_bottom) * height_fraction,
+                )
+                if any(
+                    triangle_contains(
+                        point,
+                        wall.verts[first],
+                        wall.verts[second],
+                        wall.verts[third],
+                    )
+                    for first, second, third in wall.tris
+                ):
+                    return False
+    return True
+
+
+def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
+    wall_records = [record for record in recs if record.category == "Muros"]
+    walls = [(record, _rectangular_wall_profile(record)) for record in wall_records]
     walls = [(record, profile) for record, profile in walls if profile is not None]
     openings = [
         record for record in recs
@@ -2958,8 +3121,8 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
     unapplied = []
     review_required = []
     corrected_associations = []
-    excluded_opening_ids = set()
     cut_handles = []
+    source_geometry_cut_handles = []
     for opening in openings:
         same_storey_candidates = []
         nearby_candidates = []
@@ -2994,6 +3157,21 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                 association_status = "ASSUMED_WITHIN_0_60M"
 
         if not candidates:
+            source_wall = next((
+                record for record in wall_records
+                if _source_geometry_has_opening(record, opening)
+            ), None)
+            if source_wall is not None:
+                opening.psets.setdefault("BIMPro_Opening", {}).update({
+                    "WallHandle": source_wall.handle,
+                    "WallCutStatus": "SOURCE_GEOMETRY_ALREADY_OPEN",
+                    "WallAssociationStatus": "SOURCE_GEOMETRY",
+                    "RequiresProfessionalReview": True,
+                })
+                opening.storey = source_wall.storey
+                opening.elev = source_wall.elev
+                source_geometry_cut_handles.append(opening.handle)
+                continue
             x_values = [point[0] for point in opening.verts]
             y_values = [point[1] for point in opening.verts]
             measured_width = max(
@@ -3002,7 +3180,7 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
             ) if x_values and y_values else 0.0
             reason = (
                 "OPENING_WIDTH_OUT_OF_RANGE"
-                if not 0.50 <= measured_width <= 3.0
+                if not 0.50 <= measured_width <= MAX_WALL_OPENING_WIDTH_M
                 else "NO_COMPATIBLE_WALL"
             )
             opening_data = opening.psets.setdefault("BIMPro_Opening", {})
@@ -3014,7 +3192,6 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                 "reason": reason,
                 "width_m": round(measured_width, 3),
             })
-            excluded_opening_ids.add(id(opening))
             continue
 
         candidates.sort(
@@ -3081,7 +3258,6 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                     "name": opening.name,
                     "reason": "OVERLAPPING_OPENINGS",
                 })
-                excluded_opening_ids.add(id(opening))
             continue
 
         pieces = []
@@ -3148,13 +3324,13 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
 
     result = []
     for record in recs:
-        if id(record) in excluded_opening_ids:
-            continue
         result.extend(replacements.get(id(record), [record]))
     if stats is not None:
         stats.setdefault("wall_openings_detected_count", len(openings))
-        stats["wall_openings_cut_count"] = applied_count
-        stats["wall_openings_cut_handles"] = cut_handles
+        stats["wall_openings_cut_count"] = applied_count + len(source_geometry_cut_handles)
+        stats["wall_openings_cut_handles"] = cut_handles + source_geometry_cut_handles
+        stats["wall_openings_source_geometry_cut_count"] = len(source_geometry_cut_handles)
+        stats["wall_openings_source_geometry_cut_handles"] = source_geometry_cut_handles
         stats["wall_openings_unapplied_count"] = len(unapplied)
         stats["wall_openings_review_required_count"] = len(review_required)
         stats["wall_openings_corrected_count"] = len(corrected_associations)
@@ -4841,7 +5017,8 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         return lambda x, y, z: outer(*inner(x, y, z))
 
     def process(e, xf, inherited_layer=None, block_name=None, forced_marker=None,
-                rule_override=None, classification_override=None, geometry_override=None):
+                rule_override=None, classification_override=None, geometry_override=None,
+                source_geometry_bounds_override=None, source_entity_handles=None):
         t = e.dxftype()
         source_layer = getattr(e.dxf, "layer", "0")
         layer = inherited_layer if source_layer == "0" and inherited_layer not in (None, "0") else source_layer
@@ -4907,7 +5084,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             pxx_layer_rules[layer] = rule
             return
         layer_level_number = _layer_level_number(layer)
-        source_z_bounds = _source_geometry_z_bounds(
+        source_z_bounds = source_geometry_bounds_override or _source_geometry_z_bounds(
             e, xf, 0.01 / max(scale, 1e-12),
         )
         furniture_match = _furniture_catalog_match(block_name) if block_name else None
@@ -5027,6 +5204,10 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             "Conversor": APP_NAME + " " + APP_VERSION,
             "LevelAssignment": level_assignment,
         }
+        if source_entity_handles:
+            source_pset["SourceEntityHandles"] = ",".join(source_entity_handles)
+            source_pset["SourceEntityCount"] = len(source_entity_handles)
+            source_pset["DXFEntity"] = "3DFACE_GROUP"
         if source_z_bounds is not None:
             source_pset["SourceZMin_m"] = round(source_z_bounds[0], 4)
             source_pset["SourceZMax_m"] = round(source_z_bounds[1], 4)
@@ -5216,10 +5397,63 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                 "RequiresProfessionalReview": True,
             })
 
+    grouped_face_handles = set()
+    face_entities_by_layer = {}
+    for entity in msp:
+        if entity.dxftype() != "3DFACE":
+            continue
+        layer = str(getattr(entity.dxf, "layer", "0"))
+        rule, classification_status, _ = _rule_for_element(layer, None, rules)
+        if not rule.ifc_class or rule.kind == "ignore" or classification_status in {
+            "AMBIGUOUS", "UNCLASSIFIED",
+        }:
+            continue
+        face_entities_by_layer.setdefault((layer, rule.ifc_class), []).append(entity)
+
+    transform = lambda x, y, z: (x * scale, y * scale, z * scale)
+    for (layer, _), entities in face_entities_by_layer.items():
+        rule = match_rule(layer, rules)
+        for group in _connected_3dface_groups(entities, scale):
+            if len(group) < 2:
+                continue
+            vertices = []
+            triangles = []
+            for entity in group:
+                face_vertices, face_triangles = geometry_of(entity, rule, transform)
+                offset = len(vertices)
+                vertices.extend(face_vertices)
+                triangles.extend(
+                    (first + offset, second + offset, third + offset)
+                    for first, second, third in face_triangles
+                )
+            if not triangles:
+                continue
+            bounds = [
+                _source_geometry_z_bounds(entity, transform)
+                for entity in group
+            ]
+            valid_bounds = [item for item in bounds if item is not None]
+            source_z_bounds = (
+                min(item[0] for item in valid_bounds),
+                max(item[1] for item in valid_bounds),
+            ) if valid_bounds else None
+            first_record_index = len(recs)
+            source_handles = [
+                str(getattr(entity.dxf, "handle", "")) for entity in group
+            ]
+            process(
+                group[0],
+                transform,
+                geometry_override=(vertices, triangles),
+                source_geometry_bounds_override=source_z_bounds,
+                source_entity_handles=source_handles,
+            )
+            if len(recs) > first_record_index:
+                grouped_face_handles.update(source_handles)
+
     for ent in msp:
-        if str(getattr(ent.dxf, "handle", "")) in (
-            window_source_handles | door_source_handles | wall_line_handles
-        ):
+        handle = str(getattr(ent.dxf, "handle", ""))
+        if handle in grouped_face_handles | window_source_handles | door_source_handles | wall_line_handles:
             continue
         process(ent, lambda x, y, z: (x * scale, y * scale, z * scale))
     recs.extend(_make_pxx_proxy_records(
@@ -5325,6 +5559,11 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             == "INFERRED_FROM_2D_SYMBOL"
         ]
         stats["inferred_window_symbol_count"] = len(inferred_windows)
+        stats["inferred_window_cut_count"] = sum(
+            record.psets.get("BIMPro_Opening", {}).get("WallCutStatus")
+            in {"SEGMENTED", "SOURCE_GEOMETRY_ALREADY_OPEN"}
+            for record in inferred_windows
+        )
         stats["inferred_window_source_entity_count"] = sum(
             len(record.psets["BIMPro_Window"].get("SourceEntityHandles", "").split(","))
             if record.psets["BIMPro_Window"].get("SourceEntityHandles")
@@ -6228,14 +6467,14 @@ canvas{display:block;touch-action:none}
 <script>
 const GEO=__GEO__, META=__META__;
 const T=THREE,R=new T.WebGLRenderer({antialias:true,alpha:true});
-R.setPixelRatio(Math.min(devicePixelRatio,2));R.setSize(innerWidth,innerHeight);
+R.setPixelRatio(Math.min(devicePixelRatio,1.5));R.setSize(innerWidth,innerHeight);
 R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;
 R.outputEncoding=T.sRGBEncoding;R.toneMapping=T.ACESFilmicToneMapping;R.toneMappingExposure=1.05;
 document.body.appendChild(R.domElement);
 const S=new T.Scene(),cam=new T.PerspectiveCamera(42,innerWidth/innerHeight,0.05,500);
 const hemi=new T.HemisphereLight(0xbfd4e6,0x3a3f36,0.5);S.add(hemi);
 const sun=new T.DirectionalLight(0xfff2e0,1.35);sun.castShadow=true;
-sun.shadow.mapSize.set(2048,2048);sun.shadow.bias=-0.0005;sun.shadow.normalBias=0.02;
+sun.shadow.mapSize.set(1024,1024);sun.shadow.bias=-0.0005;sun.shadow.normalBias=0.02;
 Object.assign(sun.shadow.camera,{left:-16,right:16,top:16,bottom:-16,near:1,far:80});
 S.add(sun);S.add(sun.target);
 /* planos de corte: horizontal + caja XYZ */
@@ -6256,16 +6495,21 @@ for(const e of GEO){const[cat,lv,nm,cl,c,q,guid,isSpace]=e;
   if(i%3===1){minY=Math.min(minY,pos[i]);maxY=Math.max(maxY,pos[i]);}
   if(i%3===2){minZ=Math.min(minZ,pos[i]);maxZ=Math.max(maxZ,pos[i]);}}
  const g=new T.BufferGeometry();g.setAttribute("position",new T.BufferAttribute(pos,3));g.computeVertexNormals();
- const gl=cat==="Ventanas"||isSpace;
+ const transparent=c[3]>0,gl=cat==="Ventanas"||isSpace;
  const m=new T.Mesh(g,new T.MeshStandardMaterial({color:new T.Color(c[0],c[1],c[2]),
-  transparent:c[3]>0,opacity:c[3]>0?Math.max(0.08,1-c[3]*0.92):1,
-  roughness:gl?0.15:0.9,metalness:0.02,side:T.DoubleSide,clipShadows:true}));
- m.castShadow=m.receiveShadow=true;m.userData={cat,lv,nm,cl,guid,isSpace};
+  transparent,opacity:transparent?Math.max(0.08,1-c[3]*0.92):1,
+  roughness:gl?0.15:0.82,metalness:0.02,side:T.DoubleSide,clipShadows:true}));
+ m.castShadow=m.receiveShadow=!transparent&&!isSpace;m.userData={cat,lv,nm,cl,guid,isSpace};
  G.add(m);meshes.push(m);
  (byCat[cat]=byCat[cat]||[]).push(m);
  (byStorey[lv]=byStorey[lv]||[]).push(m);}
 /* centrado dinámico del modelo */
 const cxM=(minX+maxX)/2,cyM=-(minZ+maxZ)/2,centerY=(minY+maxY)/2;
+const lightRadius=Math.max(maxX-minX,maxY-minY,maxZ-minZ,8);
+sun.target.position.set(0,centerY,0);
+Object.assign(sun.shadow.camera,{left:-lightRadius,right:lightRadius,
+ top:lightRadius,bottom:-lightRadius,near:0.1,far:lightRadius*3});
+sun.shadow.camera.updateProjectionMatrix();
 G.position.set(-cxM,0,cyM);
 G.updateMatrixWorld(true);
 cam.position.set(maxX-minX+6,maxY*1.1+3,(maxZ-minZ)/2+(maxX-minX)+8);
@@ -6288,7 +6532,7 @@ $("facadeReset").addEventListener("click",()=>{$("facadeColor").value="#ffffff";
 /* ── sol dinámico ── */
 function setSun(h){const t=(h-6)/12*Math.PI;const el=Math.sin(t);
  const az=(h-12)/12*Math.PI;
- sun.position.set(Math.cos(az)*18,Math.max(2,el*20),Math.sin(az)*12);
+ sun.position.set(Math.cos(az)*lightRadius,centerY+Math.max(2,el*lightRadius),Math.sin(az)*lightRadius);
  const day=Math.max(0,el);
  sun.intensity=0.12+day*1.5;
  sun.color.setHSL(0.1,0.5,0.5+day*0.5);
