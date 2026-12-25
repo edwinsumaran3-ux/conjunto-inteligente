@@ -35,6 +35,7 @@ from dxf_to_bim_pro import (
     _gable_roof_mesh,
     _floor_markers,
     _rule_for_element,
+    match_rule,
     _storeys_from_level_layers,
     _storeys_from_source_z_geometry,
     _space_camera_views,
@@ -420,11 +421,11 @@ class DxfToBimProTests(unittest.TestCase):
         modelspace = document.modelspace()
         modelspace.add_lwpolyline(
             [(0, 0), (2, 0), (2, 2)],
-            dxfattribs={"layer": "P01_NEGRO"},
+            dxfattribs={"layer": "P04_NEGRO"},
         )
         modelspace.add_lwpolyline(
             [(10, 10), (12, 10)],
-            dxfattribs={"layer": "P01_NEGRO"},
+            dxfattribs={"layer": "P04_NEGRO"},
         )
 
         storeys = storeys_from_dxf(document, default_storeys())
@@ -450,6 +451,70 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(len(model.by_type("IfcIndexedPolyCurve")), 1)
         polycurve = model.by_type("IfcIndexedPolyCurve")[0]
         self.assertEqual(len(polycurve.Segments), 3)
+
+    def test_pxx_architecture_plan_creates_3d_walls_and_roof(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        for layer in ("P01_NEGRO", "P02_NEGRO"):
+            modelspace.add_lwpolyline(
+                [(0, 0), (5, 0)],
+                dxfattribs={"layer": layer},
+            )
+            modelspace.add_lwpolyline(
+                [(0, 0.12), (5, 0.12)],
+                dxfattribs={"layer": layer},
+            )
+        for start, end in (
+            ((0, 0), (5, 0)),
+            ((5, 0), (5, 4)),
+            ((5, 4), (0, 4)),
+            ((0, 4), (0, 0)),
+        ):
+            modelspace.add_lwpolyline(
+                [start, end],
+                dxfattribs={"layer": "P03_NEGRO"},
+            )
+
+        storeys = storeys_from_dxf(document, default_storeys())
+        records = extract_meshes(
+            document, DEFAULT_RULES, storeys, unit_override="m",
+            roof_configuration="none",
+        )
+        walls = [record for record in records if record.ifc_class == "IfcWall"]
+        roofs = [record for record in records if record.ifc_class == "IfcSlab"]
+
+        self.assertEqual(
+            [(storey.name, storey.elev) for storey in storeys],
+            [
+                ("Planta Baja", 0.0),
+                ("Planta Alta", 2.7),
+                ("Azotea", 5.2),
+            ],
+        )
+        self.assertEqual(len(walls), 2)
+        self.assertEqual(
+            {wall.storey for wall in walls},
+            {"Planta Baja", "Planta Alta"},
+        )
+        self.assertEqual(len(roofs), 1)
+        self.assertEqual(roofs[0].storey, "Azotea")
+        self.assertEqual(
+            sorted(
+                round(max(point[2] for point in wall.verts) - wall.elev, 2)
+                for wall in walls
+            ),
+            [2.5, 2.7],
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "pxx-3d-house.ifc"
+            build_ifc(records, storeys, "Pxx 3D house", "Test", "Test", str(output), twin=False)
+            model = ifcopenshell.open(str(output))
+
+        self.assertEqual(len(model.by_type("IfcWall")), 2)
+        self.assertEqual(len(model.by_type("IfcSlab")), 1)
+        self.assertEqual(len(model.by_type("IfcBuildingStorey")), 3)
 
     def test_no_level_evidence_uses_one_storey_instead_of_default_three(self):
         document = ezdxf.new("R2018", setup=True)
@@ -747,6 +812,174 @@ class DxfToBimProTests(unittest.TestCase):
             == "SOURCE_GEOMETRY_ALREADY_OPEN"
             for record in records
         ))
+
+    def test_polyface_preserves_source_faces_and_negative_elevations(self):
+        document = ezdxf.new("R12")
+        polyface = document.modelspace().add_polyface(
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        points = [
+            (0, 0, -2), (2, 0, -2), (2, 1, -2), (0, 1, -2),
+            (0, 0, 0), (2, 0, 0), (2, 1, 0), (0, 1, 0),
+        ]
+        face_indices = [
+            (0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+            (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+        ]
+        polyface.append_faces([
+            [points[index] for index in face]
+            for face in face_indices
+        ])
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), unit_override="m",
+        )
+        wall = next(record for record in records if record.ifc_class == "IfcWall")
+
+        self.assertEqual(len(wall.verts), 8)
+        self.assertEqual(len(wall.tris), 12)
+        self.assertEqual(min(point[2] for point in wall.verts), -2.0)
+        self.assertEqual(max(point[2] for point in wall.verts), 0.0)
+        self.assertEqual(
+            wall.psets["BIMPro_Source"]["GeometryStatus"],
+            "SOURCE_POLYFACE_MESH",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "polyface-r12.ifc"
+            build_ifc(
+                records, default_storeys(), "Polyface R12", "Test", "Test",
+                str(output), twin=False,
+            )
+            model = ifcopenshell.open(str(output))
+            logger = json_logger()
+            validate(str(output), logger, express_rules=True)
+        self.assertEqual(logger.statements, [])
+        self.assertEqual(len(model.by_type("IfcWall")), 1)
+
+    def test_legacy_polygon_mesh_and_closed_3d_polyline_keep_source_surfaces(self):
+        document = ezdxf.new("R12")
+        modelspace = document.modelspace()
+        polygon_mesh = modelspace.add_polymesh(
+            (2, 2), dxfattribs={"layer": "A-MUROS"},
+        )
+        for position, point in (
+            ((0, 0), (0, 0, -2)),
+            ((0, 1), (2, 0, -2)),
+            ((1, 0), (0, 1, -2)),
+            ((1, 1), (2, 1, -2)),
+        ):
+            polygon_mesh.set_mesh_vertex(position, point)
+        closed_polyline = modelspace.add_polyline3d(
+            [(3, 0, -2), (5, 0, -2), (5, 1, -2), (3, 1, -2)],
+            close=True,
+            dxfattribs={"layer": "A-MUROS"},
+        )
+        rule = match_rule("A-MUROS", DEFAULT_RULES)
+        identity = lambda x, y, z: (x, y, z)
+
+        mesh_vertices, mesh_triangles = geometry_of(polygon_mesh, rule, identity)
+        loop_vertices, loop_triangles = geometry_of(closed_polyline, rule, identity)
+
+        self.assertEqual(len(mesh_vertices), 4)
+        self.assertEqual(len(mesh_triangles), 2)
+        self.assertTrue(all(point[2] == -2 for point in mesh_vertices))
+        self.assertEqual(len(loop_vertices), 4)
+        self.assertEqual(len(loop_triangles), 2)
+        self.assertTrue(all(point[2] == -2 for point in loop_vertices))
+
+    def test_3d_polyline_sweeps_beam_in_source_space_and_classifies_foundation(self):
+        document = ezdxf.new("R12")
+        document.modelspace().add_polyline3d(
+            [(100, 200, -3), (104, 200, -2)],
+            dxfattribs={"layer": "VIGA DE CIMENTACIÓN"},
+        )
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), unit_override="m",
+        )
+        beam = next(record for record in records if record.ifc_class == "IfcBeam")
+
+        self.assertEqual(beam.category, "Vigas de cimentación")
+        self.assertLess(min(point[0] for point in beam.verts), 100.0)
+        self.assertGreater(max(point[0] for point in beam.verts), 104.0)
+        self.assertLess(min(point[2] for point in beam.verts), -3.0)
+        self.assertGreater(max(point[2] for point in beam.verts), -2.0)
+        self.assertEqual(
+            beam.psets["BIMPro_Source"]["GeometryStatus"],
+            "INFERRED_3D_POLYLINE_SWEEP_REQUIRES_REVIEW",
+        )
+        self.assertEqual(
+            match_rule("ZAPATAS", DEFAULT_RULES).ifc_class,
+            "IfcFooting",
+        )
+
+    def test_r12_polylines_infer_openings_and_unrecognized_door_lines_are_excluded(self):
+        document = ezdxf.new("R12")
+        modelspace = document.modelspace()
+        modelspace.add_line((0, 0), (5, 0), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((0, 0.12), (5, 0.12), dxfattribs={"layer": "A-MUROS"})
+        window_outline = modelspace.add_polyline2d(
+            [(2, 0), (3, 0), (3, 0.08), (2, 0.08)],
+            close=True,
+            dxfattribs={"layer": "A-VENTANAS"},
+        )
+        door_outline = modelspace.add_polyline2d(
+            [(3.5, 0), (4.4, 0), (4.4, 0.08), (3.5, 0.08)],
+            close=True,
+            dxfattribs={"layer": "A-PUERTAS"},
+        )
+        stray_door_line = modelspace.add_line(
+            (7, 0), (7.9, 0), dxfattribs={"layer": "A-PUERTA-UNKNOWN"},
+        )
+        stats = {}
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), unit_override="m",
+            stats=stats,
+        )
+
+        windows = [record for record in records if record.ifc_class == "IfcWindow"]
+        doors = [record for record in records if record.ifc_class == "IfcDoor"]
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(len(doors), 1)
+        self.assertEqual(stats["wall_openings_cut_count"], 2)
+        self.assertNotIn(str(stray_door_line.dxf.handle), {
+            record.handle for record in records
+        })
+        self.assertIn(
+            "UNRECOGNIZED_2D_DOOR_WINDOW_SYMBOL",
+            stats["excluded_entity_reason_counts"],
+        )
+        self.assertIn(
+            str(window_outline.dxf.handle),
+            windows[0].psets["BIMPro_Window"]["SourceEntityHandles"],
+        )
+        self.assertIn(
+            str(door_outline.dxf.handle),
+            doors[0].psets["BIMPro_Opening"]["SourceEntityHandles"],
+        )
+
+    def test_viewer_recenters_large_dxf_coordinates_without_clipping(self):
+        document = ezdxf.new("R2018", setup=True)
+        document.units = ezdxf.units.M
+        modelspace = document.modelspace()
+        modelspace.add_line((1000, 200), (1100, 200), dxfattribs={"layer": "A-MUROS"})
+        modelspace.add_line((1000, 200.12), (1100, 200.12), dxfattribs={"layer": "A-MUROS"})
+        storeys = default_storeys()
+        records = extract_meshes(document, DEFAULT_RULES, storeys)
+
+        geometry, metadata = build_viewer_payload(records, storeys, [], "Large coordinates")
+        encoded = base64.b64decode(geometry[0][5])
+        quantized = struct.unpack("<" + "h" * (len(encoded) // 2), encoded)
+        decoded_x = [
+            quantized[index] / metadata["coordinate_scale"]
+            for index in range(0, len(quantized), 3)
+        ]
+
+        self.assertAlmostEqual(metadata["coordinate_origin"][0], 1050.0)
+        self.assertLess(metadata["coordinate_scale"], 1000.0)
+        self.assertAlmostEqual(max(decoded_x) - min(decoded_x), 100.0, places=2)
+        self.assertLessEqual(max(abs(value) for value in quantized), 32767)
 
     def test_explicit_metre_override_takes_precedence_over_dxf_header(self):
         document = ezdxf.new("R2018", setup=True)

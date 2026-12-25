@@ -8,6 +8,30 @@ from sanitation_assessment import build_sanitation_assessment
 
 
 class DxfPreflightTests(unittest.TestCase):
+    def test_distinguishes_r12_3d_polylines_and_polyfaces_in_preflight(self):
+        document = ezdxf.new("R12")
+        modelspace = document.modelspace()
+        modelspace.add_polyline3d(
+            [(0, 0, -1), (2, 0, 0)],
+            dxfattribs={"layer": "VIGAS"},
+        )
+        polyface = modelspace.add_polyface(dxfattribs={"layer": "MUROS"})
+        polyface.append_face([
+            (0, 0, 0), (2, 0, 0), (2, 1, 1), (0, 1, 1),
+        ])
+
+        report = analyze_dxf_document(document, "r12.dxf", b"fixture")
+
+        self.assertEqual(
+            report["geometry_analysis"]["polyline_subtypes"],
+            {"2d": 0, "3d": 1, "polyface": 1, "polygon_mesh": 0},
+        )
+        self.assertEqual(
+            report["geometry_analysis"]["polyline_subtypes_by_layer"],
+            {"MUROS": {"polyface": 1}, "VIGAS": {"3d": 1}},
+        )
+        self.assertEqual(report["geometry_analysis"]["open_polyline_count"], 1)
+
     def test_flags_a_dimension_conflicting_with_declared_millimetres(self):
         document = ezdxf.new("R2018", setup=True)
         document.units = ezdxf.units.MM
