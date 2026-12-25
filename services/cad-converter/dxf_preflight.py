@@ -446,10 +446,21 @@ def analyze_dxf_document(
     ambiguous_entities = []
     duplicate_groups: dict[tuple[Any, ...], list[str]] = defaultdict(list)
     open_polylines = []
+    polyline_subtypes: Counter[str] = Counter()
+    polyline_subtypes_by_layer: dict[str, Counter[str]] = defaultdict(Counter)
     nested_insert_count = 0
     non_unit_insert_scales = []
     for entity in entities:
         layer = str(getattr(entity.dxf, "layer", "0"))
+        if entity.dxftype() == "POLYLINE":
+            subtype = (
+                "polyface" if bool(getattr(entity, "is_poly_face_mesh", False))
+                else "polygon_mesh" if bool(getattr(entity, "is_polygon_mesh", False))
+                else "3d" if bool(getattr(entity, "is_3d_polyline", False))
+                else "2d"
+            )
+            polyline_subtypes[subtype] += 1
+            polyline_subtypes_by_layer[layer][subtype] += 1
         if layer in ambiguous_layers:
             block_name = _entity_block_name(entity)
             block_hits = _semantic_hits(block_name or "")
@@ -466,7 +477,12 @@ def analyze_dxf_document(
             duplicate_groups[signature].append(str(getattr(entity.dxf, "handle", "")))
         if entity.dxftype() == "LWPOLYLINE" and not entity.closed:
             open_polylines.append(str(getattr(entity.dxf, "handle", "")))
-        elif entity.dxftype() == "POLYLINE" and not entity.is_closed:
+        elif (
+            entity.dxftype() == "POLYLINE"
+            and not entity.is_closed
+            and not bool(getattr(entity, "is_poly_face_mesh", False))
+            and not bool(getattr(entity, "is_polygon_mesh", False))
+        ):
             open_polylines.append(str(getattr(entity.dxf, "handle", "")))
         if entity.dxftype() == "INSERT":
             scales = tuple(float(getattr(entity.dxf, axis, 1.0)) for axis in ("xscale", "yscale", "zscale"))
@@ -531,6 +547,15 @@ def analyze_dxf_document(
         },
         "geometry_analysis": {
             "entity_types": dict(Counter(entity.dxftype() for entity in entities).most_common()),
+            "polyline_subtypes": {
+                subtype: polyline_subtypes.get(subtype, 0)
+                for subtype in ("2d", "3d", "polyface", "polygon_mesh")
+            },
+            "polyline_subtypes_by_layer": {
+                layer[:160]: dict(counts)
+                for layer, counts in sorted(polyline_subtypes_by_layer.items())[:_MAX_DETAIL_ROWS]
+            },
+            "polyline_subtypes_by_layer_truncated": len(polyline_subtypes_by_layer) > _MAX_DETAIL_ROWS,
             "open_polyline_count": len(open_polylines),
             "open_polyline_handles": open_polylines[:_MAX_DETAIL_ROWS],
             "open_polyline_handles_truncated": len(open_polylines) > _MAX_DETAIL_ROWS,

@@ -51,6 +51,14 @@ WINDOW_SYMBOL_MAX_WIDTH_M = 1.5
 WINDOW_SYMBOL_MAX_DEPTH_M = 0.20
 SOURCE_Z_LEVEL_TOLERANCE_M = 0.50
 PXX_LAYER_PATTERN = re.compile(r"^P\d+_", re.IGNORECASE)
+PXX_WALL_LAYERS = {"P01_NEGRO", "P02_NEGRO"}
+PXX_ROOF_LAYER = "P03_NEGRO"
+PXX_ARCHITECTURE_LAYERS = PXX_WALL_LAYERS | {PXX_ROOF_LAYER}
+PXX_ARCHITECTURE_PREFIXES = ("P01_", "P02_", "P03_")
+PXX_STOREY_BY_LAYER = {
+    "P01_NEGRO": "Planta Baja",
+    "P02_NEGRO": "Planta Alta",
+}
 DOOR_SYMBOL_GAP_M = 0.10
 DOOR_SYMBOL_MIN_WIDTH_M = 0.60
 DOOR_SYMBOL_MAX_WIDTH_M = 2.40
@@ -155,8 +163,9 @@ DEFAULT_RULES = [
     LayerRule(r"(?:^|[-_ ])(?:MUROS?|PARED|WALL)(?:$|[-_ ])", "IfcWall",       "Muros",      "wall", 2.70, 0.12, (1.0, 1.0, 1.0, 0.0)),
     LayerRule(r"VENTANA|WINDOW|VIDRIO|GLASS",            "IfcWindow",            "Ventanas",   "solid",1.40, 0.06, (0.55, 0.75, 0.85, 0.75)),
     LayerRule(r"PUERTA|DOOR|PORTON",                     "IfcDoor",              "Puertas",    "solid",2.10, 0.08, (0.46, 0.33, 0.21, 0.0)),
+    LayerRule(r"(?:VIGA|BEAM|TRABE).*(?:CIMENTACI[ÓO]N|FUNDACI[ÓO]N)|(?:CIMENTACI[ÓO]N|FUNDACI[ÓO]N).*(?:VIGA|BEAM|TRABE)", "IfcBeam", "Vigas de cimentación", "solid",0.50, 0.20, (0.50, 0.50, 0.54, 0.0)),
     LayerRule(r"(?:^|[-_])STR[-_]COL(?:$|[-_])",         "IfcColumn",            "Columnas",   "solid",2.70, 0.30, (0.55, 0.55, 0.58, 0.0)),
-    LayerRule(r"(?:^|[-_])STR[-_]FOOT(?:ING)?(?:$|[-_])|ZAPATAS?|CIMENTACION(?:ES)?|FOUNDATIONS?", "IfcFooting", "Cimentaciones", "solid",0.05, 0.05, (0.46, 0.62, 0.48, 0.0)),
+    LayerRule(r"(?:^|[-_])STR[-_]FOOT(?:ING)?(?:$|[-_])|ZAPATAS?|CIMENTACI[ÓO]N(?:ES)?|FOUNDATIONS?", "IfcFooting", "Cimentaciones", "solid",0.05, 0.05, (0.46, 0.62, 0.48, 0.0)),
     LayerRule(r"COLUM|COLUMN|PILAR",                     "IfcColumn",            "Columnas",   "solid",2.70, 0.30, (0.55, 0.55, 0.58, 0.0)),
     LayerRule(r"VIGA|BEAM",                              "IfcBeam",              "Vigas",      "solid",0.50, 0.20, (0.50, 0.50, 0.54, 0.0)),
     LayerRule(r"ESCALERA|STAIR|RAMP",                    "IfcStair",             "Escaleras",  "solid",2.70, 0.00, (0.58, 0.56, 0.52, 0.0)),
@@ -553,8 +562,62 @@ def _storeys_from_floor_texts(doc) -> list[Storey] | None:
     return None
 
 
+def _storeys_from_pxx_plan_sheets(doc) -> list[Storey] | None:
+    layers = {
+        str(entity.dxf.get("layer", ""))
+        for entity in doc.modelspace()
+    }
+    if not PXX_ARCHITECTURE_LAYERS <= layers:
+        return None
+    return [
+        Storey(
+            "Planta Baja", 0.0, 2.7,
+            "PXX_PLAN_SHEET_ASSUMPTION",
+            "PXX_PLAN_SHEET_ASSUMPTION",
+        ),
+        Storey(
+            "Planta Alta", 2.7, 5.2,
+            "PXX_PLAN_SHEET_ASSUMPTION",
+            "PXX_PLAN_SHEET_ASSUMPTION",
+        ),
+        Storey(
+            "Azotea", 5.2, 8.4,
+            "PXX_PLAN_SHEET_ASSUMPTION",
+            "NOT_APPLICABLE",
+        ),
+    ]
+
+
+def _pxx_sheet_origins(doc) -> dict[str, tuple[float, float]]:
+    origins = {}
+    for entity in doc.modelspace():
+        layer = str(getattr(entity.dxf, "layer", ""))
+        if layer not in PXX_ARCHITECTURE_LAYERS or entity.dxftype() != "LWPOLYLINE":
+            continue
+        with entity.points() as point_iterator:
+            points = [
+                (float(point[0]), float(point[1]))
+                for point in point_iterator
+            ]
+        if not points:
+            continue
+        origin = origins.setdefault(
+            layer,
+            (min(point[0] for point in points), min(point[1] for point in points)),
+        )
+        origins[layer] = (
+            min(origin[0], min(point[0] for point in points)),
+            min(origin[1], min(point[1] for point in points)),
+        )
+    return origins
+
+
 def storeys_from_dxf(doc, fallback: list[Storey] | None = None) -> list[Storey]:
-    discovered = _storeys_from_level_layers(doc) or _storeys_from_floor_texts(doc)
+    discovered = (
+        _storeys_from_pxx_plan_sheets(doc)
+        or _storeys_from_level_layers(doc)
+        or _storeys_from_floor_texts(doc)
+    )
     if discovered:
         return discovered
     if fallback and len(fallback) == 1:
@@ -595,6 +658,15 @@ def _mixed_door_window_layer(layer: str) -> bool:
     has_door = any(token in normalized for token in ("PUERTA", "DOOR", "PORTON"))
     has_window = any(token in normalized for token in ("VENTANA", "WINDOW", "VIDRIO", "GLASS"))
     return has_door and has_window
+
+
+def _opening_class_from_name(name: str | None) -> str | None:
+    normalized = _normalized_semantics(name or "")
+    has_door = any(token in normalized for token in ("PUERTA", "DOOR", "PORTON"))
+    has_window = any(token in normalized for token in ("VENTANA", "WINDOW", "VIDRIO", "GLASS"))
+    if has_door == has_window:
+        return None
+    return "IfcDoor" if has_door else "IfcWindow"
 
 
 def _rule_for_ifc_class(ifc_class: str, rules: list) -> LayerRule:
@@ -642,11 +714,8 @@ def _rule_for_element(
             f"BLOCK_NAME:{block_name}; MEP_DISCIPLINE:{block_mep_rule.mep_discipline}",
         )
     if _mixed_door_window_layer(layer):
-        normalized_block = _normalized_semantics(block_name or "")
-        has_door = any(token in normalized_block for token in ("PUERTA", "DOOR", "PORTON"))
-        has_window = any(token in normalized_block for token in ("VENTANA", "WINDOW", "VIDRIO", "GLASS"))
-        if has_door != has_window:
-            ifc_class = "IfcDoor" if has_door else "IfcWindow"
+        ifc_class = _opening_class_from_name(block_name)
+        if ifc_class:
             evidence = f"BLOCK_NAME:{block_name}"
             return _rule_for_ifc_class(ifc_class, rules), "INFERRED_REQUIRES_REVIEW", evidence
         if mixed_geometry_evidence:
@@ -864,8 +933,27 @@ def planar_loops(e, curve_tolerance: float = 0.01) -> list:
                     pts += [(ax, ay, z) for ax, ay in arc_midpoints(x, y, raw[j][0], raw[j][1], b)]
             return [(pts, bool(e.closed))]
         if t == "POLYLINE":
-            pts = [(v.dxf.location.x, v.dxf.location.y, v.dxf.location.z) for v in e.vertices]
-            return [(pts, bool(getattr(e, "closed", False)))]
+            if any(bool(getattr(e, flag, False)) for flag in (
+                "is_3d_polyline", "is_poly_face_mesh", "is_polygon_mesh",
+            )):
+                return []
+            vertices = list(e.vertices)
+            closed = bool(getattr(e, "is_closed", getattr(e, "closed", False)))
+            pts = []
+            for index, vertex in enumerate(vertices):
+                point = vertex.dxf.location
+                pts.append((point.x, point.y, point.z))
+                bulge = float(vertex.dxf.get("bulge", 0.0) or 0.0)
+                if bulge and (index < len(vertices) - 1 or closed):
+                    next_index = (index + 1) % len(vertices)
+                    next_point = vertices[next_index].dxf.location
+                    pts.extend(
+                        (arc_x, arc_y, point.z)
+                        for arc_x, arc_y in arc_midpoints(
+                            point.x, point.y, next_point.x, next_point.y, bulge,
+                        )
+                    )
+            return [(pts, closed)]
         if t == "CIRCLE":
             c, r = e.dxf.center, e.dxf.radius
             return [([(c.x + r*math.cos(2*math.pi*k/40),
@@ -904,6 +992,16 @@ def _source_geometry_z_bounds(e, xf, curve_tolerance: float = 0.01) -> tuple[flo
         points = [_point_coordinates(getattr(e, f"vtx{index}")) for index in range(4)]
     elif entity_type == "MESH":
         points = [_point_coordinates(point) for point in e.vertices]
+    elif entity_type == "POLYLINE":
+        vertices = (
+            e.indexed_faces()[0]
+            if bool(getattr(e, "is_poly_face_mesh", False))
+            else e.vertices
+        )
+        points = [
+            _point_coordinates(vertex.dxf.location)
+            for vertex in vertices
+        ]
     else:
         points = [
             point
@@ -1026,6 +1124,152 @@ def _point_coordinates(point) -> tuple[float, float, float]:
     return values[0], values[1], values[2] if len(values) > 2 else 0.0
 
 
+def _face_triangles(indices, vertices: list) -> list[tuple[int, int, int]]:
+    face = list(indices)
+    if len(face) > 1 and face[0] == face[-1]:
+        face.pop()
+    if len(face) < 3 or any(index < 0 or index >= len(vertices) for index in face):
+        return []
+    if len(face) == 3:
+        triangles = [(face[0], face[1], face[2])]
+    elif len(face) == 4:
+        first_diagonal = math.dist(vertices[face[0]], vertices[face[2]])
+        second_diagonal = math.dist(vertices[face[1]], vertices[face[3]])
+        if first_diagonal <= second_diagonal:
+            triangles = [
+                (face[0], face[1], face[2]),
+                (face[0], face[2], face[3]),
+            ]
+        else:
+            triangles = [
+                (face[0], face[1], face[3]),
+                (face[1], face[2], face[3]),
+            ]
+    else:
+        face_vertices = [vertices[index] for index in face]
+        _, local_triangles = _planar_polyline_surface(face_vertices)
+        triangles = (
+            [tuple(face[index] for index in triangle) for triangle in local_triangles]
+            if local_triangles else [
+                (face[0], face[index], face[index + 1])
+                for index in range(1, len(face) - 1)
+            ]
+        )
+    return [
+        triangle for triangle in triangles
+        if len(set(triangle)) == 3
+        and math.dist(vertices[triangle[0]], vertices[triangle[1]]) > 1e-9
+        and math.dist(vertices[triangle[1]], vertices[triangle[2]]) > 1e-9
+        and math.dist(vertices[triangle[2]], vertices[triangle[0]]) > 1e-9
+    ]
+
+
+def _planar_polyline_surface(vertices: list) -> tuple[list, list]:
+    points = list(vertices)
+    if len(points) > 1 and math.dist(points[0], points[-1]) <= 1e-9:
+        points.pop()
+    if len(points) < 3:
+        return [], []
+
+    normal = [0.0, 0.0, 0.0]
+    for index, point in enumerate(points):
+        following = points[(index + 1) % len(points)]
+        normal[0] += (point[1] - following[1]) * (point[2] + following[2])
+        normal[1] += (point[2] - following[2]) * (point[0] + following[0])
+        normal[2] += (point[0] - following[0]) * (point[1] + following[1])
+    magnitude = math.sqrt(sum(component * component for component in normal))
+    if magnitude <= 1e-12:
+        return [], []
+    unit_normal = tuple(component / magnitude for component in normal)
+    origin = points[0]
+    if any(
+        abs(sum((point[axis] - origin[axis]) * unit_normal[axis] for axis in range(3))) > 1e-5
+        for point in points[1:]
+    ):
+        return [], []
+
+    projection_axis = max(range(3), key=lambda axis: abs(unit_normal[axis]))
+    projected = [
+        tuple(point[axis] for axis in range(3) if axis != projection_axis)
+        for point in points
+    ]
+    return points, triangulate(projected)
+
+
+def _sweep_polyline_path(points: list, rule) -> tuple[list, list]:
+    if rule is None:
+        return [], []
+    vertices, triangles = [], []
+    for start, end in zip(points, points[1:]):
+        direction = tuple(end[axis] - start[axis] for axis in range(3))
+        length = math.sqrt(sum(component * component for component in direction))
+        if length <= 1e-9:
+            continue
+        direction = tuple(component / length for component in direction)
+
+        if rule.kind == "wall":
+            horizontal_length = math.hypot(direction[0], direction[1])
+            if horizontal_length <= 1e-9:
+                continue
+            width = max(float(rule.thickness or 0.06), 0.06)
+            height = max(float(rule.height or 0.0), 0.01)
+            across = (-direction[1] / horizontal_length, direction[0] / horizontal_length, 0.0)
+            up = (0.0, 0.0, 1.0)
+        elif rule.ifc_class == "IfcBeam":
+            width = max(float(rule.thickness or 0.06), 0.06)
+            height = max(float(rule.height or width), width)
+            reference = (0.0, 0.0, 1.0) if abs(direction[2]) < 0.95 else (0.0, 1.0, 0.0)
+            across = (
+                direction[1] * reference[2] - direction[2] * reference[1],
+                direction[2] * reference[0] - direction[0] * reference[2],
+                direction[0] * reference[1] - direction[1] * reference[0],
+            )
+            across_length = math.sqrt(sum(component * component for component in across))
+            across = tuple(component / across_length for component in across)
+            up = (
+                direction[1] * across[2] - direction[2] * across[1],
+                direction[2] * across[0] - direction[0] * across[2],
+                direction[0] * across[1] - direction[1] * across[0],
+            )
+        elif rule.ifc_class == "IfcColumn":
+            width = height = max(float(rule.thickness or 0.06), 0.06)
+            reference = (0.0, 0.0, 1.0) if abs(direction[2]) < 0.95 else (0.0, 1.0, 0.0)
+            across = (
+                direction[1] * reference[2] - direction[2] * reference[1],
+                direction[2] * reference[0] - direction[0] * reference[2],
+                direction[0] * reference[1] - direction[1] * reference[0],
+            )
+            across_length = math.sqrt(sum(component * component for component in across))
+            across = tuple(component / across_length for component in across)
+            up = (
+                direction[1] * across[2] - direction[2] * across[1],
+                direction[2] * across[0] - direction[0] * across[2],
+                direction[0] * across[1] - direction[1] * across[0],
+            )
+        else:
+            continue
+
+        base = len(vertices)
+        for point in (start, end):
+            for across_sign, up_sign in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                vertices.append(tuple(
+                    point[axis]
+                    + across[axis] * across_sign * width / 2
+                    + up[axis] * up_sign * height / 2
+                    for axis in range(3)
+                ))
+        faces = (
+            (0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+            (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+        )
+        for face in faces:
+            triangles.extend(
+                tuple(base + index for index in triangle)
+                for triangle in _face_triangles(face, vertices)
+            )
+    return vertices, triangles
+
+
 def geometry_of(e, rule, xf, curve_tolerance: float = 0.01) -> tuple:
     """Convierte una entidad DXF en (verts, tris) con transformación xf."""
     t = e.dxftype()
@@ -1043,18 +1287,74 @@ def geometry_of(e, rule, xf, curve_tolerance: float = 0.01) -> tuple:
         return vs, tris
     if t == "3DFACE":
         vs = [xf(*_point_coordinates(v)) for v in (e.vtx0, e.vtx1, e.vtx2, e.vtx3)]
-        tris = [(0, 1, 2)]
-        if vs[2] != vs[3]:
-            tris.append((0, 2, 3))
-        return vs, tris
+        return vs, _face_triangles((0, 1, 2, 3), vs)
     if t == "MESH":
         vs = [xf(*_point_coordinates(v)) for v in e.vertices]
         tris = []
         for f in e.faces:
-            tris.append((f[0], f[1], f[2]))
-            if len(f) == 4:
-                tris.append((f[0], f[2], f[3]))
+            tris.extend(_face_triangles(f, vs))
         return vs, tris
+    if t == "POLYLINE":
+        if bool(getattr(e, "is_poly_face_mesh", False)):
+            source_vertices, faces = e.indexed_faces()
+            source_indices = {}
+            source_vertex_map = []
+            vs = []
+            for vertex in source_vertices:
+                point = _point_coordinates(vertex.dxf.location)
+                if point not in source_indices:
+                    source_indices[point] = len(vs)
+                    vs.append(xf(*point))
+                source_vertex_map.append(source_indices[point])
+            tris = []
+            seen = set()
+            for face in faces:
+                indices = [
+                    source_vertex_map[index]
+                    for index in face.indices
+                    if 0 <= index < len(source_vertex_map)
+                ]
+                if len(indices) != len(face.indices):
+                    continue
+                for triangle in _face_triangles(indices, vs):
+                    key = tuple(sorted(triangle))
+                    if key not in seen:
+                        seen.add(key)
+                        tris.append(triangle)
+            return vs, tris
+        if bool(getattr(e, "is_polygon_mesh", False)):
+            source_vertices = list(e.vertices)
+            m_count = int(e.dxf.get("m_count", 0))
+            n_count = int(e.dxf.get("n_count", 0))
+            if m_count < 2 or n_count < 2 or len(source_vertices) != m_count * n_count:
+                return [], []
+            vs = [xf(*_point_coordinates(vertex.dxf.location)) for vertex in source_vertices]
+            flags = int(e.dxf.get("flags", 0))
+            closed_m = bool(flags & getattr(type(e), "MESH_CLOSED_M_DIRECTION", 1))
+            closed_n = bool(flags & getattr(type(e), "MESH_CLOSED_N_DIRECTION", 32))
+            m_steps = m_count if closed_m else m_count - 1
+            n_steps = n_count if closed_n else n_count - 1
+            tris = []
+            for m_index in range(m_steps):
+                next_m = (m_index + 1) % m_count
+                for n_index in range(n_steps):
+                    next_n = (n_index + 1) % n_count
+                    face = (
+                        m_index * n_count + n_index,
+                        next_m * n_count + n_index,
+                        next_m * n_count + next_n,
+                        m_index * n_count + next_n,
+                    )
+                    tris.extend(_face_triangles(face, vs))
+            return vs, tris
+        if bool(getattr(e, "is_3d_polyline", False)):
+            points = [
+                xf(*_point_coordinates(vertex.dxf.location))
+                for vertex in e.vertices
+            ]
+            if bool(getattr(e, "is_closed", getattr(e, "closed", False))):
+                return _planar_polyline_surface(points)
+            return _sweep_polyline_path(points, rule)
     verts, tris = [], []
     for pts, closed in planar_loops(e, curve_tolerance):
         pts = [xf(p[0], p[1], p[2]) for p in pts]
@@ -2230,7 +2530,7 @@ def _window_symbols(msp, scale: float, rules: list) -> list:
         is_mixed_layer = _mixed_door_window_layer(layer)
         if (
             (not is_mixed_layer and match_rule(layer, rules).ifc_class != "IfcWindow")
-            or entity.dxftype() not in {"LINE", "LWPOLYLINE"}
+            or entity.dxftype() not in {"LINE", "LWPOLYLINE", "POLYLINE"}
         ):
             continue
         if entity.dxftype() == "LINE":
@@ -2238,10 +2538,8 @@ def _window_symbols(msp, scale: float, rules: list) -> list:
             if any(abs(point.z) > 1e-6 for point in points):
                 continue
         else:
-            if abs(float(getattr(entity.dxf, "elevation", 0.0))) > 1e-6:
-                continue
-            points = list(entity.get_points("xyb"))
-            if any(len(point) > 2 and abs(point[2]) > 1e-6 for point in points):
+            points = _polyline_plan_points(entity)
+            if not points:
                 continue
         if len(points) < 2:
             continue
@@ -2250,13 +2548,21 @@ def _window_symbols(msp, scale: float, rules: list) -> list:
         entities_by_layer.setdefault(layer, []).append({
             "entity": entity,
             "bounds": (min(xs), max(xs), min(ys), max(ys)),
+            "closed_outline": (
+                entity.dxftype() in {"LWPOLYLINE", "POLYLINE"}
+                and bool(getattr(entity, "is_closed", getattr(entity, "closed", False)))
+            ),
         })
 
     symbols = []
     for layer, rows in entities_by_layer.items():
         is_mixed_layer = _mixed_door_window_layer(layer)
         for members in _connected_entity_groups(rows, WINDOW_SYMBOL_GAP_M):
-            min_entities = WINDOW_SYMBOL_MIN_ENTITIES if is_mixed_layer else 2
+            min_entities = (
+                WINDOW_SYMBOL_MIN_ENTITIES if is_mixed_layer
+                else 1 if len(members) == 1 and members[0]["closed_outline"]
+                else 2
+            )
             if len(members) < min_entities:
                 continue
             bounds = (
@@ -2285,15 +2591,46 @@ def _window_symbols(msp, scale: float, rules: list) -> list:
     return symbols
 
 
+def _polyline_plan_points(entity) -> list[tuple[float, float]]:
+    entity_type = entity.dxftype()
+    if entity_type == "LWPOLYLINE":
+        if abs(float(getattr(entity.dxf, "elevation", 0.0))) > 1e-6:
+            return []
+        points = list(entity.get_points("xyb"))
+        return [(float(point[0]), float(point[1])) for point in points]
+    if entity_type != "POLYLINE" or any(bool(getattr(entity, flag, False)) for flag in (
+        "is_3d_polyline", "is_poly_face_mesh", "is_polygon_mesh",
+    )):
+        return []
+    vertices = list(entity.vertices)
+    if any(abs(float(vertex.dxf.location.z)) > 1e-6 for vertex in vertices):
+        return []
+    elevation = getattr(entity.dxf, "elevation", 0.0)
+    if hasattr(elevation, "z"):
+        elevation = elevation.z
+    if abs(float(elevation)) > 1e-6:
+        return []
+    return [
+        (float(vertex.dxf.location.x), float(vertex.dxf.location.y))
+        for vertex in vertices
+    ]
+
+
 def _line_xy(entity, scale: float) -> tuple | None:
-    if entity.dxftype() != "LINE":
-        return None
-    start, end = entity.dxf.start, entity.dxf.end
-    if abs(float(start.z)) > 1e-6 or abs(float(end.z)) > 1e-6:
+    if entity.dxftype() == "LINE":
+        start, end = entity.dxf.start, entity.dxf.end
+        if abs(float(start.z)) > 1e-6 or abs(float(end.z)) > 1e-6:
+            return None
+        points = [(start.x, start.y), (end.x, end.y)]
+    elif entity.dxftype() in {"LWPOLYLINE", "POLYLINE"}:
+        points = _polyline_plan_points(entity)
+        if len(points) != 2 or bool(getattr(entity, "is_closed", getattr(entity, "closed", False))):
+            return None
+    else:
         return None
     return (
-        (float(start.x) * scale, float(start.y) * scale),
-        (float(end.x) * scale, float(end.y) * scale),
+        (float(points[0][0]) * scale, float(points[0][1]) * scale),
+        (float(points[1][0]) * scale, float(points[1][1]) * scale),
     )
 
 
@@ -2303,13 +2640,15 @@ def _door_symbol_groups(msp, scale: float, rules: list) -> tuple[list, dict]:
         layer = str(getattr(entity.dxf, "layer", "0"))
         if (
             match_rule(layer, rules).ifc_class != "IfcDoor"
-            or entity.dxftype() not in {"LINE", "ARC"}
+            or entity.dxftype() not in {"LINE", "ARC", "LWPOLYLINE", "POLYLINE"}
         ):
             continue
         if entity.dxftype() == "LINE":
             if _line_xy(entity, scale) is None:
                 continue
-        elif abs(float(entity.dxf.center.z)) > 1e-6:
+        elif entity.dxftype() == "ARC" and abs(float(entity.dxf.center.z)) > 1e-6:
+            continue
+        elif entity.dxftype() in {"LWPOLYLINE", "POLYLINE"} and not _polyline_plan_points(entity):
             continue
         bounds = dxf_bbox.extents([entity], fast=False)
         if not bounds.has_data:
@@ -2322,14 +2661,43 @@ def _door_symbol_groups(msp, scale: float, rules: list) -> tuple[list, dict]:
                 float(bounds.extmin.y) * scale,
                 float(bounds.extmax.y) * scale,
             ),
+            "closed_outline": (
+                entity.dxftype() in {"LWPOLYLINE", "POLYLINE"}
+                and bool(getattr(entity, "is_closed", getattr(entity, "closed", False)))
+            ),
         })
 
     symbols = []
     for layer, rows in entities_by_layer.items():
         for members in _connected_entity_groups(rows, DOOR_SYMBOL_GAP_M):
+            if len(members) == 1 and members[0]["entity"].dxftype() in {"LWPOLYLINE", "POLYLINE"}:
+                min_x, max_x, min_y, max_y = members[0]["bounds"]
+                width = max(max_x - min_x, max_y - min_y)
+                depth = min(max_x - min_x, max_y - min_y)
+                if (
+                    members[0]["closed_outline"]
+                    and DOOR_SYMBOL_MIN_WIDTH_M <= width <= DOOR_SYMBOL_MAX_WIDTH_M
+                    and depth <= 0.20
+                    and width >= max(depth * 2.5, DOOR_SYMBOL_MIN_WIDTH_M)
+                ):
+                    centers = (
+                        ((min_x, (min_y + max_y) / 2), (max_x, (min_y + max_y) / 2))
+                        if max_x - min_x >= max_y - min_y
+                        else (((min_x + max_x) / 2, min_y), ((min_x + max_x) / 2, max_y))
+                    )
+                    symbols.append({
+                        "layer": layer,
+                        "entities": [members[0]["entity"]],
+                        "jambs": (),
+                        "centers": centers,
+                        "width_m": width,
+                        "has_arc": False,
+                    })
+                    continue
             lines = [
                 (row["entity"], _line_xy(row["entity"], scale))
-                for row in members if row["entity"].dxftype() == "LINE"
+                for row in members
+                if row["entity"].dxftype() in {"LINE", "LWPOLYLINE", "POLYLINE"}
             ]
             lines = [(entity, points) for entity, points in lines if points]
             short_lines = [
@@ -4075,6 +4443,103 @@ def _make_pxx_proxy_records(
     return records
 
 
+def _make_pxx_roof_slab(
+    doc,
+    storeys: list,
+    scale: float,
+    source_filename: str | None,
+    source_sha256: str | None,
+    stats: dict | None,
+) -> MeshRec | None:
+    points = []
+    handles = []
+    origins = _pxx_sheet_origins(doc)
+    origin_x, origin_y = origins.get(PXX_ROOF_LAYER, (0.0, 0.0))
+    for entity in doc.modelspace():
+        layer = str(getattr(entity.dxf, "layer", ""))
+        if layer != PXX_ROOF_LAYER or entity.dxftype() != "LWPOLYLINE":
+            continue
+        with entity.points() as point_iterator:
+            points.extend(
+                (
+                    (float(point[0]) - origin_x) * scale,
+                    (float(point[1]) - origin_y) * scale,
+                )
+                for point in point_iterator
+            )
+        handles.append(str(getattr(entity.dxf, "handle", "")))
+    hull = _convex_hull_xy(points)
+    if len(hull) < 3 or poly_area(hull) < 1.0:
+        return None
+    storey = next(
+        (item for item in storeys if item.name == "Azotea"),
+        storeys[-1],
+    )
+    verts, tris = _flat_slab_mesh(hull, storey.elev, 0.15)
+    if not tris:
+        return None
+    source = {
+        "Origin": "DXF",
+        "CapaDXF": PXX_ROOF_LAYER,
+        "CapaDXFOriginal": PXX_ROOF_LAYER,
+        "Handle": handles[0] if handles else "",
+        "DXFEntity": "AGGREGATED_PXX_ROOF_OUTLINE",
+        "Regla": "PXX_PLAN_SHEET_ROOF_OUTLINE",
+        "ClassificationStatus": "PROPOSED",
+        "ClassificationEvidence": f"PXX_ROOF_OUTLINE:{PXX_ROOF_LAYER}",
+        "GeometryStatus": "SOURCE_PXX_ROOF_OUTLINE",
+        "DimensionStatus": "ASSUMED_ROOF_THICKNESS_REQUIRES_REVIEW",
+        "BudgetEligibility": "NOT_APPROVED",
+        "RequiresProfessionalReview": True,
+        "UnitScaleToMeters": scale,
+        "Conversor": APP_NAME + " " + APP_VERSION,
+        "SourceEntityCount": len(handles),
+    }
+    if source_filename:
+        source["SourceFilename"] = source_filename
+    if source_sha256:
+        source["SourceSHA256"] = source_sha256
+    if stats is not None:
+        stats["pxx_roof_slab"] = {
+            "generated": True,
+            "source_entity_count": len(handles),
+            "footprint_area_m2": round(poly_area(hull), 3),
+        }
+    roof_rule = next(rule for rule in DEFAULT_RULES if rule.category == "Cubiertas")
+    return MeshRec(
+        name="Losa de cubierta Pxx",
+        category="Cubiertas",
+        ifc_class="IfcSlab",
+        storey=storey.name,
+        elev=storey.elev,
+        color=roof_rule.color,
+        verts=verts,
+        tris=tris,
+        psets={
+            "BIMPro_Source": source,
+            "BIMPro_Construction": {
+                "SystemType": "PXX_ROOF_OUTLINE_SLAB",
+                "IfcPredefinedType": "ROOF",
+                "Thickness_m": 0.15,
+                "GeometryStatus": "SOURCE_PXX_ROOF_OUTLINE",
+                "RequiresProfessionalReview": True,
+            },
+            "BIMPro_Roof": {
+                "RoofType": "FLAT_SLAB",
+                "GeometryStatus": "SOURCE_PXX_ROOF_OUTLINE",
+                "Thickness_m": 0.15,
+                "RequiresProfessionalReview": True,
+            },
+        },
+        handle=handles[0] if handles else "",
+        center=(
+            sum(point[0] for point in hull) / len(hull),
+            sum(point[1] for point in hull) / len(hull),
+            storey.elev + 0.075,
+        ),
+    )
+
+
 def _add_provisional_residential_slabs(recs: list, storeys: list,
                                        stats: dict | None,
                                        thickness: float = 0.15,
@@ -4258,7 +4723,11 @@ def _add_provisional_residential_slabs(recs: list, storeys: list,
             False,
         )
     roof_generated = False
-    if wall_storeys and generate_roof:
+    if (
+        wall_storeys
+        and generate_roof
+        and not any(record.category == "Cubiertas" for record in recs)
+    ):
         top_storey = wall_storeys[-1]
         upper_bound = next(
             (storey for storey in ordered if storey.elev > top_storey.elev + 0.01),
@@ -4358,6 +4827,39 @@ def _wall_layer_segments(doc) -> tuple[list[dict], list]:
                     "end": end,
                     "length": length,
                 })
+    return segments, entities
+
+
+def _pxx_wall_layer_segments(doc) -> tuple[list[dict], list]:
+    segments = []
+    entities = []
+    origins = _pxx_sheet_origins(doc)
+    for entity in doc.modelspace():
+        layer = str(getattr(entity.dxf, "layer", ""))
+        if layer not in PXX_WALL_LAYERS or entity.dxftype() != "LWPOLYLINE":
+            continue
+        with entity.points() as point_iterator:
+            points = [
+                (
+                    float(point[0]) - origins.get(layer, (0.0, 0.0))[0],
+                    float(point[1]) - origins.get(layer, (0.0, 0.0))[1],
+                )
+                for point in point_iterator
+            ]
+        if len(points) != 2:
+            continue
+        entities.append(entity)
+        start, end = points
+        length = math.dist(start, end)
+        if length > 1e-6:
+            segments.append({
+                "entity": entity,
+                "handle": str(getattr(entity.dxf, "handle", "")),
+                "layer": layer,
+                "start": start,
+                "end": end,
+                "length": length,
+            })
     return segments, entities
 
 
@@ -4492,8 +4994,16 @@ def _closed_wall_network_segment_indices(segments: list[dict], scale: float) -> 
     return selected
 
 
-def _paired_wall_axes(doc, scale: float) -> tuple[list[dict], list, set[str]]:
-    segments, entities = _wall_layer_segments(doc)
+def _paired_wall_axes(
+    doc,
+    scale: float,
+    segment_source=None,
+) -> tuple[list[dict], list, set[str]]:
+    segments, entities = (
+        segment_source(doc)
+        if segment_source is not None
+        else _wall_layer_segments(doc)
+    )
     candidates = []
     for index, first in enumerate(segments):
         ax, ay = first["start"]
@@ -4645,8 +5155,10 @@ def _paired_wall_records(
     floor_markers: list,
     reference_marker,
     stats: dict | None,
+    segment_source=None,
+    storey_by_layer: dict[str, str] | None = None,
 ) -> tuple[list[MeshRec], set[str]]:
-    axes, unpaired, all_handles = _paired_wall_axes(doc, scale)
+    axes, unpaired, all_handles = _paired_wall_axes(doc, scale, segment_source)
     records = []
     invalid_wall_heights = []
     for index, axis in enumerate(axes, 1):
@@ -4655,12 +5167,18 @@ def _paired_wall_records(
             (axis["start"][0] + axis["end"][0]) * scale / 2.0,
             (axis["start"][1] + axis["end"][1]) * scale / 2.0,
         )
-        layer_level = _layer_level_number(axis["layer"])
         target_name = (
-            "Planta Baja" if layer_level == 1
-            else "Planta Alta" if layer_level == 2
-            else f"Planta {layer_level}" if layer_level else None
+            storey_by_layer.get(axis["layer"])
+            if storey_by_layer
+            else None
         )
+        if target_name is None:
+            layer_level = _layer_level_number(axis["layer"])
+            target_name = (
+                "Planta Baja" if layer_level == 1
+                else "Planta Alta" if layer_level == 2
+                else f"Planta {layer_level}" if layer_level else None
+            )
         storey = next((item for item in storeys if item.name == target_name), None)
         offset_x = offset_y = 0.0
         if storey is None and floor_markers:
@@ -4894,6 +5412,8 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         if PXX_LAYER_PATTERN.match(layer) and t == "HATCH":
             return
         if PXX_LAYER_PATTERN.match(layer) and t == "LWPOLYLINE":
+            if layer.startswith(PXX_ARCHITECTURE_PREFIXES):
+                return
             for loop, closed in planar_loops(e, 0.01 / max(scale, 1e-12)):
                 points = [xf(*point) for point in loop]
                 if closed and len(points) > 2:
@@ -4925,6 +5445,17 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
                     stats, e, layer, "NO_SEMANTIC_CLASSIFICATION",
                     classification_status,
                 )
+            return
+        if (
+            geometry_override is None
+            and rule.ifc_class in {"IfcDoor", "IfcWindow"}
+            and t in {"LINE", "ARC"}
+            and _opening_class_from_name(block_name) != rule.ifc_class
+        ):
+            _record_exclusion(
+                stats, e, layer, "UNRECOGNIZED_2D_DOOR_WINDOW_SYMBOL",
+                "AMBIGUOUS", (rule.ifc_class,),
+            )
             return
         verts, tris = (
             geometry_override
@@ -5009,6 +5540,24 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         key = (rule.category, layer)
         counters[key] = counters.get(key, 0) + 1
         handle = str(getattr(e.dxf, "handle", ""))
+        if t == "POLYLINE" and getattr(e, "is_poly_face_mesh", False):
+            geometry_status = "SOURCE_POLYFACE_MESH"
+        elif t == "POLYLINE" and getattr(e, "is_polygon_mesh", False):
+            geometry_status = "SOURCE_POLYMESH"
+        elif t == "POLYLINE" and getattr(e, "is_3d_polyline", False):
+            geometry_status = (
+                "SOURCE_3D_POLYLINE_SURFACE"
+                if getattr(e, "is_closed", getattr(e, "closed", False))
+                else "INFERRED_3D_POLYLINE_SWEEP_REQUIRES_REVIEW"
+            )
+        elif t == "3DFACE":
+            geometry_status = "SOURCE_3DFACE"
+        elif t == "MESH":
+            geometry_status = "SOURCE_MESH"
+        elif t == "SOLID":
+            geometry_status = "SOURCE_SOLID"
+        else:
+            geometry_status = "PROPOSED_2D_GEOMETRY_EXTRUSION"
         source_pset = {
             "Origin": "DXF",
             "CapaDXF": layer,
@@ -5018,7 +5567,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             "Regla": rule.pattern,
             "ClassificationStatus": classification_status,
             "ClassificationEvidence": classification_evidence,
-            "GeometryStatus": "PROPOSED_2D_GEOMETRY_EXTRUSION",
+            "GeometryStatus": geometry_status,
             "DimensionStatus": "RULE_ASSUMPTION_REQUIRES_REVIEW",
             "BudgetEligibility": "NOT_APPROVED",
             "RequiresProfessionalReview": True,
@@ -5093,10 +5642,33 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
         stats.setdefault("excluded_entities", [])
         stats.setdefault("excluded_entity_count", 0)
         stats.setdefault("excluded_entity_reason_counts", {})
+    pxx_wall_records, pxx_wall_handles = _paired_wall_records(
+        doc,
+        storeys,
+        scale,
+        unit_override,
+        floor_markers,
+        reference_marker,
+        stats,
+        segment_source=_pxx_wall_layer_segments,
+        storey_by_layer=PXX_STOREY_BY_LAYER,
+    )
+    recs.extend(pxx_wall_records)
+    pxx_roof_slab = _make_pxx_roof_slab(
+        doc,
+        storeys,
+        scale,
+        source_filename,
+        source_sha256,
+        stats,
+    )
+    if pxx_roof_slab is not None:
+        recs.append(pxx_roof_slab)
     paired_wall_records, wall_line_handles = _paired_wall_records(
         doc, storeys, scale, unit_override, floor_markers, reference_marker, stats,
     )
     recs.extend(paired_wall_records)
+    wall_line_handles.update(pxx_wall_handles)
     window_symbols = _window_symbols(msp, scale, rules)
     window_source_handles = {
         str(getattr(entity.dxf, "handle", ""))
@@ -5357,6 +5929,7 @@ UNICLASS = {
     "Puertas":    ("Pr_80_51_01", "Puertas de paso"),
     "Columnas":   ("Pr_20_93_95", "Columnas estructurales"),
     "Vigas":      ("Pr_20_93_56", "Vigas"),
+    "Vigas de cimentación": ("Pr_20_93_56", "Vigas de cimentación"),
     "Escaleras":  ("Pr_35_31_03", "Escaleras"),
     "Cubiertas":  ("Pr_25_57",    "Cubiertas"),
     "Losas":      ("Pr_20_93_50", "Losas"),
@@ -5823,7 +6396,9 @@ def build_ifc(recs: list, storeys: list, title: str, author: str, org: str,
             b.pset(el, "Pset_" + re.sub(r"\W+", "", rec.category), {
                 "Reference": rec.name,
                 "Status": "NEW",
-                "LoadBearing": rec.category in ("Columnas", "Vigas", "Muros"),
+                "LoadBearing": rec.ifc_class in {
+                    "IfcBeam", "IfcColumn", "IfcFooting", "IfcWall",
+                },
             })
         b.quantities(rec, el)
         b.pset(el, "BIMPro_Source", rec.psets["BIMPro_Source"])
@@ -6039,49 +6614,92 @@ def _viewer_elevation_offset(rec: MeshRec, floor_elevation: float) -> float:
     return floor_elevation if vertex_elevation < rec.elev - 1e-6 else 0.0
 
 
-def encode_tris(rec: MeshRec, floor_elevation: float = 0.0) -> str:
-    """Convierte DXF XYZ a Three.js y eleva solo la geometría local de planta."""
+def encode_tris(
+    rec: MeshRec,
+    floor_elevation: float = 0.0,
+    origin_x: float = 0.0,
+    origin_y: float = 0.0,
+    coordinate_scale: float = 1000.0,
+) -> str:
+    """Codifica geometría Three.js local sin recortar coordenadas grandes."""
     elevation_offset = _viewer_elevation_offset(rec, floor_elevation)
     flat = []
     for a, b, c in rec.tris:
         for i in (a, b, c):
             x, y, z = rec.verts[i]
-            flat.extend((x, z + elevation_offset, -y))
-    q = [max(-32767, min(32767, int(round(v * 1000)))) for v in flat]
+            flat.extend((x - origin_x, z + elevation_offset, -(y - origin_y)))
+    q = [int(round(value * coordinate_scale)) for value in flat]
+    if any(value < -32767 or value > 32767 for value in q):
+        raise ValueError(
+            "La geometría excede el rango de cuantización del visor BIM."
+        )
     return base64.b64encode(struct.pack("<%dh" % len(q), *q)).decode("ascii")
 
 def build_viewer_payload(recs: list, storeys: list, sensors: list,
                          title: str) -> tuple:
-    """→ (GEO, META): geometría embebida + árbol espacial/psets/gemelo."""
+    """→ (GEO, META): geometría centrada y cuantizada + árbol/psets/gemelo."""
     geo, meta_elems, zones = [], {}, []
     used_storeys = {r.storey for r in recs}
     storeys = [s for s in storeys if s.name in used_storeys]
     floors_elev = {s.name: s.elev for s in storeys}
     order = {s.name: i for i, s in enumerate(storeys)}
+    source_vertices = [point for record in recs for point in record.verts]
+    if source_vertices:
+        origin_x = (min(point[0] for point in source_vertices) + max(point[0] for point in source_vertices)) / 2
+        origin_y = (min(point[1] for point in source_vertices) + max(point[1] for point in source_vertices)) / 2
+    else:
+        origin_x = origin_y = 0.0
+    max_coordinate = max(
+        (
+            max(
+                abs(point[0] - origin_x),
+                abs(point[1] - origin_y),
+                abs(point[2] + _viewer_elevation_offset(record, floors_elev[record.storey])),
+            )
+            for record in recs
+            for point in record.verts
+        ),
+        default=0.0,
+    )
+    coordinate_scale = min(
+        1000.0,
+        32766.0 / max_coordinate if max_coordinate else 1000.0,
+    )
+
+    def viewer_point(point):
+        return [
+            round(point[0] - origin_x, 3),
+            round(point[1], 3),
+            round(point[2] + origin_y, 3),
+        ]
 
     for r in recs:
         floor_elevation = floors_elev[r.storey]
         elevation_offset = _viewer_elevation_offset(r, floor_elevation)
         guid = r.psets["BIMPro_Source"]["GUID"]
         geo.append([r.category, r.storey, r.name, r.ifc_class,
-                    [round(c, 3) for c in r.color], encode_tris(r, floor_elevation),
+                    [round(c, 3) for c in r.color],
+                    encode_tris(
+                        r, floor_elevation, origin_x, origin_y, coordinate_scale,
+                    ),
                     guid, r.is_space])
         meta_elems[guid] = {
             "guid": guid, "name": r.name,
             "cls": r.ifc_class, "cat": r.category, "storey": r.storey,
             "handle": r.handle, "psets": r.psets,
-            "center": [
-                round(r.center[0], 3),
-                round(r.center[2] + elevation_offset, 3),
-                round(-r.center[1], 3),
-            ],
+            "center": viewer_point((
+                r.center[0], r.center[2] + elevation_offset, -r.center[1],
+            )),
         }
         if r.is_space:
             cx, cy, _ = r.center
             zones.append([r.name, r.storey,
-                          [round(cx, 2), round(floor_elevation + 1.65, 2), round(cy, 2)],
-                          [round(cx, 2), round(floor_elevation + 1.2, 2), round(cy, 2)],
-                          _space_camera_views(r, floor_elevation)])
+                          viewer_point((cx, floor_elevation + 1.65, -cy)),
+                          viewer_point((cx, floor_elevation + 1.2, -cy)),
+                          [
+                              [viewer_point(position), viewer_point(target)]
+                              for position, target in _space_camera_views(r, floor_elevation)
+                          ]])
 
     cats = {}
     for r in recs:
@@ -6093,6 +6711,8 @@ def build_viewer_payload(recs: list, storeys: list, sensors: list,
         "title": title,
         "app": APP_NAME + " " + APP_VERSION,
         "date": time.strftime("%Y-%m-%d %H:%M"),
+        "coordinate_scale": coordinate_scale,
+        "coordinate_origin": [round(origin_x, 3), round(origin_y, 3)],
         "storeys": [{"name": s.name, "elev": s.elev, "order": order[s.name]}
                     for s in storeys],
         "tree": [{"storey": st, "cats": cats[st]} for st in
@@ -6100,7 +6720,17 @@ def build_viewer_payload(recs: list, storeys: list, sensors: list,
         "elems": meta_elems,
         "takeoff": build_takeoff(recs),
         "zones": zones,
-        "sensors": sensors,
+        "sensors": [
+            {
+                **sensor,
+                "pos": [
+                    round(sensor["pos"][0] - origin_x, 3),
+                    sensor["pos"][1],
+                    round(sensor["pos"][2] - origin_y, 3),
+                ],
+            }
+            for sensor in sensors
+        ],
     }
     return geo, meta
 
@@ -6227,14 +6857,14 @@ canvas{display:block;touch-action:none}
 <script>
 const GEO=__GEO__, META=__META__;
 const T=THREE,R=new T.WebGLRenderer({antialias:true,alpha:true});
-R.setPixelRatio(Math.min(devicePixelRatio,2));R.setSize(innerWidth,innerHeight);
+R.setPixelRatio(Math.min(devicePixelRatio,1.5));R.setSize(innerWidth,innerHeight);
 R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;
 R.outputEncoding=T.sRGBEncoding;R.toneMapping=T.ACESFilmicToneMapping;R.toneMappingExposure=1.05;
 document.body.appendChild(R.domElement);
 const S=new T.Scene(),cam=new T.PerspectiveCamera(42,innerWidth/innerHeight,0.05,500);
 const hemi=new T.HemisphereLight(0xbfd4e6,0x3a3f36,0.5);S.add(hemi);
 const sun=new T.DirectionalLight(0xfff2e0,1.35);sun.castShadow=true;
-sun.shadow.mapSize.set(2048,2048);sun.shadow.bias=-0.0005;sun.shadow.normalBias=0.02;
+sun.shadow.mapSize.set(1024,1024);sun.shadow.bias=-0.0005;sun.shadow.normalBias=0.02;
 Object.assign(sun.shadow.camera,{left:-16,right:16,top:16,bottom:-16,near:1,far:80});
 S.add(sun);S.add(sun.target);
 /* planos de corte: horizontal + caja XYZ */
@@ -6250,21 +6880,26 @@ for(const e of GEO){const[cat,lv,nm,cl,c,q,guid,isSpace]=e;
  const bin=atob(q),u=new Uint8Array(bin.length);
  for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
  const ii=new Int16Array(u.buffer),pos=new Float32Array(ii.length);
- for(let i=0;i<ii.length;i++){pos[i]=ii[i]/1000;
+ for(let i=0;i<ii.length;i++){pos[i]=ii[i]/META.coordinate_scale;
   if(i%3===0){minX=Math.min(minX,pos[i]);maxX=Math.max(maxX,pos[i]);}
   if(i%3===1){minY=Math.min(minY,pos[i]);maxY=Math.max(maxY,pos[i]);}
   if(i%3===2){minZ=Math.min(minZ,pos[i]);maxZ=Math.max(maxZ,pos[i]);}}
  const g=new T.BufferGeometry();g.setAttribute("position",new T.BufferAttribute(pos,3));g.computeVertexNormals();
- const gl=cat==="Ventanas"||isSpace;
+ const transparent=c[3]>0,gl=cat==="Ventanas"||isSpace;
  const m=new T.Mesh(g,new T.MeshStandardMaterial({color:new T.Color(c[0],c[1],c[2]),
-  transparent:c[3]>0,opacity:c[3]>0?Math.max(0.08,1-c[3]*0.92):1,
-  roughness:gl?0.15:0.9,metalness:0.02,side:T.DoubleSide,clipShadows:true}));
- m.castShadow=m.receiveShadow=true;m.userData={cat,lv,nm,cl,guid,isSpace};
+  transparent,opacity:transparent?Math.max(0.08,1-c[3]*0.92):1,
+  roughness:gl?0.15:0.82,metalness:0.02,side:T.DoubleSide,clipShadows:true}));
+ m.castShadow=m.receiveShadow=!transparent&&!isSpace;m.userData={cat,lv,nm,cl,guid,isSpace};
  G.add(m);meshes.push(m);
  (byCat[cat]=byCat[cat]||[]).push(m);
  (byStorey[lv]=byStorey[lv]||[]).push(m);}
 /* centrado dinámico del modelo */
 const cxM=(minX+maxX)/2,cyM=-(minZ+maxZ)/2,centerY=(minY+maxY)/2;
+const lightRadius=Math.max(maxX-minX,maxY-minY,maxZ-minZ,8);
+sun.target.position.set(0,centerY,0);
+Object.assign(sun.shadow.camera,{left:-lightRadius,right:lightRadius,
+ top:lightRadius,bottom:-lightRadius,near:0.1,far:lightRadius*3});
+sun.shadow.camera.updateProjectionMatrix();
 G.position.set(-cxM,0,cyM);
 G.updateMatrixWorld(true);
 cam.position.set(maxX-minX+6,maxY*1.1+3,(maxZ-minZ)/2+(maxX-minX)+8);
@@ -6287,7 +6922,7 @@ $("facadeReset").addEventListener("click",()=>{$("facadeColor").value="#ffffff";
 /* ── sol dinámico ── */
 function setSun(h){const t=(h-6)/12*Math.PI;const el=Math.sin(t);
  const az=(h-12)/12*Math.PI;
- sun.position.set(Math.cos(az)*18,Math.max(2,el*20),Math.sin(az)*12);
+ sun.position.set(Math.cos(az)*lightRadius,centerY+Math.max(2,el*lightRadius),Math.sin(az)*lightRadius);
  const day=Math.max(0,el);
  sun.intensity=0.12+day*1.5;
  sun.color.setHSL(0.1,0.5,0.5+day*0.5);
