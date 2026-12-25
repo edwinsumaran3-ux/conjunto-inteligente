@@ -3268,13 +3268,44 @@ def _rectangular_wall_profile(record: MeshRec) -> dict | None:
     }
 
 
+def _point_on_triangle(point, first, second, third) -> bool:
+    ab = tuple(second[index] - first[index] for index in range(3))
+    ac = tuple(third[index] - first[index] for index in range(3))
+    ap = tuple(point[index] - first[index] for index in range(3))
+    cross = (
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    )
+    cross_length = math.sqrt(sum(value * value for value in cross))
+    if cross_length < 1e-12 or abs(sum(
+        ap[index] * cross[index] for index in range(3)
+    )) / cross_length > 1e-4:
+        return False
+    dot00 = sum(value * value for value in ab)
+    dot01 = sum(ab[index] * ac[index] for index in range(3))
+    dot11 = sum(value * value for value in ac)
+    dot20 = sum(ap[index] * ab[index] for index in range(3))
+    dot21 = sum(ap[index] * ac[index] for index in range(3))
+    denominator = dot00 * dot11 - dot01 * dot01
+    if abs(denominator) < 1e-12:
+        return False
+    second_weight = (dot11 * dot20 - dot01 * dot21) / denominator
+    third_weight = (dot00 * dot21 - dot01 * dot20) / denominator
+    return (
+        second_weight >= -1e-7
+        and third_weight >= -1e-7
+        and second_weight + third_weight <= 1 + 1e-7
+    )
+
+
 def _opening_cut_plan(
     opening: MeshRec,
     wall: dict,
     max_center_offset: float | None = None,
 ) -> dict | None:
     z_values = [point[2] for point in opening.verts]
-    if not z_values or max(z_values) - min(z_values) < 0.6:
+    if not z_values or max(z_values) - min(z_values) < 0.6 - 1e-6:
         return None
     z_bottom = min(z_values)
     footprint = _convex_hull_xy([
@@ -3374,7 +3405,7 @@ def _source_geometry_has_opening(wall: MeshRec, opening: MeshRec) -> bool:
         point[:2] for point in opening.verts
         if abs(point[2] - z_bottom) <= 1e-5
     ])
-    if len(footprint) != 4 or z_top - z_bottom < 0.6:
+    if len(footprint) != 4 or z_top - z_bottom < 0.6 - 1e-6:
         return False
     edges = [
         (
@@ -3413,6 +3444,8 @@ def _source_geometry_has_opening(wall: MeshRec, opening: MeshRec) -> bool:
     wall_depth = max(wall_normal) - min(wall_normal)
     if not (
         0.05 <= wall_depth <= 0.6
+        and min(wall_along) <= min(along) + 0.05
+        and max(wall_along) >= max(along) - 0.05
         and max(wall_along) - min(wall_along) >= width * 0.8
         and abs((min(wall_normal) + max(wall_normal)) / 2
                 - (min(normal_coordinates) + max(normal_coordinates)) / 2) <= 0.3
@@ -3420,36 +3453,6 @@ def _source_geometry_has_opening(wall: MeshRec, opening: MeshRec) -> bool:
         and max(point[2] for point in wall.verts) >= z_top - 0.05
     ):
         return False
-
-    def triangle_contains(point, first, second, third):
-        ab = tuple(second[index] - first[index] for index in range(3))
-        ac = tuple(third[index] - first[index] for index in range(3))
-        ap = tuple(point[index] - first[index] for index in range(3))
-        cross = (
-            ab[1] * ac[2] - ab[2] * ac[1],
-            ab[2] * ac[0] - ab[0] * ac[2],
-            ab[0] * ac[1] - ab[1] * ac[0],
-        )
-        cross_length = math.sqrt(sum(value * value for value in cross))
-        if cross_length < 1e-12 or abs(sum(
-            ap[index] * cross[index] for index in range(3)
-        )) / cross_length > 1e-4:
-            return False
-        dot00 = sum(value * value for value in ab)
-        dot01 = sum(ab[index] * ac[index] for index in range(3))
-        dot11 = sum(value * value for value in ac)
-        dot20 = sum(ap[index] * ab[index] for index in range(3))
-        dot21 = sum(ap[index] * ac[index] for index in range(3))
-        denominator = dot00 * dot11 - dot01 * dot01
-        if abs(denominator) < 1e-12:
-            return False
-        second_weight = (dot11 * dot20 - dot01 * dot21) / denominator
-        third_weight = (dot00 * dot21 - dot01 * dot20) / denominator
-        return (
-            second_weight >= -1e-7
-            and third_weight >= -1e-7
-            and second_weight + third_weight <= 1 + 1e-7
-        )
 
     face_coordinates = (min(wall_normal), max(wall_normal))
     for face_coordinate in face_coordinates:
@@ -3462,12 +3465,141 @@ def _source_geometry_has_opening(wall: MeshRec, opening: MeshRec) -> bool:
                     z_bottom + (z_top - z_bottom) * height_fraction,
                 )
                 if any(
-                    triangle_contains(
+                    _point_on_triangle(
+                        point, wall.verts[first], wall.verts[second],
+                        wall.verts[third],
+                    )
+                    for first, second, third in wall.tris
+                ):
+                    return False
+    return True
+
+
+def _source_geometry_has_opening_in_segments(
+    wall_records: list[MeshRec],
+    opening: MeshRec,
+) -> bool:
+    if not opening.verts:
+        return False
+    z_values = [point[2] for point in opening.verts]
+    z_bottom, z_top = min(z_values), max(z_values)
+    if z_top - z_bottom < 0.6 - 1e-6:
+        return False
+    footprint = _convex_hull_xy([
+        point[:2] for point in opening.verts
+        if abs(point[2] - z_bottom) <= 1e-5
+    ])
+    if len(footprint) != 4:
+        return False
+    edges = [
+        (
+            footprint[(index + 1) % 4][0] - footprint[index][0],
+            footprint[(index + 1) % 4][1] - footprint[index][1],
+        )
+        for index in range(4)
+    ]
+    longest_edge = max(edges, key=lambda edge: math.hypot(*edge))
+    width = math.hypot(*longest_edge)
+    if not 0.5 <= width <= MAX_WALL_OPENING_WIDTH_M:
+        return False
+    unit = (longest_edge[0] / width, longest_edge[1] / width)
+    normal = (-unit[1], unit[0])
+    origin = footprint[0]
+    along = [
+        (point[0] - origin[0]) * unit[0]
+        + (point[1] - origin[1]) * unit[1]
+        for point in footprint
+    ]
+    normal_coordinates = [
+        (point[0] - origin[0]) * normal[0]
+        + (point[1] - origin[1]) * normal[1]
+        for point in footprint
+    ]
+    opening_start, opening_end = min(along), max(along)
+    candidate_meshes = []
+    candidates = []
+    for wall in wall_records:
+        if wall.ifc_class != "IfcWall" or not wall.verts or not wall.tris:
+            continue
+        wall_along = [
+            (point[0] - origin[0]) * unit[0]
+            + (point[1] - origin[1]) * unit[1]
+            for point in wall.verts
+        ]
+        wall_normal = [
+            (point[0] - origin[0]) * normal[0]
+            + (point[1] - origin[1]) * normal[1]
+            for point in wall.verts
+        ]
+        wall_z = [point[2] for point in wall.verts]
+        along_min, along_max = min(wall_along), max(wall_along)
+        normal_min, normal_max = min(wall_normal), max(wall_normal)
+        z_min, z_max = min(wall_z), max(wall_z)
+        wall_depth = normal_max - normal_min
+        center_offset = abs((normal_min + normal_max) / 2 - (
+            min(normal_coordinates) + max(normal_coordinates)
+        ) / 2)
+        if not (
+            0.05 <= wall_depth <= 0.6
+            and center_offset <= 0.3
+            and along_max >= opening_start - 0.3
+            and along_min <= opening_end + 0.3
+            and z_max >= z_bottom - 0.3
+            and z_min <= z_top + 0.3
+        ):
+            continue
+        candidates.append((along_min, along_max, z_min, z_max))
+        candidate_meshes.append((wall, wall_normal))
+
+    if not candidates:
+        return False
+    opening_height = z_top - z_bottom
+    side_height_overlap = min(0.3, opening_height * 0.25)
+    left_supported = any(
+        along_min < opening_start - 0.02
+        and along_max >= opening_start - 0.05
+        and min(z_max, z_top) - max(z_min, z_bottom) >= side_height_overlap
+        for along_min, along_max, z_min, z_max in candidates
+    )
+    right_supported = any(
+        along_min <= opening_end + 0.05
+        and along_max > opening_end + 0.02
+        and min(z_max, z_top) - max(z_min, z_bottom) >= side_height_overlap
+        for along_min, along_max, z_min, z_max in candidates
+    )
+    edge_support = any(
+        along_min <= opening_start + 0.05
+        and along_max >= opening_end - 0.05
+        and (
+            z_bottom - 0.6 <= z_max <= z_bottom + 0.05
+            or z_top - 0.05 <= z_min <= z_top + 0.6
+        )
+        for along_min, along_max, z_min, z_max in candidates
+    )
+    if not (left_supported and right_supported and edge_support):
+        return False
+
+    face_coordinates = (
+        min(value for _, values in candidate_meshes for value in values),
+        max(value for _, values in candidate_meshes for value in values),
+    )
+    for face_coordinate in face_coordinates:
+        for along_fraction in (0.2, 0.5, 0.8):
+            for height_fraction in (0.2, 0.5, 0.8):
+                distance = opening_start + width * along_fraction
+                point = (
+                    origin[0] + unit[0] * distance + normal[0] * face_coordinate,
+                    origin[1] + unit[1] * distance + normal[1] * face_coordinate,
+                    z_bottom + opening_height * height_fraction,
+                )
+                if any(
+                    _point_on_triangle(
                         point,
                         wall.verts[first],
                         wall.verts[second],
                         wall.verts[third],
                     )
+                    for wall, _ in candidate_meshes
                     for first, second, third in wall.tris
                 ):
                     return False
@@ -3538,6 +3670,14 @@ def _segment_walls_for_openings(recs: list, stats: dict | None) -> list:
                 })
                 opening.storey = source_wall.storey
                 opening.elev = source_wall.elev
+                source_geometry_cut_handles.append(opening.handle)
+                continue
+            if _source_geometry_has_opening_in_segments(wall_records, opening):
+                opening.psets.setdefault("BIMPro_Opening", {}).update({
+                    "WallCutStatus": "SOURCE_GEOMETRY_ALREADY_OPEN",
+                    "WallAssociationStatus": "SOURCE_GEOMETRY_SEGMENTED",
+                    "RequiresProfessionalReview": True,
+                })
                 source_geometry_cut_handles.append(opening.handle)
                 continue
             x_values = [point[0] for point in opening.verts]
@@ -5646,10 +5786,15 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             )
             return
         inferred_window = None
+        source_polyline_3d = t == "POLYLINE" and any(
+            bool(getattr(e, flag, False))
+            for flag in ("is_3d_polyline", "is_poly_face_mesh", "is_polygon_mesh")
+        )
         if (
             rule.ifc_class == "IfcWindow"
             and geometry_override is None
             and t not in {"3DFACE", "MESH", "SOLID"}
+            and not source_polyline_3d
         ):
             inferred_window = _inferred_window_panel(verts, tris)
             if inferred_window is not None:
