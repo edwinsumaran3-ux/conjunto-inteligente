@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import server
 from conversion_review import sign_report
-from server import _looks_like_dxf, _warning_count
+from server import _inferred_window_summary, _looks_like_dxf, _warning_count
 
 
 class ConverterOutputTests(unittest.TestCase):
@@ -29,6 +29,19 @@ class ConverterOutputTests(unittest.TestCase):
             stderr = Path(directory) / "stderr.txt"
             stderr.write_bytes(b"Warning: entity skipped\nSUCCESS\nWarning: hatch skipped\n")
             self.assertEqual(_warning_count(stderr), 2)
+
+    def test_reports_inferred_window_wall_cuts_from_conversion_stats(self):
+        summary = _inferred_window_summary({
+            "inferred_window_symbol_count": 2,
+            "inferred_window_cut_count": 1,
+            "inferred_window_source_entity_count": 10,
+        })
+
+        self.assertEqual(summary["count"], 2)
+        self.assertEqual(summary["source_entity_count"], 10)
+        self.assertFalse(summary["opening_cut_in_walls"])
+        self.assertEqual(summary["cut_count"], 1)
+        self.assertEqual(summary["uncut_count"], 1)
 
     def test_approval_requires_individual_token_and_persists_signed_record(self):
         worker_token = "worker-secret"
@@ -118,6 +131,22 @@ class ConverterOutputTests(unittest.TestCase):
                 httpd.shutdown()
                 thread.join()
                 httpd.server_close()
+
+
+class ConverterAvailabilityTests(unittest.TestCase):
+    def test_health_answers_while_a_conversion_holds_the_slot(self):
+        httpd = server.create_server(("127.0.0.1", 0))
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/health"
+            with server._conversion_slot():
+                with urllib.request.urlopen(url, timeout=5) as response:
+                    self.assertEqual(response.read(), b"ok")
+        finally:
+            httpd.shutdown()
+            thread.join()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

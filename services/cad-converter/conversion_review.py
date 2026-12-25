@@ -786,6 +786,7 @@ def review_ifc_file(
     recs: list | None = None,
     storeys: list | None = None,
     official_requested: bool = False,
+    model=None,
 ) -> dict:
     import ifcopenshell
     import ifcopenshell.util.placement
@@ -801,7 +802,8 @@ def review_ifc_file(
         "no_generated_elements_for_official": "not-run",
     }
     try:
-        model = ifcopenshell.open(ifc_path)
+        if model is None:
+            model = ifcopenshell.open(ifc_path)
     except (OSError, RuntimeError, ValueError, UnicodeDecodeError):
         checks["ifc_opens"] = "fail"
         review["verifications"].update(checks)

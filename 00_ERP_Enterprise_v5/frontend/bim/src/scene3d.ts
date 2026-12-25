@@ -14,6 +14,9 @@ export function fitCameraPose(camera: THREE.Vector3, target: THREE.Vector3, boun
   const direction = camera.clone().sub(target).normalize();
   return { target: center, position: center.clone().add(direction.multiplyScalar(size * padding).add(new THREE.Vector3(0, size * 0.4, 0))) };
 }
+export function interactionPixelRatio(fullPixelRatio: number) {
+  return Math.min(fullPixelRatio, 0.75);
+}
 export interface InteriorCameraView { position: THREE.Vector3; target: THREE.Vector3; }
 interface InteriorPoint2 { x: number; z: number; }
 
@@ -251,6 +254,8 @@ export class Viewer {
   private demoViewZone = "site";
   private lastFallbackDraw = 0;
   private mepVisibility = Object.fromEntries(MEP_DISCIPLINES.map((layer) => [layer, true])) as Record<MepLayer, boolean>;
+  private fullPixelRatio = 1;
+  private interactionPixelRatioTimer: number | null = null;
   selected: THREE.Mesh[] = []; wire = false; xray = false; isolate = false; section: number | null = null; facadeColor = 0xffffff;
   homePos = new THREE.Vector3(18, 14, 18); homeTarget = new THREE.Vector3(); bounds = new THREE.Box3(); frames = 0;
   private interior: { spaceExpressID: number; views: InteriorCameraView[]; index: number; savedPosition: THREE.Vector3; savedTarget: THREE.Vector3; savedFov: number; controlsEnabled: boolean; yaw: number; pitch: number } | null = null;
@@ -274,7 +279,8 @@ export class Viewer {
       const debugInfo = gl.getExtension("WEBGL_debug_renderer_info");
       const gpuName = debugInfo ? String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)) : "";
       const softwareGpu = /swiftshader|llvmpipe|software|basic render/i.test(gpuName);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, softwareGpu ? 0.85 : 1.5));
+      this.fullPixelRatio = Math.min(window.devicePixelRatio || 1, softwareGpu ? 0.85 : 1.5);
+      renderer.setPixelRatio(this.fullPixelRatio);
       if (softwareGpu) console.info("GPU de software detectada; se limita la resolución del visor para mejorar la fluidez.");
       this.renderer = renderer;
     } catch (error) {
@@ -303,7 +309,28 @@ export class Viewer {
       pmrem.dispose();
     }
     const sunDirection = new THREE.Vector3().setFromSphericalCoords(1, THREE.MathUtils.degToRad(52), THREE.MathUtils.degToRad(140));
-    this.cam.position.copy(this.homePos); this.controls = new OrbitControls(this.cam, canvas); this.controls.enableDamping = true; this.controls.dampingFactor = 0.07; this.controls.addEventListener("change", () => (this.dirty = true));
+    this.cam.position.copy(this.homePos);
+    this.controls = new OrbitControls(this.cam, canvas);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.07;
+    this.controls.addEventListener("start", () => {
+      if (this.interactionPixelRatioTimer !== null) window.clearTimeout(this.interactionPixelRatioTimer);
+      if (this.renderer) {
+        this.renderer.setPixelRatio(interactionPixelRatio(this.fullPixelRatio));
+        this.dirty = true;
+      }
+    });
+    this.controls.addEventListener("end", () => {
+      if (this.interactionPixelRatioTimer !== null) window.clearTimeout(this.interactionPixelRatioTimer);
+      this.interactionPixelRatioTimer = window.setTimeout(() => {
+        this.interactionPixelRatioTimer = null;
+        if (this.renderer) {
+          this.renderer.setPixelRatio(this.fullPixelRatio);
+          this.dirty = true;
+        }
+      }, 320);
+    });
+    this.controls.addEventListener("change", () => (this.dirty = true));
     canvas.addEventListener("pointerdown", (event) => {
       if (!this.interior || event.button !== 0) return;
       this.interiorPointer = { id: event.pointerId, x: event.clientX, y: event.clientY };
