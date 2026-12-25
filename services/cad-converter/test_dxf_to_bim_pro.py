@@ -856,6 +856,66 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(logger.statements, [])
         self.assertEqual(len(model.by_type("IfcWall")), 1)
 
+    def test_preserves_polyface_window_in_a_source_gap_between_wall_segments(self):
+        document = ezdxf.new("R12")
+        modelspace = document.modelspace()
+        face_indices = [
+            (0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+            (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+        ]
+
+        def add_box(layer, x0, x1, y0, y1, z0, z1):
+            points = [
+                (x0, y0, z0), (x1, y0, z0),
+                (x1, y1, z0), (x0, y1, z0),
+                (x0, y0, z1), (x1, y0, z1),
+                (x1, y1, z1), (x0, y1, z1),
+            ]
+            polyface = modelspace.add_polyface(dxfattribs={"layer": layer})
+            polyface.append_faces([
+                [points[index] for index in face]
+                for face in face_indices
+            ])
+            return polyface
+
+        add_box("A-MUROS", 0, 2, 0, 0.12, 2.95, 5.45)
+        add_box("A-MUROS", 3, 5, 0, 0.12, 2.95, 5.45)
+        add_box("A-MUROS", 2, 3, 0, 0.12, 2.95, 4.45)
+        add_box("A-MUROS", 2, 3, 0, 0.12, 5.05, 5.45)
+        add_box("A-VENTANAS", 2, 3, 0.04, 0.08, 4.45, 5.05)
+        stats = {}
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), "m", stats,
+        )
+
+        window = next(record for record in records if record.ifc_class == "IfcWindow")
+        self.assertEqual(window.psets["BIMPro_Source"]["GeometryStatus"], "SOURCE_POLYFACE_MESH")
+        self.assertNotIn("BIMPro_Window", window.psets)
+        self.assertAlmostEqual(min(point[2] for point in window.verts), 4.45)
+        self.assertAlmostEqual(max(point[2] for point in window.verts), 5.05)
+        self.assertEqual(
+            window.psets["BIMPro_Opening"]["WallCutStatus"],
+            "SOURCE_GEOMETRY_ALREADY_OPEN",
+        )
+        self.assertEqual(
+            window.psets["BIMPro_Opening"]["WallAssociationStatus"],
+            "SOURCE_GEOMETRY_SEGMENTED",
+        )
+        self.assertNotIn("WallHandle", window.psets["BIMPro_Opening"])
+        self.assertEqual(stats["wall_openings_source_geometry_cut_count"], 1)
+        self.assertEqual(stats["wall_openings_unapplied_count"], 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "segmented-window.ifc"
+            build_ifc(
+                records, default_storeys(), "Segmented window", "Test", "Test",
+                str(output), twin=False,
+            )
+            model = ifcopenshell.open(str(output))
+            self.assertEqual(len(model.by_type("IfcWindow")), 1)
+            self.assertEqual(len(model.by_type("IfcOpeningElement")), 0)
+
     def test_legacy_polygon_mesh_and_closed_3d_polyline_keep_source_surfaces(self):
         document = ezdxf.new("R12")
         modelspace = document.modelspace()
