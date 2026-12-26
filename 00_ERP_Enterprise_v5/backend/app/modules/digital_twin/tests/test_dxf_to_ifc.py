@@ -44,6 +44,39 @@ def test_post_to_converter_returns_ifc_and_report():
     assert report == {"status": "DRAFT", "quality": "REVIEW_REQUIRED"}
 
 
+@pytest.mark.asyncio
+async def test_ifc_entities_are_inserted_in_bounded_json_batches(monkeypatch):
+    monkeypatch.setattr(dxf_to_ifc, "IFC_ENTITY_BATCH_MAX_BYTES", 250)
+    monkeypatch.setattr(dxf_to_ifc, "IFC_ENTITY_BATCH_MAX_ROWS", 2)
+    payload_sizes = [1, 1, 100, 100, 1, 1]
+    entity_rows = [
+        {"express_id": index, "payload": "x" * size}
+        for index, size in enumerate(payload_sizes)
+    ]
+    calls = []
+
+    class FakeSession:
+        async def execute(self, statement, params):
+            calls.append((str(statement), params))
+
+    await dxf_to_ifc._insert_ifc_entities_in_batches(
+        FakeSession(), uuid4(), uuid4(), entity_rows,
+    )
+
+    assert len(calls) > 1
+    assert all("INSERT INTO twin_ifc_entities" in statement for statement, _ in calls)
+    assert all(
+        len(params["rows"].encode("utf-8")) <= 250
+        for _, params in calls
+    )
+    assert all(len(json.loads(params["rows"])) <= 2 for _, params in calls)
+    assert [
+        row
+        for _, params in calls
+        for row in json.loads(params["rows"])
+    ] == entity_rows
+
+
 def test_safe_stem_removes_paths_and_unsafe_characters():
     assert dxf_to_ifc._safe_stem(r"..\plans\Torre central!.dxf") == "Torre_central"
 
