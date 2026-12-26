@@ -1404,6 +1404,71 @@ def metrics(rec) -> tuple:
     return abs(A), abs(V), dims
 
 
+def _orient_closed_shells(rec: MeshRec) -> None:
+    """Orienta hacia fuera las caras de cada cuerpo cerrado.
+
+    Los 3DFACE de un DXF no garantizan un sentido de giro común, y el volumen
+    con signo de una malla así depende de dónde esté dibujada. Las superficies
+    abiertas o no manifold se dejan como llegaron.
+    """
+    ids: dict = {}
+    welded = [
+        tuple(ids.setdefault(tuple(round(float(c), 6) for c in rec.verts[i]), len(ids))
+              for i in triangle)
+        for triangle in rec.tris
+    ]
+    edges: dict = {}
+    for index, (a, b, c) in enumerate(welded):
+        for start, end in ((a, b), (b, c), (c, a)):
+            edges.setdefault(frozenset((start, end)), []).append((index, start, end))
+    neighbours: dict = {}
+    for uses in edges.values():
+        if len(uses) != 2:
+            continue
+        (first, a, b), (second, c, d) = uses
+        # Dos caras coherentes recorren la arista común en sentidos opuestos.
+        same_direction = (a, b) == (c, d)
+        neighbours.setdefault(first, []).append((second, same_direction))
+        neighbours.setdefault(second, []).append((first, same_direction))
+    open_faces = {use[0] for uses in edges.values() if len(uses) != 2 for use in uses}
+
+    tris = list(rec.tris)
+    flipped: dict = {}
+    for seed in range(len(tris)):
+        if seed in flipped:
+            continue
+        flipped[seed] = False
+        component, stack, consistent = [], [seed], True
+        while stack:
+            face = stack.pop()
+            component.append(face)
+            for other, same_direction in neighbours.get(face, ()):
+                wanted = flipped[face] ^ same_direction
+                if other not in flipped:
+                    flipped[other] = wanted
+                    stack.append(other)
+                elif flipped[other] != wanted:
+                    consistent = False
+        if not consistent or open_faces.intersection(component):
+            continue
+        for face in component:
+            if flipped[face]:
+                a, b, c = tris[face]
+                tris[face] = (a, c, b)
+        origin = rec.verts[tris[component[0]][0]]
+        volume = 0.0
+        for face in component:
+            p, q, r = ([rec.verts[i][k] - origin[k] for k in range(3)] for i in tris[face])
+            volume += (p[0] * (q[1] * r[2] - q[2] * r[1])
+                       + p[1] * (q[2] * r[0] - q[0] * r[2])
+                       + p[2] * (q[0] * r[1] - q[1] * r[0]))
+        if volume < 0:
+            for face in component:
+                a, b, c = tris[face]
+                tris[face] = (a, c, b)
+    rec.tris = tris
+
+
 def _is_closed_mesh(rec: MeshRec) -> bool:
     if not rec.tris:
         return False
@@ -6300,6 +6365,7 @@ def extract_meshes(doc, rules=None, storeys=None, unit_override="header", stats=
             for record in inferred_doors
         )
     for r in recs:
+        _orient_closed_shells(r)
         r.psets["BIMPro_Source"]["GUID"] = mesh_guid(r)
     log.info("Extraídos %d elementos de %d entidades DXF", len(recs), len(list(msp)))
     return recs

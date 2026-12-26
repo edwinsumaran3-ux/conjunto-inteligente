@@ -204,6 +204,33 @@ def test_builder_preserves_unit_and_description_for_an_unresolved_product():
     assert line["subtotal_average"] is None
 
 
+def test_missing_spaces_and_column_concrete_price_stay_visible():
+    budget = calculate_cs05_budget(
+        "unused.ifc",
+        {},
+        features=[
+            {
+                "global_id": "slab", "express_id": 1, "entity_class": "IfcSlab",
+                "name": "Losas 01", "storey": "Planta Baja", "footprint_area": 40,
+                "height": 0.15, "volume": 6,
+            },
+            {
+                "global_id": "column", "express_id": 2, "entity_class": "IfcColumn",
+                "name": "Columna", "storey": "Planta Baja", "height": 2.65, "volume": 0.2385,
+                "footprint_perimeter": 1.2,
+            },
+        ],
+    )
+
+    floor = next(line for line in budget["lines"] if line["code"] == "UNSPECIFIED_FLOOR_FINISH")
+    assert floor["work_quantity"] == Decimal("40")
+    assert floor["price_source"] == "NO_PRICE"
+    column = next(line for line in budget["lines"] if line["code"] == "CO-296")
+    assert column["unit"] == "m³"
+    assert column["price_source"] == "NO_PRICE"
+    assert "SPACES_NOT_MODELLED" in budget["summary"]["scope_gaps"]
+
+
 def test_budget_calculation_keeps_unspecified_roof_unpriced():
     budget = calculate_cs05_budget(
         "unused.ifc",

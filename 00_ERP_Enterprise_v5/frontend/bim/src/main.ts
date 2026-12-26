@@ -828,8 +828,13 @@ async function processSelectedCad(force = false) {
       selectedDxfRoofConfiguration,
       unitSelectionMode,
     );
-    const attachedAnalysis = await api.attachCadAgentAnalysis(conversion.conversion_id, analysis);
-    conversion.report = attachedAnalysis.report;
+    const attachedAnalysis = await api.attachCadAgentAnalysis(conversion.conversion_id, analysis)
+      // El IFC ya está registrado: un fallo al anexar el informe no debe impedir el takeoff.
+      .catch((error) => {
+        fail(error);
+        return null;
+      });
+    if (attachedAnalysis) conversion.report = attachedAnalysis.report;
     renderDxfConversionSummary(conversion.report);
     void startConversionTakeoff(conversion, takeoffSelection).catch(fail);
     const ifcBytes = await api.modelFile(conversion.model_version_id);
@@ -893,7 +898,7 @@ async function processSelectedCad(force = false) {
     }
     setMsg(ifcMessage);
     toast(ifcMessage, "info", 7000);
-    const result = `${ifcMessage} Análisis CAD incorporado al reporte de conversión · ${analysis.agents.length} roles` +
+    const result = `${ifcMessage} ${attachedAnalysis ? "Análisis CAD incorporado" : "Análisis CAD NO incorporado"} al reporte de conversión · ${analysis.agents.length} roles` +
       ` · ${warningCount} advertencia(s) DWG→DXF.`;
     statusText.textContent = result;
     setMsg(result);
