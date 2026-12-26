@@ -7,6 +7,7 @@ from backend.app.modules.reporting.application.takeoff_report import (
     _cs05_price_origin,
     build_takeoff_html,
     build_takeoff_workbook,
+    uses_fixed_cs05_template,
 )
 
 
@@ -433,3 +434,28 @@ def test_cs05_template_clears_example_area_when_area_is_unknown():
     )))
 
     assert workbook["Resumen"]["B5"].value is None
+
+
+def test_colombia_master_workbook_accepts_more_than_86_budget_lines():
+    run, quantities, comparisons = _sample()
+    run["summary"] = {"budget": {"country_code": "CO"}}
+    lines = [
+        {"chapter": "03 Estructura (IFC)", "item": f"Partida {index}", "code": f"C-{index}"}
+        for index in range(1, 201)
+    ]
+
+    content = build_takeoff_workbook(run, quantities, comparisons, lines, {})
+    budget = load_workbook(BytesIO(content))["PRESUPUESTO_IFC"]
+
+    assert not uses_fixed_cs05_template(run)
+    assert budget["C218"].value == "Partida 200"
+    assert budget["B4"].value == "=SUM(O19:O218)"
+
+
+@pytest.mark.parametrize("budget,expected", [
+    ({"country_code": "PE"}, True),
+    ({"country_code": "CO"}, False),
+    ({"country_code": "PE", "proposal_type": "IFC_QUANTITY_CATALOG_MATCH"}, False),
+])
+def test_line_limit_applies_only_to_the_fixed_template(budget, expected):
+    assert uses_fixed_cs05_template({"summary": {"budget": budget}}) is expected

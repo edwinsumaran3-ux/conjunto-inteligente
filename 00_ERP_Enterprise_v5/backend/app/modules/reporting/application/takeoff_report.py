@@ -51,6 +51,18 @@ def _scope_coverage_rows(coverage: dict[str, Any] | None) -> list[tuple[str, str
     return rows
 
 
+CS05_TEMPLATE_MAX_BUDGET_LINES = 86
+
+
+def uses_fixed_cs05_template(run: dict[str, Any]) -> bool:
+    """Only this workbook has a fixed number of budget rows."""
+    budget_summary = (run.get("summary") or {}).get("budget") or {}
+    return (
+        budget_summary.get("proposal_type") != "IFC_QUANTITY_CATALOG_MATCH"
+        and budget_summary.get("country_code") != "CO"
+    )
+
+
 def build_takeoff_workbook(
     run: dict[str, Any],
     quantities: list[dict[str, Any]],
@@ -607,8 +619,10 @@ def _build_cs05_template_workbook(
     assumptions = workbook["Supuestos"]
     budget = workbook["Presupuesto"]
     budget_summary = (run.get("summary") or {}).get("budget") or {}
-    if len(budget_lines) > 86:
-        raise ValueError("CS-05 workbook template supports at most 86 budget lines")
+    if len(budget_lines) > CS05_TEMPLATE_MAX_BUDGET_LINES:
+        raise ValueError(
+            f"CS-05 workbook template supports at most {CS05_TEMPLATE_MAX_BUDGET_LINES} budget lines"
+        )
 
     expected_chapters = [
         str(summary.cell(row, 1).value)
