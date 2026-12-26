@@ -331,14 +331,17 @@ def load_cs05_master_catalog(country_code: str = "CO") -> dict[str, dict[str, An
                 "currency": "COP",
                 "source_name": _MASTER_PRICE_BOOK_NAME,
                 "source_reference": f"Hoja PRECIOS · {row['source']}",
-                "tax_treatment": "UNKNOWN",
+                "tax_treatment": "INCLUDED" if row["source"] == "USUARIO" else "UNKNOWN",
                 "notes": (
+                    "Rango suministrado por el usuario antes de IVA, cargado con IVA del 19 % incluido; "
+                    "promedio tomado como punto medio. Confirmar con proveedor antes de contratar."
+                    if row["source"] == "USUARIO" else
                     "Precio importado del maestro suministrado. No declara fecha de cotización "
                     "ni tratamiento de IVA; confirmar con proveedor antes de contratar."
                 ),
             }
             for row in rows
-            if row["source"] == "CATÁLOGO" and row["price_status"] == "PRICED"
+            if row["source"] in {"CATÁLOGO", "USUARIO"} and row["price_status"] == "PRICED"
         }
 
 
@@ -364,7 +367,7 @@ def _load_complements(country_code: str = "CO") -> dict[str, dict[str, Any]]:
     if country_code == "CO":
         with _MASTER_PRICE_BOOK_PATH.open("r", encoding="utf-8-sig", newline="") as file:
             for row in csv.DictReader(file):
-                if row["source"] == "CATÁLOGO" or row["price_status"] != "PRICED":
+                if row["source"] in {"CATÁLOGO", "USUARIO"} or row["price_status"] != "PRICED":
                     continue
                 complements[row["code"]] = {
                     "name": row["name"],

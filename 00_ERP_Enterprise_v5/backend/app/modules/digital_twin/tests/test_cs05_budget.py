@@ -109,6 +109,11 @@ def test_master_price_book_is_colombian_fallback_and_keeps_source_uncertainty():
     assert catalog["CO-295"]["average"] == Decimal("490000")
     assert catalog["CO-295"]["maximum"] == Decimal("530000")
     assert catalog["CO-295"]["tax_treatment"] == "UNKNOWN"
+    # 585.000–625.000 COP antes de IVA, más 19 %.
+    assert catalog["CO-296"]["minimum"] == Decimal("696150")
+    assert catalog["CO-296"]["average"] == Decimal("719950")
+    assert catalog["CO-296"]["maximum"] == Decimal("743750")
+    assert catalog["CO-296"]["tax_treatment"] == "INCLUDED"
     assert "Maestro-SAP-Obra-CS05.xlsx" in catalog["CO-295"]["source_name"]
     assert complements["REF-EXCAVACION"]["source_name"] == "Maestro-SAP-Obra-CS05.xlsx"
     assert complements["REF-EXCAVACION"]["average"] == Decimal("55000")
