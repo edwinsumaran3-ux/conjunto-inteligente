@@ -14,10 +14,36 @@ from unittest.mock import patch
 
 import server
 from conversion_review import sign_report
-from server import _inferred_window_summary, _looks_like_dxf, _warning_count
+from server import (
+    _inferred_window_summary,
+    _looks_like_dxf,
+    _unpack_plan_bundle,
+    _warning_count,
+)
 
 
 class ConverterOutputTests(unittest.TestCase):
+    def test_unpacks_only_a_pdf_and_dxf_plan_bundle(self):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("source.dxf", b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n")
+            bundle.writestr("reference.pdf", b"%PDF-1.7\n")
+
+        dxf, pdf = _unpack_plan_bundle(archive.getvalue())
+
+        self.assertIn(b"SECTION", dxf)
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+
+    def test_rejects_plan_bundle_with_unexpected_files(self):
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("source.dxf", b"valid")
+            bundle.writestr("reference.pdf", b"%PDF-1.7\n")
+            bundle.writestr("../unexpected.txt", b"unexpected")
+
+        with self.assertRaisesRegex(ValueError, "solo source.dxf y reference.pdf"):
+            _unpack_plan_bundle(archive.getvalue())
+
     def test_accepts_dxf_with_entities_and_eof(self):
         self.assertTrue(_looks_like_dxf(b"0\nSECTION\n2\nHEADER\n0\nSECTION\n2\nENTITIES\n0\nLINE\n0\nENDSEC\n0\nEOF\n"))
 

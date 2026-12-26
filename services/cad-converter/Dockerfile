@@ -17,7 +17,7 @@ RUN curl --fail --location --silent --show-error \
 
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpcre2-8-0 libxml2 zlib1g \
+    libpcre2-8-0 libxml2 zlib1g tesseract-ocr tesseract-ocr-spa \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /usr/share/licenses/libredwg /usr/share/src/libredwg
 COPY --from=build /usr/local/bin/dwg2dxf /usr/local/bin/dwg2dxf
@@ -29,7 +29,7 @@ WORKDIR /app
 COPY requirements.lock /app/requirements.lock
 RUN python3 -m venv /opt/cad-converter \
     && /opt/cad-converter/bin/pip install --require-hashes --no-cache-dir --only-binary=:all: -r /app/requirements.lock
-COPY server.py dxf_to_ifc.py dxf_to_bim_pro.py dxf_preflight.py sanitation_assessment.py conversion_review.py /app/
+COPY server.py dxf_to_ifc.py dxf_to_bim_pro.py dxf_preflight.py sanitation_assessment.py conversion_review.py pdf_plan_reader.py /app/
 COPY vendor/three-r128.min.js /app/vendor/three-r128.min.js
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV HOME=/tmp

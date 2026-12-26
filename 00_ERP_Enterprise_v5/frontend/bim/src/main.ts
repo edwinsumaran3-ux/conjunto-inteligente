@@ -17,6 +17,7 @@ import { $, esc, icon, hydrateIcons, toast, sevClass } from "./ui";
 import { AuthAttemptGate, clearAuthSession, readAuthSession, saveAuthSession } from "../../src/authSession";
 import { configuredApiBase } from "../../src/apiBase";
 import { COMMUNITY_DEMO, COMMUNITY_DEMO_LANDMARKS, COMMUNITY_DEMO_ZONES } from "./communityDemo";
+import { selectTakeoffRuleset, TakeoffSelection } from "./takeoffSelection";
 
 hydrateIcons();
 const initialSession = readAuthSession();
@@ -365,8 +366,8 @@ function renderSelectedCadAvailability(cadFile: File) {
   $("cad-file-label").textContent = `Archivo seleccionado: ${cadFile.name}`;
   $("cad-conversion-notice").textContent = availability.enabled
     ? isDwg
-      ? "El DWG se convierte a DXF, se genera IFC4 3D y se registra como borrador."
-      : "El DXF se convierte a IFC4 3D y se abre en el visor."
+      ? "El DWG pasa a DXF y se convierte en IFC4 3D. Al registrar el IFC, el análisis de cantidades y presupuesto se ejecuta automáticamente en segundo plano y prepara el Excel."
+      : "El DXF se convierte en IFC4 3D. Al registrar el IFC, el análisis de cantidades y presupuesto se ejecuta automáticamente en segundo plano y prepara el Excel."
     : availability.message;
   if (availability.enabled) {
     if (selectedDxfUnitOverride === "auto") {
@@ -576,48 +577,41 @@ function renderDxfConversionSummary(report: DxfToIfcConversion["report"]) {
   container.append(section);
 }
 
-type TakeoffSelection = {
-  countryCode: "CO" | "PE";
-  rulesetVersion: string;
-};
-
-function selectedTakeoffRuleset(filename: string): TakeoffSelection | null {
+function selectedTakeoffRuleset(filename: string): TakeoffSelection {
   const profile = $<HTMLSelectElement>("cad-budget-profile").value;
-  const requested = profile === "cs05-diagnostic-v1" || (
-    profile === "auto"
-    && /(?:^|[^a-z0-9])(?:cs[\s_-]?0?5|casa[\s_-]?cs[\s_-]?0?5)(?=$|[^a-z0-9])/i.test(filename)
-  );
-  if (!requested) return null;
-
   const countryCode = $<HTMLSelectElement>("cad-budget-country").value;
-  if (countryCode !== "CO" && countryCode !== "PE") {
-    toast("El IFC se importará sin presupuesto preliminar. Elige Perú o Colombia para iniciar ese cálculo.", "info", 6000);
-    return null;
-  }
-  return {
-    countryCode,
-    rulesetVersion: countryCode === "PE" ? "cs05-diagnostic-v1-pe" : "cs05-diagnostic-v1",
-  };
+  return selectTakeoffRuleset(filename, profile, countryCode);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function downloadTakeoffArtifact(runId: string, format: "xlsx" | "html") {
-  void api.downloadTakeoffReport(runId, format).then((blob) => {
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `takeoff-${runId}.${format}`;
-    anchor.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
-  }).catch(fail);
+async function downloadTakeoffArtifact(runId: string, format: "xlsx" | "html"): Promise<void> {
+  const blob = await api.downloadTakeoffReport(runId, format);
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `takeoff-${runId}.${format}`;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-async function startCs05DiagnosticTakeoff(
+function appendTakeoffDownloadButtons(section: HTMLElement, runId: string) {
+  for (const format of ["xlsx", "html"] as const) {
+    const download = document.createElement("button");
+    download.type = "button";
+    download.className = "btn small";
+    download.textContent = `Descargar ${format === "xlsx" ? "Excel" : "informe HTML"}`;
+    download.addEventListener("click", () => {
+      void downloadTakeoffArtifact(runId, format).catch(fail);
+    });
+    section.append(download);
+  }
+}
+
+async function startConversionTakeoff(
   conversion: DxfToIfcConversion,
-  sourceFile: File,
   selection: TakeoffSelection,
 ) {
   if (!conversion.model_version_id || !conversion.cde_document_id || !conversion.sha256) {
@@ -626,10 +620,12 @@ async function startCs05DiagnosticTakeoff(
   const container = $("cad-preflight-results");
   const section = document.createElement("section");
   const heading = document.createElement("h3");
-  heading.textContent = `Presupuesto preliminar · ${selection.countryCode === "CO" ? "Colombia" : "Perú"}`;
+  heading.textContent = selection.countryCode
+    ? `Presupuesto preliminar · ${selection.countryCode === "CO" ? "Colombia" : "Perú"}`
+    : "Metrados IFC · Excel";
   const status = document.createElement("p");
   status.setAttribute("role", "status");
-  status.textContent = "Enviando el IFC saneado al motor de metrados y costeo…";
+  status.textContent = "Enviando el IFC al motor para generar el Excel…";
   section.append(heading, status);
   container.hidden = false;
   container.append(section);
@@ -643,14 +639,11 @@ async function startCs05DiagnosticTakeoff(
   activeTakeoff = { modelVersionId: conversion.model_version_id, runId: run.run_id };
   status.textContent = `Takeoff ${run.run_id} · ${run.status}. Consultando el resultado…`;
 
-  for (let attempt = 0; attempt < 120; attempt += 1) {
-    if (selectedCadFile !== sourceFile) {
-      status.textContent = `El takeoff ${run.run_id} continúa en segundo plano en la plataforma.`;
-      return;
-    }
+  while (true) {
     const result = await api.takeoffRun(run.run_id);
     if (result.status === "failed") {
       status.textContent = `Falló el cálculo ${run.run_id}: ${result.error_code ?? "error sin código"}.`;
+      toast(status.textContent, "bad");
       return;
     }
     if (result.status === "completed" || result.status === "completed_with_warnings") {
@@ -662,25 +655,24 @@ async function startCs05DiagnosticTakeoff(
         ? budget.unpriced_lines
         : null;
       status.textContent = pricedLines === null
-        ? `Takeoff ${run.run_id} · ${result.costing_status ?? "estado de costeo no informado"}.`
+        ? `Takeoff ${run.run_id} · ${result.costing_status ?? "metrados IFC listos"}.`
         : `Takeoff ${run.run_id} · ${result.costing_status} · ${pricedLines} partidas con precio${unpricedLines === null ? "" : ` · ${unpricedLines} sin precio`}. Propuesta no contractual.`;
-      for (const format of ["xlsx", "html"] as const) {
-        const download = document.createElement("button");
-        download.type = "button";
-        download.className = "btn small";
-        download.textContent = `Descargar presupuesto ${format.toUpperCase()}`;
-        download.addEventListener("click", () => downloadTakeoffArtifact(run.run_id, format));
-        section.append(download);
+      appendTakeoffDownloadButtons(section, run.run_id);
+      try {
+        await downloadTakeoffArtifact(run.run_id, "xlsx");
+        status.textContent += " Excel generado y descargado.";
+      } catch (error) {
+        status.textContent += " No se pudo descargar automáticamente; usa el botón Excel.";
+        fail(error);
       }
       return;
     }
     status.textContent = `Takeoff ${run.run_id} · ${result.status} · esperando el motor de costeo…`;
     await new Promise<void>((resolve) => window.setTimeout(resolve, 3000));
   }
-  status.textContent = `Takeoff ${run.run_id} sigue procesándose. El resultado estará disponible en la plataforma al finalizar.`;
 }
 
-async function startImportedCs05DiagnosticTakeoff(
+async function startImportedConversionTakeoff(
   imported: IfcImportResult,
   filename: string,
   selection: TakeoffSelection,
@@ -692,9 +684,9 @@ async function startImportedCs05DiagnosticTakeoff(
     `ifc-cs05:${crypto.randomUUID()}`,
   );
   activeTakeoff = { modelVersionId: imported.model_version_id, runId: run.run_id };
-  setMsg(`IFC importado al gemelo. Takeoff ${run.run_id} · ${run.status}; consultando presupuesto CS-05…`);
+  setMsg(`IFC importado al gemelo. Takeoff ${run.run_id} · ${run.status}; preparando el Excel…`);
 
-  for (let attempt = 0; attempt < 120; attempt += 1) {
+  while (true) {
     const result = await api.takeoffRun(run.run_id);
     if (result.status === "failed") {
       const message = `Falló el presupuesto de ${filename} (${run.run_id}): ${result.error_code ?? "error sin código"}.`;
@@ -711,15 +703,25 @@ async function startImportedCs05DiagnosticTakeoff(
         ? budget.unpriced_lines
         : null;
       const message = pricedLines === null
-        ? `IFC importado. Takeoff ${run.run_id} · ${result.costing_status ?? "estado de costeo no informado"}.`
-        : `IFC importado. Takeoff ${run.run_id} · ${result.costing_status} · ${pricedLines} partidas con precio${unpricedLines === null ? "" : ` · ${unpricedLines} sin precio`}. Usa Informe HTML o Excel para descargar.`;
+        ? `IFC importado. Takeoff ${run.run_id} · ${result.costing_status ?? "metrados IFC listos"}.`
+        : `IFC importado. Takeoff ${run.run_id} · ${result.costing_status} · ${pricedLines} partidas con precio${unpricedLines === null ? "" : ` · ${unpricedLines} sin precio`}.`;
       setMsg(message);
+      const section = document.createElement("section");
+      appendTakeoffDownloadButtons(section, run.run_id);
+      $("cad-preflight-results").hidden = false;
+      $("cad-preflight-results").append(section);
+      try {
+        await downloadTakeoffArtifact(run.run_id, "xlsx");
+        setMsg(`${message} Excel generado y descargado.`);
+      } catch (error) {
+        setMsg(`${message} No se pudo descargar automáticamente; usa el botón Excel.`);
+        fail(error);
+      }
       toast(message, "ok", 7000);
       return;
     }
     await new Promise<void>((resolve) => window.setTimeout(resolve, 3000));
   }
-  setMsg(`Takeoff ${run.run_id} sigue procesándose en la plataforma. Los informes estarán disponibles al completarse.`);
 }
 
 async function processSelectedCad(force = false) {
@@ -829,11 +831,7 @@ async function processSelectedCad(force = false) {
     const attachedAnalysis = await api.attachCadAgentAnalysis(conversion.conversion_id, analysis);
     conversion.report = attachedAnalysis.report;
     renderDxfConversionSummary(conversion.report);
-    if (takeoffSelection) {
-      void startCs05DiagnosticTakeoff(conversion, file, takeoffSelection).catch((error) => {
-        fail(error);
-      });
-    }
+    void startConversionTakeoff(conversion, takeoffSelection).catch(fail);
     const ifcBytes = await api.modelFile(conversion.model_version_id);
     await showModel(ifcBytes, conversion.filename);
     await refreshModels(true);
@@ -856,9 +854,9 @@ async function processSelectedCad(force = false) {
     const annotationMessage = annotationCount === undefined
       ? ""
       : ` · ${annotationCount} anotaciones 2D omitidas del modelo`;
-    const costingMessage = takeoffSelection
+    const costingMessage = takeoffSelection.countryCode
       ? ` · presupuesto ${takeoffSelection.countryCode} enviado a la plataforma`
-      : "";
+      : " · Excel de metrados IFC solicitado";
     const ifcMessage = `IFC4 Pro en estado ${conversion.report.quality} · ${conversion.report.converted_entity_count} elementos 3D · ${conversion.report.space_count ?? 0} espacios · ${excludedCount} entidades excluidas con trazabilidad${annotationMessage}${unitMessage}${slabMessage}${costingMessage} · propuesta preliminar: requiere revisión profesional y no es presupuesto contractual.`;
     const status = $("convert-dwg-status");
     const statusText = document.createTextNode(ifcMessage);
@@ -2125,9 +2123,7 @@ $<HTMLInputElement>("file").addEventListener("change", async (e) => {
   if (!validateProfessionalSubmission()) return;
   try { const takeoffSelection = selectedTakeoffRuleset(f.name); const bytes = new Uint8Array(await f.arrayBuffer()); await showModel(bytes, f.name); if (!connected()) { toast("Modelo cargado solo en el visor. Inicia sesión para importarlo al gemelo.", "info"); return; }
     setMsg("Importando al gemelo digital…"); const imported = await api.importIfc(new TextDecoder().decode(bytes), f.name); toast("IFC importado al gemelo", "ok"); await refreshModels(true); await Promise.all([loadGraph(), kpis()]);
-    if (takeoffSelection) {
-      void startImportedCs05DiagnosticTakeoff(imported, f.name, takeoffSelection).catch(fail);
-    }
+    void startImportedConversionTakeoff(imported, f.name, takeoffSelection).catch(fail);
   } catch (er) { loading(false); fail(er); }
 });
 $<HTMLInputElement>("cad-file").addEventListener("change", (e) => {

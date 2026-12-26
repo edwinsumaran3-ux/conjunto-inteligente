@@ -5,6 +5,7 @@ from backend.app.modules.digital_twin.domain.cs05_budget import (
     _budget_summary,
     _load_complements,
     calculate_cs05_budget,
+    load_cs05_master_catalog,
     load_cs05_ruleset,
 )
 
@@ -98,6 +99,54 @@ def test_builder_preserves_purchase_rounding_and_observed_price_range():
     assert line["price_source"] == "CATALOG"
     assert line["price_observation_id"] == "observation-1"
     assert line["source_global_ids"] == ["guid-a", "guid-b"]
+
+
+def test_master_price_book_is_colombian_fallback_and_keeps_source_uncertainty():
+    catalog = load_cs05_master_catalog()
+    complements = _load_complements()
+
+    assert catalog["CO-295"]["minimum"] == Decimal("450000")
+    assert catalog["CO-295"]["average"] == Decimal("490000")
+    assert catalog["CO-295"]["maximum"] == Decimal("530000")
+    assert catalog["CO-295"]["tax_treatment"] == "UNKNOWN"
+    assert "Maestro-SAP-Obra-CS05.xlsx" in catalog["CO-295"]["source_name"]
+    assert complements["REF-EXCAVACION"]["source_name"] == "Maestro-SAP-Obra-CS05.xlsx"
+    assert complements["REF-EXCAVACION"]["average"] == Decimal("55000")
+    assert load_cs05_master_catalog("PE") == {}
+
+
+def test_tenant_catalog_observation_takes_precedence_over_master_estimate():
+    builder = _BudgetBuilder(
+        catalog={
+            "CO-295": {
+                "name": "Concreto contratado",
+                "unit": "m³",
+                "minimum": Decimal("800"),
+                "average": Decimal("900"),
+                "maximum": Decimal("1000"),
+                "source_name": "Tenant verified catalog",
+            },
+        },
+        complements={
+            "CO-295": {
+                "name": "Maestro estimate",
+                "unit": "m³",
+                "minimum": Decimal("400"),
+                "average": Decimal("500"),
+                "maximum": Decimal("600"),
+                "source": "ESTIMATED",
+                "source_name": "Maestro SAP",
+                "line_type": "Material",
+            },
+        },
+        waste={},
+    )
+
+    builder.add("03 Estructura", "Concreto", "CO-295", 1, "geometría IFC")
+
+    assert builder.lines[0]["price_source"] == "CATALOG"
+    assert builder.lines[0]["unit_price_average"] == Decimal("900")
+    assert builder.lines[0]["price_source_name"] == "Tenant verified catalog"
 
 
 def test_builder_normalizes_catalog_price_strings_before_subtotal_calculation():
@@ -213,7 +262,7 @@ def test_cs05_scope_coverage_counts_doors_and_windows_from_extracted_features():
     assert "WATER_SYSTEM_NOT_MODELED" in budget["summary"]["scope_gaps"]
 
 
-def test_budget_classifies_named_intermediate_slab_and_excludes_garage_from_residential_area():
+def test_budget_classifies_named_slabs_without_inferring_built_area():
     slabs = [
         ("Firme / losa PB", "Planta Baja", "47.061", "7.059", "0.15"),
         ("Piso cochera", "Planta Baja", "21.034", "2.103", "0.10"),
@@ -238,13 +287,115 @@ def test_budget_classifies_named_intermediate_slab_and_excludes_garage_from_resi
         if line["item"] == "Concreto 3000 psi entrepisos y losa azotea"
     )
 
-    assert summary["built_area_m2"] == Decimal("115.810")
-    assert summary["built_area_breakdown_m2"] == {
-        "planta_baja_firme": Decimal("47.061"),
-        "entrepiso": Decimal("68.749"),
+    assert summary["built_area_m2"] is None
+    assert summary["built_area_breakdown_m2"] is None
+    assert summary["slab_area_breakdown_m2"] == {
+        "planta_baja": Decimal("47.061"),
+        "entrepiso_y_niveles_superiores": Decimal("68.749"),
         "cochera_separada": Decimal("21.034"),
     }
+    assert summary["slab_footprint_area_m2"] == Decimal("136.844")
+    assert summary["built_area_method"] == "MASTER_AREA_SCHEDULE_REQUIRED"
+    assert summary["area_cost_per_m2_available"] is False
     assert slab_concrete["work_quantity"] == Decimal("26.680")
+
+
+def test_unlabeled_ifc_slabs_use_measured_footprints_and_report_missing_levels():
+    features = []
+    slab_specs = [
+        ("Planta 3", "2.65", [("13.845", "0.692"), ("34.090", "1.705"), ("1.505", "0.075")]),
+        ("Planta 4", "5.45", [("13.845", "0.692"), ("34.090", "1.704"), ("1.505", "0.075")]),
+    ]
+    express_id = 1
+    for storey, elevation, slabs in slab_specs:
+        for footprint, volume in slabs:
+            features.append({
+                "global_id": f"slab-{express_id}",
+                "express_id": express_id,
+                "entity_class": "IfcSlab",
+                "name": f"Losas {express_id:02d}",
+                "storey": storey,
+                "storey_elevation_m": Decimal(elevation),
+                "footprint_area": Decimal(footprint),
+                "footprint_perimeter": Decimal("30"),
+                "height": Decimal("0.05"),
+                "volume": Decimal(volume),
+            })
+            express_id += 1
+    for index, storey in enumerate(("Planta 1", "Planta Alta", "Planta 5", "Planta 6"), start=20):
+        features.append({
+            "global_id": f"beam-{index}",
+            "express_id": index,
+            "entity_class": "IfcBeam",
+            "name": "Viga",
+            "storey": storey,
+            "volume": Decimal("0"),
+        })
+
+    budget = calculate_cs05_budget("unused.ifc", {}, features=features)
+    summary = budget["summary"]
+
+    assert summary["built_area_m2"] is None
+    assert summary["slab_footprint_area_m2"] == Decimal("98.880")
+    assert summary["built_area_method"] == "MASTER_AREA_SCHEDULE_REQUIRED"
+    assert summary["area_cost_per_m2_available"] is False
+    assert summary["slab_storey_coverage"]["represented_count"] == 2
+    assert summary["slab_storey_coverage"]["model_count"] == 6
+    assert summary["scope_complete"] is False
+    assert "SLABS_MISSING_FROM_IFC_LEVELS" in summary["scope_gaps"]
+    assert any(line["item"] == "Concreto 3000 psi losas de niveles superiores IFC" for line in budget["lines"])
+    assert any(line["item"] == "Concreto 3000 psi losa del nivel inferior IFC" for line in budget["lines"])
+
+
+def test_architectural_dxf_slab_footprints_are_not_treated_as_built_area():
+    features = []
+    floor_levels = [
+        ("Planta Baja", "0", "83.930", "12.590", "ARQ_PLACAS"),
+        ("Planta 3", "2.65", "49.621", "2.481", "ARQ_PLACAS"),
+        ("Planta 3", "2.65", "49.440", "2.472", "EST_LOSA"),
+        ("Planta 4", "5.45", "49.621", "2.481", "ARQ_PLACAS"),
+        ("Planta 4", "5.45", "49.440", "2.472", "EST_LOSA"),
+    ]
+    for index, (storey, elevation, area, volume, layer) in enumerate(floor_levels, start=1):
+        features.append({
+            "global_id": f"slab-{index}",
+            "express_id": index,
+            "entity_class": "IfcSlab",
+            "name": f"Placas {index}",
+            "storey": storey,
+            "storey_elevation_m": Decimal(elevation),
+            "source_dxf_layer": layer,
+            "footprint_area": Decimal(area),
+            "footprint_perimeter": Decimal("30"),
+            "height": Decimal("0.05"),
+            "volume": Decimal(volume),
+        })
+
+    budget = calculate_cs05_budget("unused.ifc", {}, features=features)
+    summary = budget["summary"]
+    upper_mesh = next(
+        line for line in budget["lines"]
+        if line["item"] == "Malla electrosoldada 6x6-10/10 entrepiso IFC"
+    )
+
+    assert summary["built_area_m2"] is None
+    assert summary["built_area_breakdown_m2"] is None
+    assert summary["slab_footprint_area_m2"] == Decimal("183.172")
+    assert summary["slab_area_breakdown_m2"] == {
+        "planta_baja": Decimal("83.930"),
+        "entrepiso_y_niveles_superiores": Decimal("99.242"),
+        "cochera_separada": Decimal("0"),
+    }
+    assert summary["built_area_method"] == "MASTER_AREA_SCHEDULE_REQUIRED"
+    assert summary["area_cost_per_m2_available"] is False
+    assert summary["slab_storey_coverage"]["coverage_basis"] == "ARQ_PLACAS"
+    assert summary["slab_storey_coverage"]["missing_storeys"] == []
+    assert "SLABS_MISSING_FROM_IFC_LEVELS" not in summary["scope_gaps"]
+    assert upper_mesh["source_global_ids"] == ["slab-2", "slab-4"]
+    assert not any(line["code"] == "REF-LIMPIEZA" for line in budget["lines"])
+    assert "built_area_requires_master_schedule" in {
+        alert["code"] for alert in budget["alerts"]
+    }
 
 
 def test_estimated_and_catalog_cost_shares_remain_separate():

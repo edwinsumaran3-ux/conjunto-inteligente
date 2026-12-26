@@ -107,6 +107,25 @@ async def _load_catalog(
     return catalog
 
 
+def _with_cs05_master_fallback(
+    catalog: dict[str, dict[str, Any]],
+    country_code: str,
+) -> dict[str, dict[str, Any]]:
+    if country_code != "CO":
+        return catalog
+    from backend.app.modules.digital_twin.domain.cs05_budget import load_cs05_master_catalog
+
+    merged = dict(catalog)
+    for code, master_price in load_cs05_master_catalog().items():
+        observed_price = merged.get(code)
+        if observed_price is None or not all(
+            observed_price.get(key) is not None
+            for key in ("minimum", "average", "maximum")
+        ):
+            merged[code] = master_price
+    return merged
+
+
 async def _claim_one(
     session_factory: async_sessionmaker[AsyncSession],
     tenant_id: UUID,
@@ -381,6 +400,8 @@ async def process_one(
             )
             if country_code:
                 catalog = await _load_catalog(session_factory, job["tenant_id"], country_code)
+                if ruleset_version == "cs05-diagnostic-v1" and country_code == "CO":
+                    catalog = _with_cs05_master_fallback(catalog, country_code)
                 if ruleset_version in CS05_RULESET_COUNTRIES:
                     from backend.app.modules.digital_twin.domain.cs05_budget import calculate_cs05_budget
 

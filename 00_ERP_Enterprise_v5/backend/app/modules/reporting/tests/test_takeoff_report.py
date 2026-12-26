@@ -190,6 +190,12 @@ def test_cs05_budget_report_contains_live_cost_formulas_and_provenance():
             "ruleset_status": "proposed",
             "unpriced_lines": 0,
             "built_area_m2": "115.81",
+            "built_area_method": "IFC_SLAB_FOOTPRINT_BY_STOREY",
+            "slab_storey_coverage": {
+                "represented_count": 2,
+                "model_count": 6,
+                "missing_storeys": ["Planta 1", "Planta Alta", "Planta 5", "Planta 6"],
+            },
             "lot_area_m2": "97.5",
             "lot_area_source": "IfcSite.Name: Lote 7.50 x 13.00",
             "built_area_breakdown_m2": {
@@ -318,68 +324,59 @@ def test_cs05_budget_report_contains_live_cost_formulas_and_provenance():
 
     content = build_takeoff_workbook(run, quantities, comparisons, budget_lines, inventory)
     workbook = load_workbook(BytesIO(content), data_only=False)
-    budget = workbook["Presupuesto"]
+    budget = workbook["PRESUPUESTO_IFC"]
 
-    assert workbook.sheetnames == [
-        "Resumen", "Supuestos", "Presupuesto", "Cantidades_IFC",
-        "Catalogo_usado", "Excluidos", "Alertas",
-    ]
-    assert budget["B5"].value == "03 Estructura (IFC)"
-    assert budget["D5"].value == "CO-295"
-    assert budget["K5"].value == 1
-    assert budget["N5"].value.startswith("=IF(M5=")
-    assert budget["S5"].value == "=N5*P5"
-    assert budget["B7"].value is None
-    assert workbook["Resumen"]["C28"].value.startswith("=SUMIFS")
-    assert workbook["Supuestos"]["B5"].value == 0.08
-    assert "dic-2026" not in workbook["Resumen"]["A2"].value
-    assert workbook["Resumen"]["A5"].value == "Área construida residencial (firme PB + entrepiso), m²"
-    assert workbook["Resumen"]["B5"].value == 115.81
-    assert "cochera separada: 21.03 m²" in workbook["Resumen"]["B5"].comment.text
-    assert workbook["Resumen"]["B6"].value == 97.5
-    assert "IfcSite.Name" in workbook["Resumen"]["B6"].comment.text
-    assert "1 ventanas" in workbook["Resumen"]["A10"].value
-    assert "1 espacio (1 sin geometría)" in workbook["Resumen"]["A10"].value
-    assert workbook["Cantidades_IFC"]["A6"].value == "Muro exterior"
-    assert workbook["Cantidades_IFC"]["E6"].value == 8
-    assert workbook["Cantidades_IFC"]["F6"].value == 6
-    space_row = next(
-        row for row in workbook["Cantidades_IFC"].iter_rows()
-        if row[0].value == "Sala"
-    )
-    assert space_row[2].value is None
-    assert space_row[3].value is None
-    assert "no declara representación geométrica" in space_row[0].comment.text
+    assert len(workbook.sheetnames) == 39
+    assert {
+        "ELEMENTOS", "PRECIOS", "EXPLOSION", "COMPRAS", "SISMO_PRO",
+        "IFC_GEOMETRIA", "IFC_METRADOS", "IFC_COMPARACIONES",
+    }.issubset(workbook.sheetnames)
+    assert budget["D19"].value == "CO-295"
+    assert budget["I19"].value == 1
+    assert budget["K19"].value == "=ROUND(I19*(1+J19),2)"
+    assert budget["O19"].value == '=IF(OR(K19="",L19=""),"",K19*L19)'
+    assert budget["B4"].value == "=SUM(O19:O20)"
+    assert budget["B5"].value == "=B4*$F$11"
+    assert budget["F15"].value == 115.81
+    assert budget["F17"].value == "2/6"
+    assert budget["G17"].value == 1 / 3
+    assert budget["H17"].value is False
+    assert budget["B10"].value == '=IF(AND($F$15>0,$H$17=TRUE),B9/$F$15,"")'
+    assert workbook["PRECIOS"]["F5"].value == 490000
+    assert workbook["EXPLOSION"]["K4"].value.startswith("=")
+    assert workbook["EXPLOSION"]["H4"].value is None
+    assert workbook["PROYECTO"]["B4"].value is None
+    assert workbook["ELEMENTOS"]["A4"].value is None
+    assert workbook["MUROS"]["A4"].value is None
+    assert workbook["VANOS"]["C4"].value is None
+    assert "PLANTILLA" in workbook["MODAL_ETABS_UIS"]["A1"].value
+    for source_sheet in ("MODAL_ETABS_UIS", "REFERENCIAS_MODAL"):
+        for row in workbook[source_sheet].iter_rows():
+            for cell in row:
+                assert cell.hyperlink is None
+                if isinstance(cell.value, str):
+                    assert "alma mater" not in cell.value.casefold()
+                    assert "artemis" not in cell.value.casefold()
+                    assert "noesis.uis.edu.co" not in cell.value.casefold()
+    assert workbook["IFC_GEOMETRIA"]["A4"].value == "guid-1"
+    assert workbook["IFC_GEOMETRIA"]["C5"].value == "IfcWindow"
+    assert workbook["IFC_METRADOS"]["A4"].value == "<script>"
+    assert workbook["IFC_COMPARACIONES"]["J4"].value == "conflict"
     assert any(
-        row[1].value == "Espacios sin geometría"
-        for row in workbook["Alertas"].iter_rows()
+        row[0].value == "Espacio sin geometría" and row[3].value == "space-guid"
+        for row in workbook["IFC_AUDITORIA"].iter_rows()
     )
-    assert workbook["Catalogo_usado"]["A5"].value == "CO-295"
     assert any(
-        row[1].value == "Cobertura IFC · Agua potable y sanitaria"
-        and "CONCEPTUAL_ONLY" in row[2].value
-        for row in workbook["Alertas"].iter_rows()
+        row[0].value == "Área" and row[1].value == "MEDIDA PARCIAL"
+        for row in workbook["IFC_AUDITORIA"].iter_rows()
     )
-    assert workbook["Catalogo_usado"]["A6"].value is None
-    assert workbook["Excluidos"]["B5"].value == "Silla"
-    assert not any(
-        cell.value == "Muro poniente"
-        for row in workbook["Cantidades_IFC"].iter_rows()
-        for cell in row
-    )
-    assert not any(
-        cell.value == "CO-297"
-        for row in workbook["Catalogo_usado"].iter_rows()
-        for cell in row
-    )
-    assert not any(
-        cell.value == "Pantalla"
-        for row in workbook["Excluidos"].iter_rows()
-        for cell in row
+    assert any(
+        row[0].value == "Elemento fuera de partidas" and "Silla" in str(row[4].value)
+        for row in workbook["IFC_AUDITORIA"].iter_rows()
     )
     assert not any(
         cell.value == "Perú"
-        for row in workbook["Alertas"].iter_rows()
+        for row in workbook["IFC_AUDITORIA"].iter_rows()
         for cell in row
     )
     with pytest.raises(ValueError, match="source IFC inventory"):
@@ -392,3 +389,47 @@ def test_cs05_budget_report_contains_live_cost_formulas_and_provenance():
     assert "Costo promedio por capítulo" in html
     assert "Cobertura BIM, puertas, ventanas y disciplinas" in html
     assert "CONCEPTUAL_ONLY" in html
+
+
+def test_master_workbook_does_not_present_unidentified_ifc_area_as_zero_cost_per_m2():
+    run, quantities, comparisons = _sample()
+    run["ruleset_version"] = "cs05-diagnostic-v1"
+    run["summary"] = {
+        "budget": {
+            "country_code": "CO",
+            "built_area_m2": 0,
+        },
+    }
+
+    workbook = load_workbook(BytesIO(build_takeoff_workbook(
+        run, quantities, comparisons, budget_lines=[], cs05_inventory={},
+    )))
+
+    assert workbook["PRESUPUESTO_IFC"]["F15"].value is None
+    assert workbook["PRESUPUESTO_IFC"]["B10"].value == '=IF(AND($F$15>0,$H$17=TRUE),B9/$F$15,"")'
+    assert any(
+        row[0].value == "Área" and row[1].value == "NO DETERMINABLE"
+        for row in workbook["IFC_AUDITORIA"].iter_rows()
+    )
+    assert any(
+        row[0].value == "Maestro fuente"
+        and row[1].value == "PLANTILLA SANITIZADA"
+        for row in workbook["IFC_AUDITORIA"].iter_rows()
+    )
+
+
+def test_cs05_template_clears_example_area_when_area_is_unknown():
+    run, quantities, comparisons = _sample()
+    run["summary"] = {
+        "budget": {
+            "country_code": "PE",
+            "currency": "PEN",
+            "built_area_m2": None,
+        },
+    }
+
+    workbook = load_workbook(BytesIO(build_takeoff_workbook(
+        run, quantities, comparisons, budget_lines=[], cs05_inventory={},
+    )))
+
+    assert workbook["Resumen"]["B5"].value is None
