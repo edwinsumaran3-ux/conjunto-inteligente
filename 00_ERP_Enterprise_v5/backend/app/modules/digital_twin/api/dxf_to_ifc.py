@@ -35,6 +35,8 @@ MAX_IFC_BYTES = 150 * 1024 * 1024
 MAX_BIM_PRO_BYTES = 200 * 1024 * 1024
 MAX_CONVERSION_REPORT_BYTES = 16 * 1024 * 1024
 MAX_CAD_AGENT_ANALYSIS_BYTES = 2 * 1024 * 1024
+IFC_ENTITY_BATCH_MAX_BYTES = 1024 * 1024
+IFC_ENTITY_BATCH_MAX_ROWS = 500
 CONVERTER_TIMEOUT_SECONDS = 300
 BIM_PRO_VERSION = "2.7.9"
 ROOF_CONFIGURATIONS = {
@@ -43,6 +45,64 @@ ROOF_CONFIGURATIONS = {
     "residential-slabs-015-pitched",
     "none",
 }
+
+
+async def _insert_ifc_entities_in_batches(
+    session: AsyncSession,
+    tenant: UUID,
+    model_version_id: UUID,
+    entity_rows: list[dict],
+) -> None:
+    statement = text(
+        """
+        INSERT INTO twin_ifc_entities(
+            tenant_id, model_version_id, express_id, entity_type,
+            global_id, name, object_type, attributes, properties, node_id
+        )
+        SELECT :tenant, :model_version, x.express_id, x.entity_type,
+               x.global_id, x.name, x.object_type, x.attributes::jsonb,
+               x.properties::jsonb, x.node_id::uuid
+        FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(
+            express_id int, entity_type text, global_id text, name text,
+            object_type text, attributes jsonb, properties jsonb, node_id text
+        )
+        """
+    )
+    batch: list[str] = []
+    batch_bytes = 2
+
+    async def insert_batch() -> None:
+        await session.execute(
+            statement,
+            {
+                "tenant": tenant,
+                "model_version": model_version_id,
+                "rows": "[" + ",".join(batch) + "]",
+            },
+        )
+
+    for row in entity_rows:
+        serialized_row = json.dumps(row, separators=(",", ":"))
+        row_bytes = len(serialized_row.encode("utf-8"))
+        if row_bytes + 2 > IFC_ENTITY_BATCH_MAX_BYTES:
+            raise HTTPException(
+                status_code=502,
+                detail="Una entidad IFC excede el tamaño máximo de inserción.",
+            )
+        if batch and (
+            len(batch) >= IFC_ENTITY_BATCH_MAX_ROWS
+            or batch_bytes + 1 + row_bytes > IFC_ENTITY_BATCH_MAX_BYTES
+        ):
+            await insert_batch()
+            batch.clear()
+            batch_bytes = 2
+        if batch:
+            batch_bytes += 1
+        batch.append(serialized_row)
+        batch_bytes += row_bytes
+
+    if batch:
+        await insert_batch()
 
 
 def _safe_stem(filename: str) -> str:
@@ -694,27 +754,8 @@ async def convert_dxf_to_ifc(
         if row["node_id"] and row["express_id"] in id_to_node:
             row["node_id"] = str(id_to_node[row["express_id"]])
 
-    await session.execute(
-        text(
-            """
-            INSERT INTO twin_ifc_entities(
-                tenant_id, model_version_id, express_id, entity_type,
-                global_id, name, object_type, attributes, properties, node_id
-            )
-            SELECT :tenant, :model_version, x.express_id, x.entity_type,
-                   x.global_id, x.name, x.object_type, x.attributes::jsonb,
-                   x.properties::jsonb, x.node_id::uuid
-            FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(
-                express_id int, entity_type text, global_id text, name text,
-                object_type text, attributes jsonb, properties jsonb, node_id text
-            )
-            """
-        ),
-        {
-            "tenant": tenant,
-            "model_version": model_version_id,
-            "rows": json.dumps(entity_rows),
-        },
+    await _insert_ifc_entities_in_batches(
+        session, tenant, model_version_id, entity_rows,
     )
 
     relation_rows = [
