@@ -29,6 +29,8 @@ router = APIRouter(prefix="/digital-twin/bim", tags=["digital-twin-bim-conversio
 logger = logging.getLogger(__name__)
 
 MAX_DXF_BYTES = 100 * 1024 * 1024
+MAX_PLAN_PDF_BYTES = 50 * 1024 * 1024
+MAX_PLAN_BUNDLE_BYTES = MAX_DXF_BYTES + MAX_PLAN_PDF_BYTES + 1024 * 1024
 MAX_IFC_BYTES = 150 * 1024 * 1024
 MAX_BIM_PRO_BYTES = 200 * 1024 * 1024
 MAX_CONVERSION_REPORT_BYTES = 16 * 1024 * 1024
@@ -55,6 +57,7 @@ def _model_version(
     unit_override: str = "header",
     roof_configuration: str = "none",
     unit_selection_mode: str = "manual",
+    reference_pdf_sha256: str | None = None,
 ) -> str:
     if not pro:
         return f"dxf-{source_sha256[:12]}-standard"
@@ -66,12 +69,12 @@ def _model_version(
         "residential-slabs-015-pitched": "rs015p",
     }
     unit_codes = {"header": "h", "m": "m", "mm": "mm"}
-    selection_codes = {"automatic": "a", "manual": "m", "declared": "d"}
     conversion_version = (
         f"bimpro-{BIM_PRO_VERSION}-r{roof_codes[roof_configuration]}"
-        f"-u{unit_codes[unit_override]}-s{selection_codes[unit_selection_mode]}"
+        f"-u{unit_codes[unit_override]}-s{unit_selection_mode[0]}"
     )
-    return f"dxf-{source_sha256[:12]}-{conversion_version}"
+    pdf_revision = f"-pdf-{reference_pdf_sha256[:12]}" if reference_pdf_sha256 else ""
+    return f"dxf-{source_sha256[:12]}-{conversion_version}{pdf_revision}"
 
 
 def _validate_cad_agent_analysis(analysis: object, source_sha256: str) -> dict:
@@ -108,6 +111,7 @@ def _converter_engine(
     unit_override: str = "header",
     roof_configuration: str = "none",
     unit_selection_mode: str = "manual",
+    reference_pdf_sha256: str | None = None,
 ) -> str:
     engine = (
         f"ezdxf-1.4.5+IfcOpenShell-0.9.0+BIMPro-{BIM_PRO_VERSION}"
@@ -118,26 +122,78 @@ def _converter_engine(
     if pro:
         engine += f"+unit-selection-{unit_selection_mode}"
         engine += f"+roof-{roof_configuration}"
+        if reference_pdf_sha256:
+            engine += f"+pdf-{reference_pdf_sha256[:12]}"
     return engine
 
 
-async def _read_limited_body(request: Request) -> bytes:
+async def _read_limited_body(
+    request: Request,
+    max_bytes: int = MAX_DXF_BYTES,
+    document_label: str = "DXF",
+) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length:
         try:
-            if int(content_length) > MAX_DXF_BYTES:
-                raise HTTPException(status_code=413, detail="El DXF supera el límite de 100 MiB.")
+            if int(content_length) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"El {document_label} supera el límite permitido.",
+                )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Content-Length no válido.") from exc
 
     content = bytearray()
     async for chunk in request.stream():
         content.extend(chunk)
-        if len(content) > MAX_DXF_BYTES:
-            raise HTTPException(status_code=413, detail="El DXF supera el límite de 100 MiB.")
+        if len(content) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"El {document_label} supera el límite permitido.",
+            )
     if not content:
         raise HTTPException(status_code=400, detail="El archivo DXF está vacío.")
     return bytes(content)
+
+
+def _unpack_plan_bundle(content: bytes) -> tuple[bytes, bytes]:
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as bundle:
+            entries = bundle.infolist()
+            names = [entry.filename for entry in entries]
+            if (
+                len(names) != len(set(names))
+                or set(names) != {"source.dxf", "reference.pdf"}
+                or any(
+                    entry.is_dir()
+                    or entry.flag_bits & 1
+                    or entry.external_attr >> 16 & 0o170000 == 0o120000
+                    for entry in entries
+                )
+            ):
+                raise ValueError(
+                    "El ZIP debe contener solo source.dxf y reference.pdf."
+                )
+            sizes = {entry.filename: entry.file_size for entry in entries}
+            if (
+                not 0 < sizes["source.dxf"] <= MAX_DXF_BYTES
+                or not 0 < sizes["reference.pdf"] <= MAX_PLAN_PDF_BYTES
+                or sum(sizes.values()) > MAX_DXF_BYTES + MAX_PLAN_PDF_BYTES
+                or any(
+                    entry.compress_size == 0 and entry.file_size > 0
+                    or entry.compress_size > 0
+                    and entry.file_size / entry.compress_size > 100
+                    for entry in entries
+                )
+            ):
+                raise ValueError("El ZIP de planos excede los límites permitidos.")
+            dxf_content = bundle.read("source.dxf")
+            pdf_content = bundle.read("reference.pdf")
+    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+        raise ValueError("El paquete de planos no es un ZIP válido.") from exc
+    if not pdf_content.startswith(b"%PDF-"):
+        raise ValueError("reference.pdf no tiene una firma PDF válida.")
+    return dxf_content, pdf_content
 
 
 def _post_to_converter(
@@ -176,12 +232,24 @@ def _post_to_converter_pro(
     roof_configuration: str = "none",
     unit_selection_mode: str = "manual",
     filename: str = "source.dxf",
+    reference_pdf: bytes | None = None,
 ) -> tuple[bytes, bytes, dict]:
+    request_content = content
+    request_url = url
+    content_type = "application/dxf"
+    if reference_pdf is not None:
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("source.dxf", content)
+            bundle.writestr("reference.pdf", reference_pdf)
+        request_content = archive.getvalue()
+        request_url = url.rsplit("/", 1)[0] + "/convert-ifc-pro-with-plan"
+        content_type = "application/zip"
     request = URLRequest(
-        url,
-        data=content,
+        request_url,
+        data=request_content,
         headers={
-            "Content-Type": "application/dxf",
+            "Content-Type": content_type,
             "X-Worker-Token": token,
             "X-Unit-Override": unit_override,
             "X-Roof-Configuration": roof_configuration,
@@ -275,7 +343,15 @@ async def preflight_dxf(
         raise HTTPException(status_code=502, detail="El servicio de preanálisis devolvió un informe no válido.") from exc
 
 
-@router.post("/dxf/to-ifc", status_code=201)
+@router.post(
+    "/dxf/to-ifc",
+    status_code=201,
+    description=(
+        "Para BIM Pro acepta DXF directo o un ZIP application/zip con exactamente "
+        "source.dxf y reference.pdf. El PDF se reporta como referencia y requiere "
+        "validación humana; no reemplaza ni modifica la geometría DXF."
+    ),
+)
 async def convert_dxf_to_ifc(
     request: Request,
     x_filename: str = Header(..., alias="X-Filename", max_length=255),
@@ -304,11 +380,32 @@ async def convert_dxf_to_ifc(
     if not converter_url or not converter_token:
         raise HTTPException(status_code=503, detail="El servicio conversor IFC no está configurado.")
 
-    content = await _read_limited_body(request)
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    reference_pdf = None
+    if content_type == "application/zip":
+        if not pro:
+            raise HTTPException(
+                status_code=415,
+                detail="El paquete DXF/PDF solo se admite en la conversión BIM Pro.",
+            )
+        bundle = await _read_limited_body(
+            request, MAX_PLAN_BUNDLE_BYTES, "paquete DXF/PDF",
+        )
+        try:
+            content, reference_pdf = _unpack_plan_bundle(bundle)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    else:
+        content = await _read_limited_body(request)
     source_sha256 = hashlib.sha256(content).hexdigest()
+    reference_pdf_sha256 = (
+        hashlib.sha256(reference_pdf).hexdigest()
+        if reference_pdf is not None else None
+    )
     tenant = UUID(auth.tenant_id)
     converter_engine = _converter_engine(
         pro, unit_override, roof_configuration, unit_selection_mode,
+        reference_pdf_sha256,
     )
     existing = (
         await session.execute(
@@ -347,7 +444,7 @@ async def convert_dxf_to_ifc(
         converter_url = f"{converter_url}/convert-ifc-pro" if pro else f"{converter_url}/convert-ifc"
         converter_args = (
             converter_url, converter_token, content, unit_override, roof_configuration,
-            unit_selection_mode, x_filename,
+            unit_selection_mode, x_filename, reference_pdf,
         ) if pro else (
             converter_url, converter_token, content, x_filename
         )
@@ -392,6 +489,7 @@ async def convert_dxf_to_ifc(
     output_filename = f"{stem}.ifc"
     version = _model_version(
         source_sha256, pro, unit_override, roof_configuration, unit_selection_mode,
+        reference_pdf_sha256,
     )
     model_key = f"{stem}-dxf-ifc"
     now = datetime.now(timezone.utc)

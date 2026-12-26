@@ -18,6 +18,8 @@ from .ifc_scope_coverage import build_ifc_scope_coverage
 _RULESET_DIR = Path(__file__).resolve().parents[1] / "rulesets"
 _RULESET_PATH = _RULESET_DIR / "cs05-diagnostic-v1.yml"
 _COMPLEMENTS_PATH = _RULESET_DIR / "cs05-complementary-prices-v1.csv"
+_MASTER_PRICE_BOOK_PATH = _RULESET_DIR / "cs05-master-price-book-v1.csv"
+_MASTER_PRICE_BOOK_NAME = "Maestro-SAP-Obra-CS05.xlsx"
 _CONTINUOUS_UNITS = {"m²", "m³", "kg", "Metro", "Litro", "ml", "m"}
 _FEATURE_TYPES = {
     "IFCWALL", "IFCSLAB", "IFCCOLUMN", "IFCSPACE", "IFCDOOR", "IFCWINDOW",
@@ -74,6 +76,7 @@ def extract_cs05_features(ifc_path: str | Path) -> list[dict[str, Any]]:
         (float(storey.Elevation or 0.0) * float(length_scale), storey.Name or "")
         for storey in model.by_type("IfcBuildingStorey")
     )
+    storey_elevations = {name: elevation for elevation, name in storeys}
     settings = ifcopenshell.geom.settings()
     iterator = ifcopenshell.geom.iterator(
         settings, model, max(1, min(4, os.cpu_count() or 1)), include=products,
@@ -109,9 +112,11 @@ def extract_cs05_features(ifc_path: str | Path) -> list[dict[str, Any]]:
                 if minimum[2] >= elevation - 0.01:
                     storey_name = name
         materials = ifcopenshell.util.element.get_materials(product) or []
+        psets = ifcopenshell.util.element.get_psets(product)
+        source_data = psets.get("BIMPro_Source") or {}
+        qto_data = psets.get("Qto_BIMPro") or {}
         position = ""
         if product.is_a("IfcWall"):
-            psets = ifcopenshell.util.element.get_psets(product)
             is_external = (psets.get("Pset_WallCommon") or {}).get("IsExternal")
             if is_external is True or is_external == 1:
                 position = "exterior"
@@ -123,6 +128,7 @@ def extract_cs05_features(ifc_path: str | Path) -> list[dict[str, Any]]:
             "entity_class": product.is_a(),
             "name": product.Name or "",
             "storey": storey_name,
+            "storey_elevation_m": storey_elevations.get(storey_name),
             "material": materials[0].Name if materials and materials[0].Name else "",
             "position": position,
             "x_min": minimum[0],
@@ -139,6 +145,18 @@ def extract_cs05_features(ifc_path: str | Path) -> list[dict[str, Any]]:
             "footprint_perimeter": footprint_perimeter,
             "surface_area": float(ifcopenshell.util.shape.get_area(shape.geometry)),
             "volume": volume,
+            "qto_length": qto_data.get("Length"),
+            "qto_area": qto_data.get("Area"),
+            "qto_volume": qto_data.get("Volume"),
+            "source_origin": source_data.get("Origin", ""),
+            "source_dxf_layer": source_data.get("CapaDXFOriginal") or source_data.get("CapaDXF", ""),
+            "source_dxf_handle": source_data.get("Handle", ""),
+            "source_dxf_entity": source_data.get("DXFEntity", ""),
+            "classification_status": source_data.get("ClassificationStatus", ""),
+            "geometry_status": source_data.get("GeometryStatus", "IFC_GEOMETRY"),
+            "dimension_status": source_data.get("DimensionStatus", ""),
+            "budget_eligibility": source_data.get("BudgetEligibility", "REQUIRES_REVIEW"),
+            "requires_professional_review": source_data.get("RequiresProfessionalReview", True),
         })
         if not iterator.next():
             break
@@ -181,6 +199,7 @@ def extract_cs05_inventory(
 ) -> dict[str, Any]:
     import ifcopenshell
     import ifcopenshell.util.element
+    import ifcopenshell.util.unit
 
     model = ifcopenshell.open(str(ifc_path))
     ignored_classes = {
@@ -225,10 +244,34 @@ def extract_cs05_inventory(
             "storey": container.Name or "" if container and container.is_a("IfcBuildingStorey") else "",
             "geometry_missing": True,
         })
+    projects = model.by_type("IfcProject")
+    project = projects[0] if projects else None
+    units = []
+    if project and project.UnitsInContext:
+        units = [
+            {
+                "unit_type": str(unit.UnitType),
+                "name": str(getattr(unit, "Name", "")),
+                "prefix": str(getattr(unit, "Prefix", "") or ""),
+            }
+            for unit in project.UnitsInContext.Units
+        ]
     return {
         "features": extract_cs05_features(ifc_path),
         "excluded": excluded,
         "spaces_without_geometry": spaces_without_geometry,
+        "project": {
+            "name": project.Name or "" if project else "",
+            "global_id": project.GlobalId or "" if project else "",
+            "schema": model.schema,
+            "units": units,
+            "storeys": [
+                {"name": storey.Name or "", "elevation_m": float(storey.Elevation or 0) * float(
+                    ifcopenshell.util.unit.calculate_unit_scale(model, "LENGTHUNIT")
+                )}
+                for storey in model.by_type("IfcBuildingStorey")
+            ],
+        },
     }
 
 
@@ -244,6 +287,38 @@ def _round_purchase(quantity: Decimal, waste: Decimal, unit: str) -> Decimal:
     if unit in _CONTINUOUS_UNITS:
         return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return amount.quantize(Decimal("1"), rounding=ROUND_CEILING)
+
+
+def load_cs05_master_catalog(country_code: str = "CO") -> dict[str, dict[str, Any]]:
+    if country_code not in {"CO", "PE"}:
+        raise ValueError(f"Unsupported catalog country: {country_code}")
+    if country_code == "PE":
+        return {}
+    with _MASTER_PRICE_BOOK_PATH.open("r", encoding="utf-8-sig", newline="") as file:
+        rows = csv.DictReader(file)
+        return {
+            row["code"]: {
+                "country_code": "CO",
+                "code": row["code"],
+                "name": row["name"],
+                "category": row["line_type"],
+                "unit": row["unit"],
+                "line_type": row["line_type"],
+                "minimum": _decimal(row["minimum"]),
+                "average": _decimal(row["average"]),
+                "maximum": _decimal(row["maximum"]),
+                "currency": "COP",
+                "source_name": _MASTER_PRICE_BOOK_NAME,
+                "source_reference": f"Hoja PRECIOS · {row['source']}",
+                "tax_treatment": "UNKNOWN",
+                "notes": (
+                    "Precio importado del maestro suministrado. No declara fecha de cotización "
+                    "ni tratamiento de IVA; confirmar con proveedor antes de contratar."
+                ),
+            }
+            for row in rows
+            if row["source"] == "CATÁLOGO" and row["price_status"] == "PRICED"
+        }
 
 
 def _load_complements(country_code: str = "CO") -> dict[str, dict[str, Any]]:
@@ -265,6 +340,26 @@ def _load_complements(country_code: str = "CO") -> dict[str, dict[str, Any]]:
             }
             for row in rows
         }
+    if country_code == "CO":
+        with _MASTER_PRICE_BOOK_PATH.open("r", encoding="utf-8-sig", newline="") as file:
+            for row in csv.DictReader(file):
+                if row["source"] == "CATÁLOGO" or row["price_status"] != "PRICED":
+                    continue
+                complements[row["code"]] = {
+                    "name": row["name"],
+                    "unit": row["unit"],
+                    "minimum": _decimal(row["minimum"]),
+                    "average": _decimal(row["average"]),
+                    "maximum": _decimal(row["maximum"]),
+                    "line_type": row["line_type"],
+                    "source": "ESTIMATED",
+                    "source_name": _MASTER_PRICE_BOOK_NAME,
+                    "source_reference": f"Hoja PRECIOS · {row['source']}",
+                    "notes": (
+                        "Precio estimado importado del maestro suministrado; no es una cotización. "
+                        "Confirmar cantidades, alcance y precio con proveedor."
+                    ),
+                }
     if country_code == "PE":
         return {
             code: {
@@ -314,11 +409,11 @@ class _BudgetBuilder:
         amount = _decimal(quantity)
         if amount <= 0:
             return
-        if code.startswith("REF-"):
+        if code.startswith("REF-") or (code in self.complements and code not in self.catalog):
             product = self.complements.get(code)
             if product is None:
                 raise ValueError(f"CS-05 complementary price {code} is not defined")
-            price_source = "ESTIMATED"
+            price_source = str(product.get("source", "ESTIMATED"))
             price_id = None
         else:
             catalog_code = (
@@ -453,7 +548,25 @@ def calculate_cs05_budget(
         for entity_type in _FEATURE_TYPES
     }
     walls = by_type["IFCWALL"]
-    slabs = by_type["IFCSLAB"]
+    all_slabs = by_type["IFCSLAB"]
+    architectural_slabs = [
+        row for row in all_slabs
+        if str(row.get("source_dxf_layer") or "").strip().upper() == "ARQ_PLACAS"
+    ]
+    if architectural_slabs:
+        architectural_ids = {id(row) for row in architectural_slabs}
+        structural_storeys = {
+            str(row.get("storey") or "")
+            for row in all_slabs
+            if id(row) not in architectural_ids
+        }
+        slabs = [
+            row for row in all_slabs
+            if id(row) not in architectural_ids
+            or str(row.get("storey") or "") not in structural_storeys
+        ]
+    else:
+        slabs = all_slabs
     columns = by_type["IFCCOLUMN"]
     beams = by_type["IFCBEAM"]
     roofs = by_type["IFCROOF"]
@@ -545,7 +658,7 @@ def calculate_cs05_budget(
     area_interior = _sum([row for row in walls if row["position"] == "interior"], "net_area")
     area_parapet = _sum([row for row in walls if row["position"] == "pretil"], "net_area")
 
-    for slab in slabs:
+    for slab in all_slabs:
         footprint_area = slab.get("footprint_area")
         slab["area"] = (
             _decimal(footprint_area)
@@ -582,12 +695,101 @@ def calculate_cs05_budget(
         if _contains(row["name"], "entrepiso")
         or _contains(row["name"], "losa estructural entre")
     ]
+    inferred_slab_levels = False
+    if slabs and not any((roof_slabs, ground_floor, garage_floor, exterior_floor, intermediate)):
+        grouped_slabs: dict[str, list[dict[str, Any]]] = {}
+        for slab in slabs:
+            grouped_slabs.setdefault(str(slab.get("storey") or ""), []).append(slab)
+        slab_levels = sorted(
+            grouped_slabs.items(),
+            key=lambda item: (
+                min(
+                    (
+                        float(row["storey_elevation_m"])
+                        for row in item[1]
+                        if row.get("storey_elevation_m") is not None
+                    ),
+                    default=float("inf"),
+                ),
+                item[0],
+            ),
+        )
+        if slab_levels:
+            ground_floor = slab_levels[0][1]
+            intermediate = [
+                slab for _, rows in slab_levels[1:]
+                for slab in rows
+            ]
+            roof_slabs = intermediate
+            inferred_slab_levels = True
+            builder.alerts.append({
+                "code": "slab_levels_inferred_from_ifc_elevation",
+                "detail": (
+                    "El área construida se mide desde las huellas ARQ_PLACAS; las losas estructurales "
+                    "coincidentes se agrupan por nivel para sus cantidades. Revisar la función y "
+                    "clasificación de cada elemento estructural."
+                    if architectural_slabs else
+                    "Las losas no tienen nombres funcionales; el área se midió desde la huella geométrica "
+                    "y se agrupó por nivel IFC. Confirmar si el nivel inferior corresponde a planta baja "
+                    "y cuáles losas son entrepiso o cubierta."
+                ),
+            })
     bathrooms = [row for row in spaces if _contains(row["name"], "baño")]
     dry_spaces = [row for row in spaces if row not in bathrooms]
     ground_floor_area = _sum(ground_floor, "area")
     garage_floor_area = _sum(garage_floor, "area")
     intermediate_floor_area = _sum(intermediate, "area")
-    built_area = ground_floor_area + intermediate_floor_area
+    measured_ground_slabs = ground_floor
+    measured_intermediate_slabs = intermediate
+    if architectural_slabs:
+        architectural_levels: dict[str, list[dict[str, Any]]] = {}
+        for slab in architectural_slabs:
+            architectural_levels.setdefault(str(slab.get("storey") or ""), []).append(slab)
+        ordered_architectural_levels = sorted(
+            architectural_levels.items(),
+            key=lambda item: (
+                min(
+                    (
+                        float(row["storey_elevation_m"])
+                        for row in item[1]
+                        if row.get("storey_elevation_m") is not None
+                    ),
+                    default=float("inf"),
+                ),
+                item[0],
+            ),
+        )
+        measured_ground_slabs = ordered_architectural_levels[0][1]
+        measured_intermediate_slabs = [
+            slab for _, rows in ordered_architectural_levels[1:]
+            for slab in rows
+        ]
+        ground_floor_area = _sum(measured_ground_slabs, "area")
+        intermediate_floor_area = _sum(measured_intermediate_slabs, "area")
+    slab_area_breakdown = {
+        "planta_baja": ground_floor_area,
+        "entrepiso_y_niveles_superiores": intermediate_floor_area,
+        "cochera_separada": garage_floor_area,
+    }
+    slab_footprint_area = sum(slab_area_breakdown.values(), Decimal("0"))
+    built_area = None
+    built_area_method = "MASTER_AREA_SCHEDULE_REQUIRED"
+    builder.alerts.append({
+        "code": "built_area_requires_master_schedule",
+        "detail": (
+            "Las huellas de losas miden estructura y pueden cubrir patios o vacíos; "
+            "no se usan como área construida. Falta el cuadro de áreas validado del maestro."
+        ),
+    })
+    slab_storeys = sorted({
+        str(slab.get("storey") or "")
+        for slab in (architectural_slabs or slabs)
+        if slab.get("storey")
+    })
+    model_storeys = sorted({str(row.get("storey") or "") for row in features if row.get("storey")})
+    missing_slab_storeys = (
+        [] if architectural_slabs else sorted(set(model_storeys) - set(slab_storeys))
+    )
     lot_area = (
         declared_site_lot[0] if declared_site_lot else _sum(exterior_floor, "area")
     )
@@ -620,8 +822,10 @@ def calculate_cs05_budget(
     chapter = "01 Preliminares"
     lot_area_rule = (
         f"Dimensiones declaradas en IfcSite.Name ({declared_site_lot[1]})"
-        if declared_site_lot
-        else f"Área geométrica IfcSlab Piso exterior = {lot_area:.2f} m²"
+        if declared_site_lot else
+        f"Área geométrica IfcSlab Piso exterior = {lot_area:.2f} m²"
+        if exterior_floor else
+        "Área del lote no declarada en IfcSite ni medida como piso exterior"
     )
     add(
         chapter,
@@ -665,9 +869,29 @@ def calculate_cs05_budget(
         + lintel_volume * _decimal(config["reinforcement_kg_per_m3"]["lintels"])
         + stair_volume * _decimal(config["reinforcement_kg_per_m3"]["stairs"])
     )
-    add(chapter, "Concreto 3000 psi entrepisos y losa azotea", config["concrete_codes"]["slabs"], roof_volume, "Σ volumen geométrico IfcSlab Entrepiso + Losa azotea", "concrete", roof_slabs)
+    slab_upper_item = (
+        "Concreto 3000 psi losas de niveles superiores IFC"
+        if inferred_slab_levels else
+        "Concreto 3000 psi entrepisos y losa azotea"
+    )
+    slab_upper_rule = (
+        "Volumen geométrico de losas IFC por encima del nivel inferior; función por confirmar"
+        if inferred_slab_levels else
+        "Σ volumen geométrico IfcSlab Entrepiso + Losa azotea"
+    )
+    ground_slab_item = (
+        "Concreto 3000 psi losa del nivel inferior IFC"
+        if inferred_slab_levels else
+        "Concreto 3000 psi firme planta baja"
+    )
+    ground_slab_rule = (
+        "Volumen geométrico de IfcSlab del nivel inferior; función por confirmar"
+        if inferred_slab_levels else
+        "Σ volumen geométrico IfcSlab Firme PB"
+    )
+    add(chapter, slab_upper_item, config["concrete_codes"]["slabs"], roof_volume, slab_upper_rule, "concrete", roof_slabs)
     add(chapter, "Concreto 4000 psi columnas", config["concrete_codes"]["columns"], column_volume, "Σ volumen geométrico de IfcColumn", "concrete", columns)
-    add(chapter, "Concreto 3000 psi firme planta baja", config["concrete_codes"]["slabs"], concrete_floor, "Σ volumen geométrico IfcSlab Firme PB", "concrete", ground_floor)
+    add(chapter, ground_slab_item, config["concrete_codes"]["slabs"], concrete_floor, ground_slab_rule, "concrete", ground_floor)
     add(chapter, "Concreto 3000 psi piso de cochera", config["concrete_codes"]["slabs"], concrete_garage, "Σ volumen geométrico IfcSlab Piso cochera", "concrete", garage_floor)
     add(chapter, "Concreto 3000 psi piso exterior", config["concrete_codes"]["slabs"], concrete_exterior, "Σ volumen geométrico IfcSlab Piso exterior", "concrete", exterior_floor)
     add(chapter, "Concreto 3000 psi dinteles", config["concrete_codes"]["slabs"], lintel_volume, "Σ (ancho de vano + 0,40) × 0,12 × 0,15 por puerta/ventana", source_rows=doors + windows)
@@ -676,9 +900,13 @@ def calculate_cs05_budget(
     add(chapter, "Alambre de amarre", config["tie_wire_code"], reinforcement * _decimal(config["tie_wire_fraction_of_reinforcement"]), "Porcentaje paramétrico del peso de acero", source_rows=columns + roof_slabs + stairs)
     mesh_area = _decimal(config["mesh_panel_area_m2"]) * (Decimal("1") - _decimal(config["mesh_overlap_fraction"]))
     for name, rows in (
-        ("firme planta baja", ground_floor),
+        (
+            "losa nivel inferior IFC" if inferred_slab_levels else "firme planta baja",
+            measured_ground_slabs,
+        ),
         ("piso cochera", garage_floor),
         ("piso exterior", exterior_floor),
+        ("entrepiso IFC", measured_intermediate_slabs) if inferred_slab_levels else ("entrepiso", []),
     ):
         area = _sum(rows, "area")
         add(chapter, f"Malla electrosoldada 6x6-10/10 {name}", config["mesh_code"], area / mesh_area, "Área de losa / área útil de panel con traslape", "mesh", rows)
@@ -829,7 +1057,12 @@ def calculate_cs05_budget(
     add(chapter, "Panel de distribución", panel_code, 1, f"Dimensionamiento paramétrico a {circuits + int(electrical['30a_breakers'])} polos", quantity_status="PARAMETRIC")
     add(chapter, "M.O. instalación eléctrica", "REF-MO-ELEC", electrical_outlets, "Luminarias + tomas estimadas", source_rows=spaces, quantity_status="PARAMETRIC")
 
-    add("13 Remate", "Aseo y limpieza final", "REF-LIMPIEZA", built_area, "Área construida = Firme PB + entrepisos", source_rows=ground_floor + intermediate)
+    if built_area is not None:
+        add(
+            "13 Remate", "Aseo y limpieza final", "REF-LIMPIEZA",
+            built_area, "Área construida declarada y validada en el maestro",
+            source_rows=ground_floor + intermediate, quantity_status="MASTER_DECLARED",
+        )
 
     scope_model = None
     if Path(ifc_path).is_file():
@@ -862,6 +1095,16 @@ def calculate_cs05_budget(
             "code": "ground_floor_slab_not_modelled",
             "detail": "El IFC no contiene Firme PB; el área construida y las partidas de piso no incluyen planta baja.",
         })
+    if missing_slab_storeys:
+        scope_gaps.append("SLABS_MISSING_FROM_IFC_LEVELS")
+        builder.alerts.append({
+            "code": "slabs_missing_from_ifc_levels",
+            "detail": (
+                "No se encontró IfcSlab en estos niveles con elementos IFC: "
+                + ", ".join(missing_slab_storeys)
+                + ". El área de losas medida no representa necesariamente toda el área construida."
+            ),
+        })
     if roofs:
         scope_gaps.append("ROOF_SYSTEM_UNSPECIFIED")
         builder.alerts.append({
@@ -876,15 +1119,29 @@ def calculate_cs05_budget(
         })
     scope_gaps = list(dict.fromkeys(scope_gaps))
     summary = _budget_summary(builder.lines, builder.alerts, ruleset, built_area)
-    summary["lot_area_m2"] = lot_area
+    summary["lot_area_m2"] = lot_area if declared_site_lot or exterior_floor else None
     summary["lot_area_source"] = (
         f"IfcSite.Name: {declared_site_lot[1]}" if declared_site_lot else
         "Geometría de IfcSlab Piso exterior" if exterior_floor else None
     )
-    summary["built_area_breakdown_m2"] = {
-        "planta_baja_firme": ground_floor_area,
-        "entrepiso": intermediate_floor_area,
-        "cochera_separada": garage_floor_area,
+    summary["built_area_breakdown_m2"] = None
+    summary["built_area_method"] = built_area_method
+    summary["slab_footprint_area_m2"] = slab_footprint_area
+    summary["slab_area_breakdown_m2"] = slab_area_breakdown
+    summary["area_cost_per_m2_available"] = (
+        built_area is not None and built_area > 0
+        and not missing_slab_storeys
+    )
+    if not summary["area_cost_per_m2_available"]:
+        for scenario in summary["scenarios"].values():
+            scenario["total_per_m2"] = None
+    summary["slab_storey_coverage"] = {
+        "represented_storeys": slab_storeys,
+        "model_storeys": slab_storeys if architectural_slabs else model_storeys,
+        "missing_storeys": missing_slab_storeys,
+        "represented_count": len(slab_storeys),
+        "model_count": len(slab_storeys) if architectural_slabs else len(model_storeys),
+        "coverage_basis": "ARQ_PLACAS" if architectural_slabs else "IFC_SLABS",
     }
     summary["scope_complete"] = not scope_gaps
     summary["scope_gaps"] = scope_gaps
@@ -923,7 +1180,7 @@ def _budget_summary(
     lines: list[dict[str, Any]],
     alerts: list[dict[str, str]],
     ruleset: dict[str, Any],
-    built_area: Decimal,
+    built_area: Decimal | None,
 ) -> dict[str, Any]:
     priced = [line for line in lines if line["price_source"] in {"CATALOG", "ESTIMATED"}]
     missing = [line for line in lines if line["price_source"] == "NO_PRICE"]
@@ -956,7 +1213,7 @@ def _budget_summary(
             "total": direct + admin + contingency + profit + iva,
             "total_per_m2": (
                 (direct + admin + contingency + profit + iva) / built_area
-                if built_area > 0 else None
+                if built_area is not None and built_area > 0 else None
             ),
         }
     return {

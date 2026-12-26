@@ -89,8 +89,7 @@
         </nav>
         <label class="import-file" for="cad-budget-country">País del presupuesto preliminar
           <select id="cad-budget-country" class="select" aria-label="País del presupuesto preliminar">
-            <option value="" selected>Elige Perú o Colombia antes de calcular</option>
-            <option value="CO">Colombia · COP</option>
+            <option value="CO" selected>Colombia · COP</option>
             <option value="PE">Perú · PEN</option>
           </select>
         </label>
@@ -161,12 +160,11 @@
           </section>
         <div id="import-cad-guide" hidden>
           <p id="cad-file-label" class="import-file"></p>
-          <p id="cad-conversion-notice" class="import-notice">La propuesta de presupuesto se genera desde cantidades y geometría IFC con reglas CS-05 deterministas y precios del catálogo del país elegido. No requiere que el IFC pase la revisión de entradas para análisis estructural; tampoco calcula ni certifica el diseño. Supuestos, partidas no modeladas y precios faltantes se identifican en el informe.</p>
+          <p id="cad-conversion-notice" class="import-notice">Al convertir cualquier DXF/DWG se generan el IFC y el Excel de presupuesto preliminar automáticamente. El sistema registra internamente geometría y metrados del proyecto; aplica reglas CS-05 solo al proyecto identificado como CS-05 y reglas IFC generales a los demás. Colombia está preseleccionada; cámbiala si el proyecto corresponde a Perú. Las cantidades y precios faltantes, los supuestos y las partidas no modeladas quedan identificados; el presupuesto no certifica el diseño ni es contractual.</p>
           <label class="import-file" for="cad-budget-profile">Costeo preliminar
             <select id="cad-budget-profile" class="select" aria-label="Perfil de costeo preliminar">
-              <option value="cs05-diagnostic-v1" selected>Propuesta de presupuesto · reglas CS-05</option>
-              <option value="auto">Automático solo para archivos CS-05</option>
-              <option value="none">Solo convertir a IFC</option>
+              <option value="auto" selected>Automático · perfil del proyecto</option>
+              <option value="cs05-diagnostic-v1">Usar reglas específicas CS-05</option>
             </select>
           </label>
           <div class="import-actions">

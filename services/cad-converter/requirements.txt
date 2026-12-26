@@ -1,2 +1,4 @@
 ezdxf==1.4.5
 ifcopenshell==0.9.0.post1
+pypdfium2==4.30.0
+pytesseract==0.3.13

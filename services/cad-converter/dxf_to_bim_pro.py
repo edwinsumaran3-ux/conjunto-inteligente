@@ -170,8 +170,8 @@ DEFAULT_RULES = [
     LayerRule(r"COLUM|COLUMN|PILAR",                     "IfcColumn",            "Columnas",   "solid",2.70, 0.30, (0.55, 0.55, 0.58, 0.0)),
     LayerRule(r"VIGA|BEAM",                              "IfcBeam",              "Vigas",      "solid",0.50, 0.20, (0.50, 0.50, 0.54, 0.0)),
     LayerRule(r"ESCALERA|STAIR|RAMP",                    "IfcStair",             "Escaleras",  "solid",2.70, 0.00, (0.58, 0.56, 0.52, 0.0)),
+    LayerRule(r"ARQ[-_]?PLACAS|LOSA|FIRME|ENTREPISO|SLAB", "IfcSlab",           "Losas",      "slab", 0.15, 0.00, (0.63, 0.63, 0.65, 0.0)),
     LayerRule(r"AZOTEA|CUBIERTA|TECHO|ROOF",             "IfcRoof",              "Cubiertas",  "slab", 0.15, 0.00, (0.42, 0.40, 0.40, 0.0)),
-    LayerRule(r"LOSA|FIRME|ENTREPISO|SLAB",              "IfcSlab",              "Losas",      "slab", 0.15, 0.00, (0.63, 0.63, 0.65, 0.0)),
     LayerRule(r"^M[-_](?:THIN|VISIBLE|HIDDEN)$",         "IfcBuildingElementProxy", "Geometría CAD preservada", "solid",0.15, 0.03, (0.55, 0.58, 0.62, 0.0)),
     LayerRule(r"^P\d+_",                                 "IfcBuildingElementProxy", "Geometría CAD preservada", "solid",0.15, 0.03, (0.55, 0.58, 0.62, 0.0)),
     LayerRule(r"ESPACIO|ESTANCIA|AREA|SPACE|HABIT|ROOM", "IfcSpace",            "Espacios",   "space",2.60, 0.00, (0.45, 0.65, 0.80, 0.85)),
@@ -185,7 +185,7 @@ DEFAULT_RULES = [
 def _slab_predefined_type(layer: str) -> str | None:
     tokens = set(re.findall(r"[A-Z0-9]+", layer.upper()))
     roof_markers = {"AZOTEA", "CUBIERTA", "TECHO", "ROOF"}
-    floor_markers = {"ENTREPISO", "FIRME", "FLOOR", "PISO"}
+    floor_markers = {"ENTREPISO", "FIRME", "FLOOR", "PISO", "PLACA", "PLACAS"}
     is_roof = bool(tokens & roof_markers)
     is_floor = bool(tokens & floor_markers)
     if is_roof == is_floor:
@@ -7241,11 +7241,82 @@ canvas{display:block;touch-action:none}
 <script>__THREE_JS__</script>
 <script>
 const GEO=__GEO__, META=__META__;
-const T=THREE,R=new T.WebGLRenderer({antialias:true,alpha:true});
+const T=THREE;
+function makeSoftwareRenderer(){
+ const canvas=document.createElement("canvas"),ctx=canvas.getContext("2d");
+ if(!ctx)throw new Error("No fue posible iniciar WebGL ni el renderizador 3D de compatibilidad.");
+ canvas.setAttribute("aria-label","Visor BIM 3D de compatibilidad");
+ canvas.style.cssText="position:fixed;inset:0;width:100vw;height:100vh;z-index:0;touch-action:none";
+ const renderer={domElement:canvas,clippingPlanes:[],shadowMap:{enabled:false,type:null},
+  pixelRatio:1,width:innerWidth,height:innerHeight,lastFrame:0,
+  setPixelRatio(value){this.pixelRatio=Math.max(1,Math.min(1.5,value||1));this.setSize(this.width,this.height);},
+  setSize(width,height){
+   this.width=width;this.height=height;
+   canvas.width=Math.max(1,Math.round(width*this.pixelRatio));
+   canvas.height=Math.max(1,Math.round(height*this.pixelRatio));
+  },
+  render(scene,camera){
+   const now=performance.now();if(now-this.lastFrame<100)return;this.lastFrame=now;
+   const w=this.width,h=this.height,ratio=this.pixelRatio;
+   ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
+   const bg=ctx.createLinearGradient(0,0,0,h);bg.addColorStop(0,"#d9e6eb");bg.addColorStop(1,"#8799a3");
+   ctx.fillStyle=bg;ctx.fillRect(0,0,w,h);
+   scene.updateMatrixWorld(true);camera.updateMatrixWorld(true);
+   const activePlanes=this.clippingPlanes.filter(plane=>Math.abs(plane.constant)<100000);
+   const faces=[],a=new T.Vector3(),b=new T.Vector3(),c=new T.Vector3(),edge1=new T.Vector3(),edge2=new T.Vector3(),normal=new T.Vector3();
+   const view=camera.matrixWorldInverse,projection=camera.projectionMatrix;
+   const light=sun.position.clone().normalize();
+   function project(point){
+    const p=point.clone().applyMatrix4(view),depth=-p.z;
+    if(depth<camera.near||depth>camera.far)return null;
+    p.applyMatrix4(projection);
+    return{x:(p.x+1)*w/2,y:(1-p.y)*h/2,depth};
+   }
+   scene.traverse(object=>{
+    if(!object.isMesh||!object.visible||!object.geometry)return;
+    const position=object.geometry.getAttribute("position"),index=object.geometry.index&&object.geometry.index.array;
+    if(!position)return;
+    const material=Array.isArray(object.material)?object.material[0]:object.material;
+    if(!material||!material.color)return;
+    const count=index?index.length:position.count;
+    for(let i=0;i+2<count;i+=3){
+     const ia=index?index[i]:i,ib=index?index[i+1]:i+1,ic=index?index[i+2]:i+2;
+     a.fromBufferAttribute(position,ia).applyMatrix4(object.matrixWorld);
+     b.fromBufferAttribute(position,ib).applyMatrix4(object.matrixWorld);
+     c.fromBufferAttribute(position,ic).applyMatrix4(object.matrixWorld);
+     if(activePlanes.some(plane=>plane.distanceToPoint(a)<0&&plane.distanceToPoint(b)<0&&plane.distanceToPoint(c)<0))continue;
+     const pa=project(a),pb=project(b),pc=project(c);if(!pa||!pb||!pc)continue;
+     edge1.subVectors(b,a);edge2.subVectors(c,a);normal.crossVectors(edge1,edge2).normalize();
+     const brightness=0.38+0.72*Math.abs(normal.dot(light));
+     const hex=material.color.getHex(),emissive=material.emissive?material.emissive.getHex():0;
+     const shade=channel=>Math.min(255,Math.round((((hex>>channel)&255)*brightness)+((emissive>>channel)&255)));
+     faces.push({pa,pb,pc,depth:(pa.depth+pb.depth+pc.depth)/3,
+      color:"rgb("+shade(16)+","+shade(8)+","+shade(0)+")",opacity:material.opacity===undefined?1:material.opacity});
+    }
+   });
+   faces.sort((left,right)=>right.depth-left.depth);
+   for(const face of faces){
+    ctx.globalAlpha=face.opacity;ctx.fillStyle=face.color;ctx.beginPath();
+    ctx.moveTo(face.pa.x,face.pa.y);ctx.lineTo(face.pb.x,face.pb.y);ctx.lineTo(face.pc.x,face.pc.y);
+    ctx.closePath();ctx.fill();
+   }
+   ctx.globalAlpha=1;
+  }};
+ const notice=document.createElement("div");notice.textContent="WebGL no disponible · visor 3D de compatibilidad";
+ notice.style.cssText="position:fixed;right:12px;bottom:12px;padding:7px 10px;border-radius:8px;background:#0c1219d9;color:#cfe3f5;font:12px system-ui;z-index:8";
+ const style=document.createElement("style");
+ style.textContent="#bar,#sliders,#tree,#props,#mmw,#cross,#lockTip,#tourControls,#toast,#takeoffPanel{z-index:5}#help{z-index:9}";
+ document.head.appendChild(style);document.body.appendChild(notice);return renderer;
+}
+let R,softwareFallback=false;
+try{R=new T.WebGLRenderer({antialias:true,alpha:true});}
+catch(error){console.warn("WebGL no está disponible; se usará el renderizador 3D de compatibilidad.",error);R=makeSoftwareRenderer();softwareFallback=true;}
 R.setPixelRatio(Math.min(devicePixelRatio,1.5));R.setSize(innerWidth,innerHeight);
-R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;
-R.outputEncoding=T.sRGBEncoding;R.toneMapping=T.ACESFilmicToneMapping;R.toneMappingExposure=1.05;
 document.body.appendChild(R.domElement);
+if(!softwareFallback){
+ R.shadowMap.enabled=true;R.shadowMap.type=T.PCFSoftShadowMap;
+ R.outputEncoding=T.sRGBEncoding;R.toneMapping=T.ACESFilmicToneMapping;R.toneMappingExposure=1.05;
+}
 const S=new T.Scene(),cam=new T.PerspectiveCamera(42,innerWidth/innerHeight,0.05,500);
 const hemi=new T.HemisphereLight(0xbfd4e6,0x3a3f36,0.5);S.add(hemi);
 const sun=new T.DirectionalLight(0xfff2e0,1.35);sun.castShadow=true;

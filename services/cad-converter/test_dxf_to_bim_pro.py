@@ -856,6 +856,41 @@ class DxfToBimProTests(unittest.TestCase):
         self.assertEqual(logger.statements, [])
         self.assertEqual(len(model.by_type("IfcWall")), 1)
 
+    def test_arq_placas_polyface_becomes_floor_slab(self):
+        document = ezdxf.new("R12")
+        polyface = document.modelspace().add_polyface(
+            dxfattribs={"layer": "ARQ_PLACAS"},
+        )
+        points = [
+            (0, 0, 0), (2, 0, 0), (2, 3, 0), (0, 3, 0),
+            (0, 0, 0.15), (2, 0, 0.15), (2, 3, 0.15), (0, 3, 0.15),
+        ]
+        face_indices = [
+            (0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+            (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7),
+        ]
+        polyface.append_faces([
+            [points[index] for index in face]
+            for face in face_indices
+        ])
+
+        records = extract_meshes(
+            document, DEFAULT_RULES, default_storeys(), unit_override="m",
+        )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].ifc_class, "IfcSlab")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "arq-placas.ifc"
+            build_ifc(
+                records, default_storeys(), "Placas arquitectónicas",
+                "Test", "Test", str(output), twin=False,
+            )
+            model = ifcopenshell.open(str(output))
+
+        slabs = model.by_type("IfcSlab")
+        self.assertEqual(len(slabs), 1)
+        self.assertEqual(slabs[0].PredefinedType, "FLOOR")
+
     def test_preserves_polyface_window_in_a_source_gap_between_wall_segments(self):
         document = ezdxf.new("R12")
         modelspace = document.modelspace()
@@ -3038,6 +3073,8 @@ class DxfToBimProTests(unittest.TestCase):
         )
         self.assertIn("Visor BIM Pro", html)
         self.assertIn("THREE.WebGLRenderer", html)
+        self.assertIn("function makeSoftwareRenderer()", html)
+        self.assertIn("WebGL no disponible · visor 3D de compatibilidad", html)
         self.assertIn('id="facadeColor"', html)
         self.assertIn('id="facadeReset"', html)
         self.assertEqual(len(meta["zones"][0][4]), 4)

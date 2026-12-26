@@ -48,6 +48,41 @@ def test_safe_stem_removes_paths_and_unsafe_characters():
     assert dxf_to_ifc._safe_stem(r"..\plans\Torre central!.dxf") == "Torre_central"
 
 
+def test_plan_pdf_bundle_requires_only_source_dxf_and_reference_pdf():
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr("source.dxf", b"DXF bytes")
+        bundle.writestr("reference.pdf", b"%PDF-1.7\n")
+
+    assert dxf_to_ifc._unpack_plan_bundle(archive.getvalue()) == (
+        b"DXF bytes",
+        b"%PDF-1.7\n",
+    )
+
+
+def test_plan_pdf_hash_changes_conversion_identity():
+    source_sha256 = "a" * 64
+    first_pdf_sha256 = "b" * 64
+    second_pdf_sha256 = "c" * 64
+
+    first_engine = dxf_to_ifc._converter_engine(
+        True, "m", "none", "manual", first_pdf_sha256,
+    )
+    second_engine = dxf_to_ifc._converter_engine(
+        True, "m", "none", "manual", second_pdf_sha256,
+    )
+    first_version = dxf_to_ifc._model_version(
+        source_sha256, True, "m", "none", "manual", first_pdf_sha256,
+    )
+    second_version = dxf_to_ifc._model_version(
+        source_sha256, True, "m", "none", "manual", second_pdf_sha256,
+    )
+
+    assert first_engine != second_engine
+    assert first_version != second_version
+    assert len(first_version) <= 80
+
+
 def test_download_latest_bim_pro_viewer_for_model_is_tenant_scoped():
     tenant_id = str(uuid4())
     subject_id = str(uuid4())
@@ -321,3 +356,30 @@ def test_post_to_converter_pro_returns_ifc_viewer_and_report():
     assert urlopen_mock.call_args.args[0].get_header("X-unit-override") == "m"
     assert urlopen_mock.call_args.args[0].get_header("X-roof-configuration") == "residential-slabs-015"
     assert urlopen_mock.call_args.args[0].get_header("X-unit-selection-mode") == "automatic"
+
+
+def test_post_to_converter_pro_bundles_reference_pdf():
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr("model.ifc", b"ISO-10303-21;DATA;ENDSEC;END-ISO-10303-21;")
+        bundle.writestr("viewer.html", b"<!doctype html><title>BIM Pro</title>")
+        bundle.writestr("report.json", json.dumps({"quality": "REVIEW_REQUIRED"}))
+    response = FakeResponse()
+    response.headers = {}
+    response.read = lambda _limit: archive.getvalue()
+
+    with patch.object(dxf_to_ifc, "urlopen", return_value=response) as urlopen_mock:
+        dxf_to_ifc._post_to_converter_pro(
+            "http://cad-converter:8080/convert-ifc-pro",
+            "worker-secret",
+            b"DXF bytes",
+            reference_pdf=b"%PDF-1.7\n",
+        )
+
+    request = urlopen_mock.call_args.args[0]
+    assert request.full_url.endswith("/convert-ifc-pro-with-plan")
+    assert request.get_header("Content-type") == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(request.data)) as bundle:
+        assert set(bundle.namelist()) == {"source.dxf", "reference.pdf"}
+        assert bundle.read("source.dxf") == b"DXF bytes"
+        assert bundle.read("reference.pdf") == b"%PDF-1.7\n"

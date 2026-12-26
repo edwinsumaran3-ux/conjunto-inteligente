@@ -38,6 +38,7 @@ from dxf_to_bim_pro import (
 )
 from dxf_preflight import analyze_dxf_document, validate_unit_selection
 from dxf_to_ifc import convert_dxf_to_ifc
+from pdf_plan_reader import MAX_PDF_BYTES, read_plan_pdf
 from sanitation_assessment import build_sanitation_assessment
 from conversion_review import (
     add_finding,
@@ -76,12 +77,54 @@ MAX_APPROVAL_BYTES = MAX_OUTPUT_BYTES + MAX_INPUT_BYTES
 MAX_REPORT_BYTES = 10 * 1024 * 1024
 MAX_VIEWER_BYTES = 20 * 1024 * 1024
 MAX_DXF_BYTES = 100 * 1024 * 1024
+MAX_PLAN_BUNDLE_BYTES = MAX_DXF_BYTES + MAX_PDF_BYTES + 1024 * 1024
 CONVERSION_TIMEOUT_SECONDS = 90
 DWG2DXF = os.getenv("DWG2DXF_BIN", "/usr/local/bin/dwg2dxf")
 TOKEN = os.getenv("DWG_CONVERTER_TOKEN", "")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 _thread_lock = threading.Lock()
 _LOCK_PATH = Path(tempfile.gettempdir()) / "cad-converter.lock"
+_PLAN_BUNDLE_FILES = {"source.dxf", "reference.pdf"}
+
+
+def _unpack_plan_bundle(content: bytes) -> tuple[bytes, bytes]:
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as bundle:
+            entries = bundle.infolist()
+            names = [entry.filename for entry in entries]
+            if (
+                len(names) != len(set(names))
+                or set(names) != _PLAN_BUNDLE_FILES
+                or any(
+                    entry.is_dir()
+                    or entry.flag_bits & 1
+                    or entry.external_attr >> 16 & 0o170000 == 0o120000
+                    for entry in entries
+                )
+            ):
+                raise ValueError(
+                    "El ZIP debe contener solo source.dxf y reference.pdf."
+                )
+            sizes = {entry.filename: entry.file_size for entry in entries}
+            if (
+                not 0 < sizes["source.dxf"] <= MAX_DXF_BYTES
+                or not 0 < sizes["reference.pdf"] <= MAX_PDF_BYTES
+                or sum(sizes.values()) > MAX_DXF_BYTES + MAX_PDF_BYTES
+                or any(
+                    entry.compress_size == 0 and entry.file_size > 0
+                    or entry.compress_size > 0
+                    and entry.file_size / entry.compress_size > 100
+                    for entry in entries
+                )
+            ):
+                raise ValueError("El ZIP de planos excede los límites permitidos.")
+            dxf_content = bundle.read("source.dxf")
+            pdf_content = bundle.read("reference.pdf")
+    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+        raise ValueError("El paquete de planos no es un ZIP válido.") from exc
+    if not pdf_content.startswith(b"%PDF-"):
+        raise ValueError("reference.pdf no tiene una firma PDF válida.")
+    return dxf_content, pdf_content
 
 
 @contextmanager
@@ -244,7 +287,10 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_post()
 
     def _handle_post(self) -> None:
-        if self.path not in {"/convert", "/convert-ifc", "/convert-ifc-pro", "/preflight", "/approve"}:
+        if self.path not in {
+            "/convert", "/convert-ifc", "/convert-ifc-pro",
+            "/convert-ifc-pro-with-plan", "/preflight", "/approve",
+        }:
             self._reply(404, "not found")
             return
         if not TOKEN or not hmac.compare_digest(self.headers.get("X-Worker-Token", ""), TOKEN):
@@ -451,7 +497,13 @@ class Handler(BaseHTTPRequestHandler):
             }
             self._reply_json(201, response)
             return
-        limit = MAX_DXF_BYTES if self.path in {"/convert-ifc", "/convert-ifc-pro", "/preflight"} else MAX_INPUT_BYTES
+        plan_bundle = self.path == "/convert-ifc-pro-with-plan"
+        limit = (
+            MAX_PLAN_BUNDLE_BYTES if plan_bundle
+            else MAX_DXF_BYTES
+            if self.path in {"/convert-ifc", "/convert-ifc-pro", "/preflight"}
+            else MAX_INPUT_BYTES
+        )
         if content_length > limit:
             self._reply(413, "input exceeds conversion limit")
             return
@@ -460,15 +512,30 @@ class Handler(BaseHTTPRequestHandler):
             workdir = Path(directory)
             source = workdir / (
                 "upload.dxf"
-                if self.path in {"/convert-ifc", "/convert-ifc-pro", "/preflight"}
+                if self.path in {
+                    "/convert-ifc", "/convert-ifc-pro",
+                    "/convert-ifc-pro-with-plan", "/preflight",
+                }
                 else "upload.dwg"
             )
             target = workdir / "converted.dxf"
             stderr_path = workdir / "converter.stderr"
-            content = self.rfile.read(content_length)
-            if len(content) != content_length:
+            uploaded_content = self.rfile.read(content_length)
+            if len(uploaded_content) != content_length:
                 self._reply(400, "incomplete input")
                 return
+            reference_pdf = None
+            if plan_bundle:
+                if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/zip":
+                    self._reply(415, "plan conversion requires an application/zip bundle")
+                    return
+                try:
+                    content, reference_pdf = _unpack_plan_bundle(uploaded_content)
+                except ValueError as exc:
+                    self._reply(422, str(exc))
+                    return
+            else:
+                content = uploaded_content
             source.write_bytes(content)
 
             if self.path == "/preflight":
@@ -493,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
 
-            if self.path == "/convert-ifc-pro":
+            if self.path in {"/convert-ifc-pro", "/convert-ifc-pro-with-plan"}:
                 try:
                     document = ezdxf.readfile(str(source))
                     storeys = default_storeys()
@@ -517,6 +584,30 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     conversion_review = new_review(content, source_filename)
                     review_preflight(preflight_report, conversion_review)
+                    pdf_reference = (
+                        read_plan_pdf(reference_pdf, "reference.pdf")
+                        if reference_pdf is not None
+                        else None
+                    )
+                    if pdf_reference is not None:
+                        conversion_review["reference_pdf"] = pdf_reference
+                        add_finding(
+                            conversion_review,
+                            "PDF-REFERENCE-001",
+                            "PDF area schedule reference",
+                            "ALTA",
+                            {"filename": "reference.pdf", "handle": None, "layer": None},
+                            "El PDF fue leído como referencia; las áreas extraídas no sustituyen la geometría DXF ni están aprobadas para presupuesto.",
+                            {
+                                "sha256": pdf_reference["sha256"],
+                                "area_schedule": pdf_reference["area_schedule"],
+                                "ocr_status": pdf_reference["ocr_status"],
+                            },
+                            "ASUMIDO_REQUIERE_CONFIRMACION",
+                            None,
+                            pdf_reference["area_schedule"],
+                            "PENDIENTE",
+                        )
                     scale_decision = review_scale(
                         document,
                         conversion_review,
@@ -572,7 +663,7 @@ class Handler(BaseHTTPRequestHandler):
                     source_units_code = int(document.header.get("$INSUNITS", 0) or 0)
                     source_entity_count = len(document.modelspace())
                     unit_scale = unit_scale_to_meters(document, unit_override)
-                    document = content = None
+                    document = content = reference_pdf = uploaded_content = None
                     _release_memory()
                     output_path = workdir / "pro.ifc"
                     ifc_info = build_ifc(
@@ -620,6 +711,7 @@ class Handler(BaseHTTPRequestHandler):
                         "processed_at_utc": datetime.now(timezone.utc).isoformat(),
                         "converter_version": APP_VERSION,
                         "preflight": preflight_report,
+                        "reference_pdf": pdf_reference,
                         "source_dxf_version": source_dxf_version,
                         "source_units_code": source_units_code,
                         "unit_override": unit_override,
@@ -664,6 +756,10 @@ class Handler(BaseHTTPRequestHandler):
                             "El IFC es un borrador; los elementos autogenerados requieren revisión profesional antes de construcción o control.",
                         ],
                     }
+                    if pdf_reference is not None:
+                        report["warnings"].append(
+                            "El cuadro del PDF se adjunta como referencia; debe cotejarse profesionalmente y no altera cantidades IFC."
+                        )
                     review_report = build_report(conversion_review)
                     report["conversion_review"] = review_report
                     report["quality"] = review_report["gate"]["state"]
@@ -876,6 +972,8 @@ class Handler(BaseHTTPRequestHandler):
                     engine += f"+units-{unit_override}"
                 engine += f"+unit-selection-{unit_selection_mode}"
                 engine += f"+roof-{roof_configuration}"
+                if pdf_reference is not None:
+                    engine += f"+pdf-{pdf_reference['sha256'][:12]}"
                 self.send_header("X-Conversion-Engine", engine)
                 self.send_header("X-Conversion-Status", report["status"])
                 self.send_header("X-Conversion-Quality", report["quality"])

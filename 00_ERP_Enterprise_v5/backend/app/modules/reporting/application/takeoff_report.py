@@ -14,6 +14,9 @@ from typing import Any
 _CS05_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[1] / "templates" / "Presupuesto_Casa_CS05.xlsx"
 )
+_MASTER_CS05_TEMPLATE_PATH = (
+    Path(__file__).resolve().parents[1] / "templates" / "Maestro_SAP_Obra_CS05.xlsx"
+)
 
 
 def _text(cell: Any, value: Any) -> None:
@@ -60,6 +63,10 @@ def build_takeoff_workbook(
     if budget_lines is not None and not is_generic_budget:
         if cs05_inventory is None:
             raise ValueError("CS-05 budget reports require the source IFC inventory")
+        if budget_summary.get("country_code") == "CO":
+            return _build_master_cs05_workbook(
+                run, quantities, comparisons, budget_lines, cs05_inventory,
+            )
         return _build_cs05_template_workbook(
             run, quantities, comparisons, budget_lines, cs05_inventory,
         )
@@ -210,6 +217,374 @@ def build_takeoff_workbook(
     return output.getvalue()
 
 
+def _build_master_cs05_workbook(
+    run: dict[str, Any],
+    quantities: list[dict[str, Any]],
+    comparisons: list[dict[str, Any]],
+    budget_lines: list[dict[str, Any]],
+    inventory: dict[str, Any],
+) -> bytes:
+    from openpyxl import load_workbook
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    workbook = load_workbook(_MASTER_CS05_TEMPLATE_PATH)
+    if "PRECIOS" not in workbook.sheetnames or "EXPLOSION" not in workbook.sheetnames:
+        raise ValueError("Maestro SAP workbook is missing its original pricing or cost worksheets")
+    if any(name in workbook.sheetnames for name in (
+        "IFC_GEOMETRIA", "IFC_METRADOS", "IFC_COMPARACIONES",
+        "PRESUPUESTO_IFC", "IFC_AUDITORIA",
+    )):
+        raise ValueError("Maestro SAP workbook already contains generated IFC worksheets")
+
+    navy = "17365D"
+
+    def prepare_sheet(sheet: Any, title: str, subtitle: str, headers: list[str]) -> None:
+        sheet.append([title])
+        sheet.append([subtitle])
+        sheet.append(headers)
+        sheet.freeze_panes = "A4"
+        sheet.auto_filter.ref = f"A3:{sheet.cell(3, len(headers)).coordinate}"
+        sheet.sheet_view.showGridLines = False
+        sheet.row_dimensions[1].height = 25
+        for cell in sheet[1]:
+            cell.font = Font(bold=True, size=14, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor=navy)
+        for cell in sheet[3]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor=navy)
+        sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+        sheet.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(headers))
+        sheet["A2"].alignment = Alignment(wrap_text=True, vertical="center")
+
+    features = inventory.get("features") or []
+    spaces_without_geometry = inventory.get("spaces_without_geometry") or []
+    geometry = workbook.create_sheet("IFC_GEOMETRIA")
+    geometry_headers = [
+        "GlobalId", "ExpressID", "Entidad IFC", "Nombre", "Nivel", "Material",
+        "X mín. m", "X máx. m", "Y mín. m", "Y máx. m", "Z mín. m", "Z máx. m",
+        "Largo m", "Ancho m", "Alto m", "Área huella m²", "Área superficial m²",
+        "Volumen neto m³", "Volumen bruto m³", "Qto largo", "Qto área", "Qto volumen",
+        "Origen", "Capa DXF", "Handle DXF", "Entidad DXF", "Clasificación",
+        "Estado geometría", "Estado dimensiones", "Elegibilidad presupuesto",
+        "Revisión profesional",
+    ]
+    prepare_sheet(
+        geometry, "GEOMETRÍA Y TRAZABILIDAD DEL IFC",
+        "Mediciones geométricas en SI; GlobalId y origen permiten rastrear cada cantidad al modelo.",
+        geometry_headers,
+    )
+    for feature in features:
+        geometry.append([
+            feature.get("global_id"), feature.get("express_id"), feature.get("entity_class"),
+            feature.get("name"), feature.get("storey"), feature.get("material"),
+            feature.get("x_min"), feature.get("x_max"), feature.get("y_min"), feature.get("y_max"),
+            feature.get("z_min"), feature.get("z_max"), feature.get("length"), feature.get("dx"),
+            feature.get("height"), feature.get("footprint_area"), feature.get("surface_area"),
+            feature.get("volume"), feature.get("gross_volume"), feature.get("qto_length"),
+            feature.get("qto_area"), feature.get("qto_volume"), feature.get("source_origin"),
+            feature.get("source_dxf_layer"), feature.get("source_dxf_handle"),
+            feature.get("source_dxf_entity"), feature.get("classification_status"),
+            feature.get("geometry_status"), feature.get("dimension_status"),
+            feature.get("budget_eligibility"), feature.get("requires_professional_review"),
+        ])
+    for space in spaces_without_geometry:
+        geometry.append([
+            space.get("global_id"), None, "IfcSpace", space.get("name"), space.get("storey"),
+            None, *([None] * 16), None, None, None, None, None, "NO_GEOMETRY",
+            None, "REQUIRES_REVIEW", True,
+        ])
+    geometry.auto_filter.ref = f"A3:AE{max(3, geometry.max_row)}"
+    geometry.freeze_panes = "A4"
+    for column_index in range(1, len(geometry_headers) + 1):
+        letter = get_column_letter(column_index)
+        column = [geometry.cell(row, column_index) for row in range(1, geometry.max_row + 1)]
+        geometry.column_dimensions[letter].width = min(
+            max(max(len(str(cell.value or "")) for cell in column) + 2, 12), 36,
+        )
+
+    measured = workbook.create_sheet("IFC_METRADOS")
+    measured_headers = [
+        "GlobalId", "ExpressID", "Entidad IFC", "Código cantidad", "Magnitud",
+        "Valor", "Unidad SI", "Método", "Estado", "Comparación Qto/geometría", "Evidencia",
+    ]
+    prepare_sheet(
+        measured, "METRADOS IFC TRAZABLES",
+        "Cantidades emitidas por el motor; cada fila conserva método, estado y evidencia de origen.",
+        measured_headers,
+    )
+    for quantity in quantities:
+        measured.append([
+            quantity.get("global_id"), quantity.get("express_id"), quantity.get("entity_class"),
+            quantity.get("quantity_code"), quantity.get("magnitude"), quantity.get("value"),
+            quantity.get("unit"), quantity.get("method"), quantity.get("status"),
+            quantity.get("comparison_status", "not_applicable"),
+            json.dumps(quantity.get("evidence") or {}, ensure_ascii=False, sort_keys=True, default=str),
+        ])
+    measured.auto_filter.ref = f"A3:K{max(3, measured.max_row)}"
+
+    compared = workbook.create_sheet("IFC_COMPARACIONES")
+    comparison_headers = [
+        "GlobalId", "ExpressID", "Código cantidad", "Magnitud", "Unidad",
+        "Qto IFC", "Geometría", "Delta relativo", "Umbral", "Estado", "Motivo",
+    ]
+    prepare_sheet(
+        compared, "COMPARACIÓN ENTRE QTO IFC Y GEOMETRÍA",
+        "Los conflictos y valores discrepantes deben resolverse antes de aprobar cantidades.",
+        comparison_headers,
+    )
+    for comparison in comparisons:
+        compared.append([
+            comparison.get("global_id"), comparison.get("express_id"),
+            comparison.get("quantity_code"), comparison.get("magnitude"),
+            comparison.get("unit"), comparison.get("qto_value"),
+            comparison.get("geometry_value"), comparison.get("relative_delta"),
+            comparison.get("threshold"), comparison.get("status"),
+            comparison.get("reason"),
+        ])
+    compared.auto_filter.ref = f"A3:K{max(3, compared.max_row)}"
+
+    budget_summary = (run.get("summary") or {}).get("budget") or {}
+    rates = budget_summary.get("aiu_rates") or {}
+    slab_coverage = budget_summary.get("slab_storey_coverage") or {}
+    represented_storeys = int(slab_coverage.get("represented_count") or 0)
+    model_storeys = int(slab_coverage.get("model_count") or 0)
+    coverage_ratio = represented_storeys / model_storeys if model_storeys else 0
+    coverage_complete = model_storeys > 0 and represented_storeys == model_storeys
+    area_cost_per_m2_available = budget_summary.get(
+        "area_cost_per_m2_available", coverage_complete,
+    )
+    budget = workbook.create_sheet("PRESUPUESTO_IFC")
+    budget.sheet_view.showGridLines = False
+    budget["A1"] = "PRESUPUESTO IFC · COP · ESTIMACIÓN PRELIMINAR"
+    budget.merge_cells("A1:V1")
+    budget["A1"].font = Font(bold=True, size=15, color="FFFFFF")
+    budget["A1"].fill = PatternFill("solid", fgColor=navy)
+    project = inventory.get("project") or {}
+    budget["A2"] = (
+        f"Proyecto IFC: {project.get('name') or 'Sin nombre'} · "
+        f"Run: {run.get('id')} · Ruleset: {run.get('ruleset_version')}"
+    )
+    budget.merge_cells("A2:V2")
+    budget["A2"].alignment = Alignment(wrap_text=True)
+    budget.append(["Escenario", "Mínimo COP", "Promedio COP", "Máximo COP"])
+    for cell in budget[3][:4]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor=navy)
+    budget.append(["Costo directo"])
+    budget.append(["Administración"])
+    budget.append(["Imprevistos"])
+    budget.append(["Utilidad"])
+    budget.append(["IVA sobre utilidad"])
+    budget.append(["Total estimado"])
+    budget.append(["Estimado por m² construido · solo con cobertura/clasificación aprobadas"])
+    budget.append(["Tasa administración", None, None, None, "Tasa", rates.get("administration", 0)])
+    budget.append(["Tasa imprevistos", None, None, None, "Tasa", rates.get("contingency", 0)])
+    budget.append(["Tasa utilidad", None, None, None, "Tasa", rates.get("profit", 0)])
+    budget.append(["IVA sobre utilidad", None, None, None, "Tasa", rates.get("iva", 0)])
+    built_area_value = budget_summary.get("built_area_m2")
+    built_area = (
+        float(built_area_value)
+        if built_area_value is not None and float(built_area_value) > 0
+        else None
+    )
+    budget.append(["Área construida validada en el maestro (m²)", None, None, None, "Área", built_area])
+    budget.append(["Líneas sin precio", None, None, None, "Conteo", sum(
+        1 for line in budget_lines if line.get("price_source") == "NO_PRICE"
+    )])
+    budget.append([
+        "Niveles con losa IFC", None, None, None, "Niveles cubiertos",
+        f"{represented_storeys}/{model_storeys}", "Costo/m² habilitado",
+        bool(area_cost_per_m2_available),
+    ])
+    budget["G17"] = coverage_ratio
+    budget["B4"] = "=0"
+    budget["C4"] = "=0"
+    budget["D4"] = "=0"
+    budget["B5"] = "=B4*$F$11"
+    budget["C5"] = "=C4*$F$11"
+    budget["D5"] = "=D4*$F$11"
+    budget["B6"] = "=B4*$F$12"
+    budget["C6"] = "=C4*$F$12"
+    budget["D6"] = "=D4*$F$12"
+    budget["B7"] = "=B4*$F$13"
+    budget["C7"] = "=C4*$F$13"
+    budget["D7"] = "=D4*$F$13"
+    budget["B8"] = "=B7*$F$14"
+    budget["C8"] = "=C7*$F$14"
+    budget["D8"] = "=D7*$F$14"
+    budget["B9"] = "=SUM(B4:B8)"
+    budget["C9"] = "=SUM(C4:C8)"
+    budget["D9"] = "=SUM(D4:D8)"
+    budget["B10"] = '=IF(AND($F$15>0,$H$17=TRUE),B9/$F$15,"")'
+    budget["C10"] = '=IF(AND($F$15>0,$H$17=TRUE),C9/$F$15,"")'
+    budget["D10"] = '=IF(AND($F$15>0,$H$17=TRUE),D9/$F$15,"")'
+    detail_header = 18
+    budget.cell(detail_header, 1, "N.º")
+    budget_headers = [
+        "Capítulo", "Partida", "Código", "Recurso", "Tipo", "Categoría", "Unidad",
+        "Cantidad de obra", "Desperdicio", "Cantidad compra", "Precio mín.",
+        "Precio promedio", "Precio máx.", "Subtotal mín.", "Subtotal promedio",
+        "Subtotal máx.", "Origen de precio", "Tratamiento fiscal", "GlobalIds IFC",
+        "Regla de medición", "Estado cantidad",
+    ]
+    for column, header in enumerate(budget_headers, start=2):
+        budget.cell(detail_header, column, header)
+    for cell in budget[detail_header]:
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor=navy)
+    first_data = detail_header + 1
+    last_data = detail_header + len(budget_lines)
+    for index, line in enumerate(budget_lines, start=1):
+        row = first_data + index - 1
+        values = [
+            index, line.get("chapter"), line.get("item"), line.get("code"), line.get("product"),
+            line.get("line_type"), line.get("category"), line.get("unit"),
+            float(line["work_quantity"]) if line.get("work_quantity") is not None else None,
+            float(line.get("waste_fraction") or 0),
+        ]
+        for column, value in enumerate(values, start=1):
+            budget.cell(row, column, value)
+        rounding = str(line.get("rounding") or "")
+        quantity_formula = (
+            f"=ROUND(I{row}*(1+J{row}),2)"
+            if "2 decimals" in rounding else f"=ROUNDUP(I{row}*(1+J{row}),0)"
+        )
+        budget.cell(row, 11, quantity_formula)
+        for column, key in ((12, "unit_price_min"), (13, "unit_price_average"), (14, "unit_price_max")):
+            value = line.get(key)
+            budget.cell(row, column, float(value) if value is not None else None)
+        budget.cell(row, 15, f'=IF(OR(K{row}="",L{row}=""),"",K{row}*L{row})')
+        budget.cell(row, 16, f'=IF(OR(K{row}="",M{row}=""),"",K{row}*M{row})')
+        budget.cell(row, 17, f'=IF(OR(K{row}="",N{row}=""),"",K{row}*N{row})')
+        budget.cell(row, 18, _cs05_price_origin(line))
+        budget.cell(row, 19, line.get("tax_treatment") or "UNKNOWN")
+        budget.cell(row, 20, ", ".join(line.get("source_global_ids") or []))
+        budget.cell(row, 21, line.get("rule_expression") or "")
+        budget.cell(row, 22, line.get("quantity_status") or "")
+        evidence = "\n".join(filter(None, (
+            f"Fuente: {line.get('price_source_name')}",
+            f"Referencia: {line.get('price_source_reference')}",
+            f"Observado: {line.get('price_observed_on')}",
+            str(line.get("price_notes") or ""),
+        )))
+        if evidence:
+            budget.cell(row, 18).comment = Comment(evidence, "CS-05")
+    for column, total_column in ((2, "O"), (3, "P"), (4, "Q")):
+        budget.cell(4, column, f"=SUM({total_column}{first_data}:{total_column}{last_data})" if budget_lines else "=0")
+    budget.freeze_panes = f"A{first_data}"
+    budget.auto_filter.ref = f"A{detail_header}:V{max(detail_header, last_data)}"
+    for column in range(1, 23):
+        budget.column_dimensions[get_column_letter(column)].width = 18
+    budget.column_dimensions["B"].width = 28
+    budget.column_dimensions["E"].width = 36
+    budget.column_dimensions["R"].width = 38
+    budget.column_dimensions["T"].width = 48
+    budget.column_dimensions["U"].width = 44
+
+    audit = workbook.create_sheet("IFC_AUDITORIA")
+    audit_headers = ["Tipo", "Estado / severidad", "Elemento", "GlobalId", "Detalle"]
+    prepare_sheet(
+        audit, "AUDITORÍA DEL MODELO Y DEL PRESUPUESTO IFC",
+        "Validaciones y brechas para revisión; este presupuesto es preliminar y no contractual.",
+        audit_headers,
+    )
+    issues = run.get("issues") or []
+    audit_rows: list[list[Any]] = [
+        ["Proyecto", "INFO", "Nombre", project.get("global_id"), project.get("name")],
+        ["Esquema IFC", "INFO", "Schema", "", project.get("schema")],
+        ["Unidades IFC", "INFO", "Unidades declaradas", "", json.dumps(project.get("units") or [], ensure_ascii=False)],
+        ["Niveles", "INFO", "Niveles IFC", "", json.dumps(project.get("storeys") or [], ensure_ascii=False)],
+        ["Alcance", "NO COMPLETO" if budget_summary.get("scope_complete") is False else "REVISAR",
+         "Brechas", "", ", ".join(budget_summary.get("scope_gaps") or []) or "No declaradas"],
+        ["Costeo", "DIAGNÓSTICO", "Precios sin cotizar", "", f"{budget_summary.get('unpriced_lines', 0)} partidas sin precio"],
+        [
+            "Área",
+            (
+                "MEDIDA" if area_cost_per_m2_available else "MEDIDA PARCIAL"
+            ) if built_area is not None else "NO DETERMINABLE",
+            "Área construida",
+            "",
+            (
+                f"{built_area} m²; método {budget_summary.get('built_area_method') or 'geométrico IFC'}; "
+                "no equivale al área total si faltan niveles o no se confirma la clasificación."
+                if built_area is not None else
+                "Falta un área construida validada en el maestro. Las huellas de losas "
+                "se conservan como cantidades estructurales y no sustituyen el cuadro de áreas."
+            ),
+        ],
+        [
+            "Cobertura de losas",
+            "COMPLETA" if coverage_complete else "PARCIAL",
+            "Niveles",
+            "",
+            f"{represented_storeys}/{model_storeys}; "
+            f"sin losa: {', '.join(slab_coverage.get('missing_storeys') or []) or 'ninguno reportado'}.",
+        ],
+        [
+            "Maestro fuente",
+            "PLANTILLA SANITIZADA",
+            "Hojas base",
+            "",
+            "La plantilla conserva estructura, fórmulas y catálogo de precios; se quitaron geometría, "
+            "cantidades y resultados de muestra. Las hojas IFC generadas corresponden al run actual: "
+            "consultar IFC_GEOMETRIA, IFC_METRADOS, "
+            "IFC_COMPARACIONES, PRESUPUESTO_IFC e IFC_AUDITORIA.",
+        ],
+    ]
+    for feature in features:
+        if feature.get("requires_professional_review") or feature.get("budget_eligibility") not in (None, "ELIGIBLE"):
+            audit_rows.append([
+                "Elemento IFC", feature.get("budget_eligibility") or "REQUIRES_REVIEW",
+                feature.get("name"), feature.get("global_id"),
+                "; ".join(filter(None, (
+                    str(feature.get("classification_status") or ""),
+                    str(feature.get("geometry_status") or ""),
+                    str(feature.get("dimension_status") or ""),
+                    "Revisión profesional requerida" if feature.get("requires_professional_review") else "",
+                ))),
+            ])
+    for issue in issues:
+        audit_rows.append([
+            "Incidencia del run", issue.get("severity") or issue.get("code") or "REVISAR",
+            issue.get("express_id"), issue.get("global_id"),
+            str(issue.get("detail") or issue.get("code") or ""),
+        ])
+    for comparison in comparisons:
+        if comparison.get("status") == "conflict":
+            audit_rows.append([
+                "Conflicto Qto/geometría", "ALTO", comparison.get("quantity_code"),
+                comparison.get("global_id"), str(comparison.get("reason") or comparison.get("relative_delta") or ""),
+            ])
+    for space in spaces_without_geometry:
+        audit_rows.append([
+            "Espacio sin geometría", "REVISAR", space.get("name"), space.get("global_id"),
+            f"Nivel: {space.get('storey') or 'No asignado'}; no se estiman sus áreas.",
+        ])
+    for excluded in inventory.get("excluded") or []:
+        audit_rows.append([
+            "Elemento fuera de partidas", "EXCLUIDO", excluded.get("entity_class"),
+            "", f"{excluded.get('name')} · nivel {excluded.get('storey')} · cantidad {excluded.get('count')}",
+        ])
+    for row in audit_rows:
+        audit.append(row)
+    audit.auto_filter.ref = f"A3:E{max(3, audit.max_row)}"
+    for column, width in {"A": 30, "B": 24, "C": 34, "D": 28, "E": 90}.items():
+        audit.column_dimensions[column].width = width
+    for sheet in (geometry, measured, compared, audit):
+        for row in sheet.iter_rows(min_row=4):
+            for cell in row:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+
+    workbook.calculation.fullCalcOnLoad = True
+    workbook.calculation.forceFullCalc = True
+    workbook.calculation.calcMode = "auto"
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
+
+
 def _build_cs05_template_workbook(
     run: dict[str, Any],
     quantities: list[dict[str, Any]],
@@ -279,7 +654,7 @@ def _build_cs05_template_workbook(
         and line.get("code") == "CO-297"
     )
     summary["A1"] = "Casa CS-05 · Vivienda de dos pisos · Presupuesto de ejecución por etapas"
-    summary["A5"] = "Área construida residencial (firme PB + entrepiso), m²"
+    summary["A5"] = "Área construida validada en el maestro, m²"
     summary["A2"] = re.sub(
         r"Generado \d{2}-\d{2}-\d{4}",
         f"Generado {date.today():%d-%m-%Y}",
@@ -288,20 +663,17 @@ def _build_cs05_template_workbook(
         "Precios con IVA incluido (catálogo dic-2026)",
         "Precios según fuente y tratamiento fiscal indicado por partida",
     )
-    if built_area is not None:
-        summary["B5"] = excel_number(built_area)
+    summary["B5"] = excel_number(built_area)
+    summary["B5"].comment = None
     summary["B6"] = excel_number(lot_area)
+    summary["B6"].comment = None
     summary["B7"] = excel_number(wall_area)
     summary["B8"] = excel_number(structural_concrete)
     summary["B9"] = excel_number(reinforcement)
     if built_area is not None:
-        breakdown = budget_summary.get("built_area_breakdown_m2") or {}
         summary["B5"].comment = Comment(
-            "Área residencial = firme de planta baja + entrepiso. "
-            f"Firme PB: {breakdown.get('planta_baja_firme', 0)} m²; "
-            f"entrepiso: {breakdown.get('entrepiso', 0)} m²; "
-            f"cochera separada: {breakdown.get('cochera_separada', 0)} m². "
-            "Áreas medidas desde huellas geométricas IFC.",
+            f"Fuente: {budget_summary.get('built_area_method') or 'maestro del proyecto'}. "
+            "No se sustituye con huellas de losas, que pueden cubrir patios o vacíos.",
             "CS-05 takeoff",
         )
     if lot_area is not None:
@@ -897,7 +1269,10 @@ def _add_budget_sheets(workbook: Any, budget_lines: list[dict[str, Any]], run: d
     assumptions.append(["Sello", "VALIDACIÓN PENDIENTE — reglas no aprobadas"])
     assumptions.append(["Precios de catálogo", "Incluyen impuesto cuando la fuente indica INCLUDED; consultar columna de tratamiento fiscal"])
     assumptions.append(["Cantidades derivadas", "Geometría IFC; no equivalen a Qto ni revisión profesional"])
-    assumptions.append(["Área construida (m²)", _number(budget_summary.get("built_area_m2"))])
+    assumptions.append([
+        "Área construida validada en el maestro (m²)",
+        _number(budget_summary.get("built_area_m2")),
+    ])
     assumptions["A1"].font = Font(bold=True, size=14, color="FFFFFF")
     assumptions["A1"].fill = PatternFill("solid", fgColor="17365D")
     for cell in assumptions[1]:

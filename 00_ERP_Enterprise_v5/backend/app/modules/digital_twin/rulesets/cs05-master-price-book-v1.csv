@@ -1,0 +1,85 @@
+﻿code,name,unit,line_type,minimum,average,maximum,source,lead_days,price_status
+REF-EXCAVACION,Excavación manual de cimentación,m³,Mano de obra,38000,55000,85000,ESTIMADO-PPTO,1,PRICED
+CO-295,Concreto premezclado f'c=3000 psi,m³,Material,450000,490000,530000,CATÁLOGO,7,PRICED
+CO-297,Acero de refuerzo G60,kg,Material,4100,4475,4850,CATÁLOGO,7,PRICED
+REF-MO-CONCRETO,M.O. fundida y vibrada de concreto,m³,Mano de obra,90000,130000,180000,ESTIMADO-PPTO,1,PRICED
+REF-RELLENO,Relleno y compactación con material de excavación,m³,Mano de obra,25000,38000,60000,ESTIMADO-PPTO,1,PRICED
+CO-037,Alambre negro recocido para amarre,kg,Material,6800,7650,8500,CATÁLOGO,7,PRICED
+CO-298,Malla electrosoldada 6x6-10/10,Panel 2.35×6 m,Material,86000,99000,112000,CATÁLOGO,7,PRICED
+REF-FORMALETA,Formaleta (alquiler + armada/desarmada) por m² de contacto,m²,Alquiler,38000,52000,75000,ESTIMADO-PPTO,1,PRICED
+REF-MO-ACERO,M.O. figurado y amarre de acero de refuerzo,kg,Mano de obra,1600,2200,3000,ESTIMADO-PPTO,1,PRICED
+CO-004,"Ladrillo prensado, 24,5 × 12 × 6 cm",Unidad,Material,1175,1260,1345,CATÁLOGO,7,PRICED
+CO-001,"Cemento gris, saco de 50 kg, uso general",Bulto 50 kg,Material,25600,26675,27750,CATÁLOGO,7,PRICED
+CO-002,Arena de río para mezclas y morteros,m³,Material,90000,115000,140000,CATÁLOGO,7,PRICED
+REF-MO-MURO,M.O. mampostería de ladrillo/bloque,m²,Mano de obra,28000,38000,50000,ESTIMADO-PPTO,1,PRICED
+REF-MO-PANETE,M.O. pañete en mortero 1:4,m²,Mano de obra,18000,24000,32000,ESTIMADO-PPTO,1,PRICED
+CO-010,Porcelanato rectificado de 60 × 60 cm,m²,Material,55400,117150,178900,CATÁLOGO,7,PRICED
+CO-012,"Pegante para porcelanato, saco de 25 kg",Bulto 25 kg,Material,61000,70000,79000,CATÁLOGO,7,PRICED
+CO-215,"Boquilla para cerámica, saco de 5 kg",Saco 5 kg,Material,16500,21250,26000,CATÁLOGO,7,PRICED
+CO-228,Separadores para cerámica de 2 mm,Bolsa × 200,Material,6500,9500,12500,CATÁLOGO,7,PRICED
+REF-MO-ENCHAPE,M.O. instalación de enchape/porcelanato (incluye afinado),m²,Mano de obra,28000,38000,55000,ESTIMADO-PPTO,1,PRICED
+UNSPECIFIED_ROOF_SYSTEM,Producto de cubierta pendiente de especificación,m²,Material,,,,SIN PRECIO,7,NO_PRICE
+CO-018,"Estuco para interiores, presentación de 25 kg",Bulto 25 kg,Material,31000,32500,34000,CATÁLOGO,7,PRICED
+CO-019,"Pintura tipo 1, presentación de 5 galones",Cuñete 5 gal,Material,211700,286500,361300,CATÁLOGO,7,PRICED
+CO-188,Pintura texturizada para exteriores,Cuñete 5 gal,Material,165000,210000,255000,CATÁLOGO,7,PRICED
+CO-194,Rodillo de pintura de 9 pulgadas,Unidad,Material,14500,21250,28000,CATÁLOGO,7,PRICED
+CO-195,Brocha para pintura de 3 pulgadas,Unidad,Material,8500,13250,18000,CATÁLOGO,7,PRICED
+CO-196,Bandeja para pintura de 1 galón,Unidad,Material,7500,11000,14500,CATÁLOGO,7,PRICED
+CO-197,Cinta de enmascarar de 2 pulgadas,Rollo 40 m,Material,8900,12700,16500,CATÁLOGO,7,PRICED
+REF-MO-PINTURA,M.O. estuco y pintura 2 manos,m²,Mano de obra,14000,20000,28000,ESTIMADO-PPTO,1,PRICED
+REF-PUERTA,"Puerta de madera entamborada con marco, bisagras y cerradura (instalada) 0,75-0,90 x 2,20 m",Un,Subcontrato,550000,750000,1100000,ESTIMADO-PPTO,7,PRICED
+REF-BARANDAL,"Barandal metálico escalera/terraza, instalado",ml,Subcontrato,150000,230000,380000,ESTIMADO-PPTO,7,PRICED
+REF-LAVAMANOS,Lavamanos con pedestal y grifería,Un,Material,180000,280000,450000,ESTIMADO-PPTO,7,PRICED
+REF-LAVADERO,Lavadero prefabricado con grifería,Un,Material,220000,330000,520000,ESTIMADO-PPTO,7,PRICED
+CO-014,"Tubo PVC sanitario de 4"", tramo de 6 m",Tubo 6 m,Material,79750,83950,88150,CATÁLOGO,7,PRICED
+CO-015,"Tubo PVC sanitario de 2"", tramo de 6 m",Tubo 6 m,Material,39400,42350,45300,CATÁLOGO,7,PRICED
+CO-148,Codo PVC de 90 grados de 4 pulgadas,Unidad,Material,14500,17750,21000,CATÁLOGO,7,PRICED
+CO-149,Yee PVC de 4 pulgadas,Unidad,Material,24000,29000,34000,CATÁLOGO,7,PRICED
+CO-150,Adaptador macho PVC de 2 pulgadas,Unidad,Material,4200,5500,6800,CATÁLOGO,7,PRICED
+CO-152,Cemento solvente para PVC de 1/4 litro,Envase 1/4 L,Material,26000,31000,36000,CATÁLOGO,7,PRICED
+CO-134,Tubo PVC presión de 1 pulgada,Tubo 6 m,Material,34500,38250,42000,CATÁLOGO,7,PRICED
+CO-140,Tubo PEX para agua potable de 1/2 pulgada,Metro,Material,3800,4700,5600,CATÁLOGO,7,PRICED
+CO-144,Válvula de bola de 1/2 pulgada,Unidad,Material,18500,25250,32000,CATÁLOGO,7,PRICED
+CO-143,Válvula de compuerta de 1 pulgada,Unidad,Material,42000,55000,68000,CATÁLOGO,7,PRICED
+CO-153,Cinta teflón de 1/2 pulgada,Rollo,Material,2200,3350,4500,CATÁLOGO,7,PRICED
+REF-MO-HS,M.O. instalación hidrosanitaria por punto,Un,Mano de obra,90000,140000,210000,ESTIMADO-PPTO,1,PRICED
+CO-156,Cable THHN calibre 14 AWG,Metro,Material,1180,1350,1520,CATÁLOGO,7,PRICED
+CO-017,Cable eléctrico THHN calibre 12 AWG,Metro,Material,1815,2007.5,2200,CATÁLOGO,7,PRICED
+CO-155,Cable THHN calibre 10 AWG,Metro,Material,2850,3200,3550,CATÁLOGO,7,PRICED
+CO-161,Tubo conduit PVC de 1/2 pulgada,Tubo 3 m,Material,4800,5850,6900,CATÁLOGO,7,PRICED
+CO-164,Caja de registro octagonal de 4 pulgadas,Unidad,Material,2400,3300,4200,CATÁLOGO,7,PRICED
+CO-165,Caja de registro rectangular de 2 gang,Unidad,Material,3200,4400,5600,CATÁLOGO,7,PRICED
+CO-176,Lámpara LED de 18W E27,Unidad,Material,11500,15500,19500,CATÁLOGO,7,PRICED
+CO-167,Interruptor sencillo de 15A,Unidad,Material,7500,11000,14500,CATÁLOGO,7,PRICED
+CO-169,Tomacorriente duplex de 15A,Unidad,Material,8900,12700,16500,CATÁLOGO,7,PRICED
+CO-170,Tomacorriente GFCI de 20A,Unidad,Material,46000,62000,78000,CATÁLOGO,7,PRICED
+CO-171,Breakers termomagnético de 20A,Unidad,Material,18500,25250,32000,CATÁLOGO,7,PRICED
+CO-172,Breakers termomagnético de 30A,Unidad,Material,21000,28500,36000,CATÁLOGO,7,PRICED
+CO-173,Panel de distribución de 12 espacios,Unidad,Material,145000,195000,245000,CATÁLOGO,7,PRICED
+REF-MO-ELEC,M.O. instalación eléctrica por salida (luz/toma),Un,Mano de obra,55000,85000,130000,ESTIMADO-PPTO,1,PRICED
+REF-LIMPIEZA,Aseo y limpieza final de obra,m²,Mano de obra,3500,5000,8000,ESTIMADO-PPTO,1,PRICED
+IND-SUELOS,Estudio geotécnico,global,Indirecto,2800000,3500000,4550000,SUPUESTO: cotizar,30,PRICED
+IND-DISENO,"Diseños estructural, hidrosanitario y eléctrico",global,Indirecto,7200000,9000000,11700000,SUPUESTO: cotizar,45,PRICED
+IND-LICENCIA,"Licencia, curaduría e impuestos (varía por municipio)",global,Indirecto,5600000,7000000,9100000,SUPUESTO: cotizar,60,PRICED
+IND-INTERV,Supervisión / residente de obra,mes,Indirecto,2800000,3500000,4550000,SUPUESTO: cotizar,1,PRICED
+IND-POLIZA,Póliza todo riesgo y cumplimiento,global,Indirecto,1200000,1500000,1950000,SUPUESTO: cotizar,10,PRICED
+IND-SERV,Agua y energía provisional,mes,Indirecto,240000,300000,390000,SUPUESTO: cotizar,15,PRICED
+LOG-CERRAM,Cerramiento provisional,ml,Logística,36000,45000,58500,SUPUESTO: cotizar,5,PRICED
+LOG-CAMPAM,"Campamento, bodega y baño portátil",mes,Alquiler,520000,650000,845000,SUPUESTO: cotizar,5,PRICED
+LOG-ESCOMBRO,Retiro de escombros y material sobrante,m³,Logística,56000,70000,91000,SUPUESTO: cotizar,2,PRICED
+LOG-FLETE,Fletes y acarreos internos,viaje,Logística,144000,180000,234000,SUPUESTO: cotizar,2,PRICED
+LOG-ENSAYO,Ensayos de cilindros de concreto,juego,Logística,128000,160000,208000,SUPUESTO: cotizar,3,PRICED
+ALQ-MEZCLA,Mezcladora,mes,Alquiler,360000,450000,585000,SUPUESTO: cotizar,2,PRICED
+ALQ-VIBRA,Vibrador de concreto,día,Alquiler,48000,60000,78000,SUPUESTO: cotizar,2,PRICED
+ALQ-COMPAC,Compactador tipo rana,día,Alquiler,88000,110000,143000,SUPUESTO: cotizar,2,PRICED
+ALQ-ANDAMIO,Andamios certificados,mes,Alquiler,480000,600000,780000,SUPUESTO: cotizar,3,PRICED
+ALQ-BOMBA,Bombeo de concreto,servicio,Alquiler,680000,850000,1105000,SUPUESTO: cotizar,5,PRICED
+HER-MENOR,Herramienta menor,global,Herramienta,1440000,1800000,2340000,SUPUESTO: cotizar,3,PRICED
+SST-EPP,"Dotación, EPP y trabajo en alturas",global,Herramienta,1280000,1600000,2080000,SUPUESTO: cotizar,5,PRICED
+REF-VENTANA,Ventanería aluminio y vidrio instalada,m²,Subcontrato,304000,380000,494000,SUPUESTO: cotizar,21,PRICED
+REF-COCINA,Cocina integral con mesón,global,Subcontrato,5200000,6500000,8450000,SUPUESTO: cotizar,30,PRICED
+REF-SANITARIO,"Sanitario, ducha y grifería",juego,Material,680000,850000,1105000,SUPUESTO: cotizar,10,PRICED
+REF-IMPER,Impermeabilización de azotea instalada,m²,Subcontrato,52000,65000,84500,SUPUESTO: cotizar,7,PRICED
+REF-TANQUE,Tanque de agua y bomba,global,Material,1120000,1400000,1820000,SUPUESTO: cotizar,7,PRICED
+REF-EXTERIOR,"Andén, antejardín y redes de conexión",global,Subcontrato,3600000,4500000,5850000,SUPUESTO: cotizar,10,PRICED
+REF-GAS,Red de gas con certificación,global,Subcontrato,1440000,1800000,2340000,SUPUESTO: cotizar,15,PRICED
