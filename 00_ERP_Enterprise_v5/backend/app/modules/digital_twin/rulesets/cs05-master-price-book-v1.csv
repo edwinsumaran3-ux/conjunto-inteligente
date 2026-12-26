@@ -1,6 +1,7 @@
 ﻿code,name,unit,line_type,minimum,average,maximum,source,lead_days,price_status
 REF-EXCAVACION,Excavación manual de cimentación,m³,Mano de obra,38000,55000,85000,ESTIMADO-PPTO,1,PRICED
 CO-295,Concreto premezclado f'c=3000 psi,m³,Material,450000,490000,530000,CATÁLOGO,7,PRICED
+CO-296,Concreto premezclado f'c=4000 psi,m³,Material,696150,719950,743750,USUARIO,7,PRICED
 CO-297,Acero de refuerzo G60,kg,Material,4100,4475,4850,CATÁLOGO,7,PRICED
 REF-MO-CONCRETO,M.O. fundida y vibrada de concreto,m³,Mano de obra,90000,130000,180000,ESTIMADO-PPTO,1,PRICED
 REF-RELLENO,Relleno y compactación con material de excavación,m³,Mano de obra,25000,38000,60000,ESTIMADO-PPTO,1,PRICED

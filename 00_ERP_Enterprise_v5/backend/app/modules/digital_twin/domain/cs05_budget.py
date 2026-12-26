@@ -59,6 +59,23 @@ def load_cs05_ruleset(country_code: str = "CO") -> dict[str, Any]:
     return ruleset
 
 
+def _one_side_area(vertices: tuple[float, ...], faces: Any) -> float:
+    """Área de una sola cara (la superior) de un faldón, sin intradós ni cantos."""
+    upward = downward = 0.0
+    for offset in range(0, len(faces), 3):
+        a, b, c = (vertices[3 * int(i):3 * int(i) + 3] for i in faces[offset:offset + 3])
+        u = [b[k] - a[k] for k in range(3)]
+        v = [c[k] - a[k] for k in range(3)]
+        normal = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+        area = math.hypot(*normal) / 2
+        # Los cantos verticales tienen normal horizontal y no cuentan.
+        if area and normal[2] / (2 * area) > 0.1:
+            upward += area
+        elif area and normal[2] / (2 * area) < -0.1:
+            downward += area
+    return max(upward, downward)
+
+
 def extract_cs05_features(ifc_path: str | Path) -> list[dict[str, Any]]:
     import ifcopenshell
     import ifcopenshell.geom
@@ -144,6 +161,10 @@ def extract_cs05_features(ifc_path: str | Path) -> list[dict[str, Any]]:
             "footprint_area": footprint_area,
             "footprint_perimeter": footprint_perimeter,
             "surface_area": float(ifcopenshell.util.shape.get_area(shape.geometry)),
+            "top_area": (
+                _one_side_area(vertices, shape.geometry.faces)
+                if product.is_a("IfcRoof") else None
+            ),
             "volume": volume,
             "qto_length": qto_data.get("Length"),
             "qto_area": qto_data.get("Area"),
@@ -310,14 +331,17 @@ def load_cs05_master_catalog(country_code: str = "CO") -> dict[str, dict[str, An
                 "currency": "COP",
                 "source_name": _MASTER_PRICE_BOOK_NAME,
                 "source_reference": f"Hoja PRECIOS · {row['source']}",
-                "tax_treatment": "UNKNOWN",
+                "tax_treatment": "INCLUDED" if row["source"] == "USUARIO" else "UNKNOWN",
                 "notes": (
+                    "Rango suministrado por el usuario antes de IVA, cargado con IVA del 19 % incluido; "
+                    "promedio tomado como punto medio. Confirmar con proveedor antes de contratar."
+                    if row["source"] == "USUARIO" else
                     "Precio importado del maestro suministrado. No declara fecha de cotización "
                     "ni tratamiento de IVA; confirmar con proveedor antes de contratar."
                 ),
             }
             for row in rows
-            if row["source"] == "CATÁLOGO" and row["price_status"] == "PRICED"
+            if row["source"] in {"CATÁLOGO", "USUARIO"} and row["price_status"] == "PRICED"
         }
 
 
@@ -343,7 +367,7 @@ def _load_complements(country_code: str = "CO") -> dict[str, dict[str, Any]]:
     if country_code == "CO":
         with _MASTER_PRICE_BOOK_PATH.open("r", encoding="utf-8-sig", newline="") as file:
             for row in csv.DictReader(file):
-                if row["source"] == "CATÁLOGO" or row["price_status"] != "PRICED":
+                if row["source"] in {"CATÁLOGO", "USUARIO"} or row["price_status"] != "PRICED":
                     continue
                 complements[row["code"]] = {
                     "name": row["name"],
@@ -890,7 +914,7 @@ def calculate_cs05_budget(
         "Σ volumen geométrico IfcSlab Firme PB"
     )
     add(chapter, slab_upper_item, config["concrete_codes"]["slabs"], roof_volume, slab_upper_rule, "concrete", roof_slabs)
-    add(chapter, "Concreto 4000 psi columnas", config["concrete_codes"]["columns"], column_volume, "Σ volumen geométrico de IfcColumn", "concrete", columns)
+    add(chapter, "Concreto 4000 psi columnas", config["concrete_codes"]["columns"], column_volume, "Σ volumen geométrico de IfcColumn", "concrete", columns, missing_product_name="Concreto premezclado f'c=4000 psi (sin precio en catálogo)", missing_unit="m³")
     add(chapter, ground_slab_item, config["concrete_codes"]["slabs"], concrete_floor, ground_slab_rule, "concrete", ground_floor)
     add(chapter, "Concreto 3000 psi piso de cochera", config["concrete_codes"]["slabs"], concrete_garage, "Σ volumen geométrico IfcSlab Piso cochera", "concrete", garage_floor)
     add(chapter, "Concreto 3000 psi piso exterior", config["concrete_codes"]["slabs"], concrete_exterior, "Σ volumen geométrico IfcSlab Piso exterior", "concrete", exterior_floor)
@@ -960,6 +984,28 @@ def calculate_cs05_budget(
     add(chapter, "Cemento afinado de pisos 1:4", "CO-001", screed_volume * _decimal(masonry["mortar_cement_bags_per_m3"]), "Área de pisos × espesor de afinado × bultos/m³", "mortar", dry_spaces + bathrooms)
     add(chapter, "Arena afinado de pisos", "CO-002", screed_volume * _decimal(masonry["mortar_sand_m3_per_m3"]), "Volumen de afinado × arena/m³", "mortar", dry_spaces + bathrooms)
     add(chapter, "M.O. instalación enchapes y pisos", "REF-MO-ENCHAPE", tile_total, "Σ m² de pisos y cerámica de pared", source_rows=dry_spaces + bathrooms + stairs)
+    if not spaces and slab_footprint_area > 0:
+        # Sin recintos no hay receta de acabados: la partida queda visible y sin
+        # precio en lugar de desaparecer del presupuesto.
+        add(
+            chapter,
+            "Acabado de pisos (ambientes no identificados en el plano)",
+            "UNSPECIFIED_FLOOR_FINISH",
+            slab_footprint_area,
+            "Huella de las losas IFC; incluye posibles muros, vacíos y exteriores",
+            source_rows=measured_ground_slabs + measured_intermediate_slabs + garage_floor,
+            quantity_status="SPECIFICATION_REQUIRED",
+            missing_product_name="Acabado de piso pendiente de definir por ambiente",
+            missing_unit="m²",
+        )
+        builder.alerts.append({
+            "code": "spaces_not_modelled",
+            "detail": (
+                "El plano no identifica ambientes (IfcSpace): no se calcularon enchapes, pisos de baño "
+                "ni aparatos por recinto, y las salidas eléctricas son solo la dotación mínima. "
+                "Agregue los ambientes en el DXF (capa ESPACIO) y vuelva a convertir."
+            ),
+        })
 
     chapter = "07 Impermeabilización"
     roof_area = _sum(roof, "area")
@@ -976,8 +1022,8 @@ def calculate_cs05_budget(
             chapter,
             "Sistema de cubierta a dos aguas (material y fijaciones por especificar)",
             "UNSPECIFIED_ROOF_SYSTEM",
-            _sum(roofs, "surface_area"),
-            "Área superficial geométrica de IfcRoof; no se asigna un producto sin especificación",
+            sum((_decimal(row.get("top_area") or row.get("surface_area") or 0) for row in roofs), Decimal("0")),
+            "Área de la cara superior de IfcRoof; no se asigna un producto sin especificación",
             source_rows=roofs,
             quantity_status="SPECIFICATION_REQUIRED",
             missing_product_name="Producto de cubierta pendiente de especificación",
@@ -1071,6 +1117,8 @@ def calculate_cs05_budget(
         scope_model = ifcopenshell.open(str(ifc_path))
     scope_coverage = build_ifc_scope_coverage(scope_model, features)
     scope_gaps = []
+    if not spaces:
+        scope_gaps.append("SPACES_NOT_MODELLED")
     if not columns:
         scope_gaps.append("STRUCTURAL_COLUMNS_NOT_MODELLED")
         builder.alerts.append({
