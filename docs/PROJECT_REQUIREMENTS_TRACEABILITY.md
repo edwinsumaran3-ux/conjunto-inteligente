@@ -64,3 +64,9 @@ El ZIP no es un sistema punta a punta listo para añadir sin cambios: es una pro
 - Redes, cobertura, segmentación, switches, energía redundante y conexión de respaldo.
 - Referencia/revisión exacta del chip, capacidad de flash, interfaces y aprobación de fabricación.
 - Volumen/retención de telemetría, RPO/RTO, perfiles de notificación de emergencia y matriz de autorizaciones.
+
+## DXF→IFC: la conversión congelaba el API (2026-12-27)
+
+- Corregido el cruce cuadrático entidad→nodo y el análisis IFC se ejecuta fuera del event loop (`dxf_to_ifc.py`).
+- Ejecutado en local con PostgreSQL 18 y un IFC sintético de 20.000 muros (conversor simulado): total 72,7 s → 6,1 s; mayor pausa de `/healthz` 63,5 s → 0,57 s. Pruebas de `digital_twin`: 140 pasan, 2 omitidas.
+- No probado: el DXF real del usuario ni el comportamiento en producción.
