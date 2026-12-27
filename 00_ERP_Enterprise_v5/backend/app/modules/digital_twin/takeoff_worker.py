@@ -440,8 +440,6 @@ async def _run_forever(session_factory: async_sessionmaker[AsyncSession], tenant
 
 def _parse_tenants(values: list[str], configured: str) -> list[UUID]:
     raw = values or [part.strip() for part in configured.split(",") if part.strip()]
-    if not raw:
-        raise ValueError("configure TAKEOFF_WORKER_TENANT_IDS or pass --tenant-id")
     try:
         tenants = [UUID(value) for value in raw]
     except ValueError as exc:
@@ -449,6 +447,14 @@ def _parse_tenants(values: list[str], configured: str) -> list[UUID]:
     if len(set(tenants)) != len(tenants):
         raise ValueError("takeoff worker tenant IDs must be unique")
     return tenants
+
+
+async def _idle() -> None:
+    logger.warning(
+        "Sin conjuntos configurados: el worker queda en espera. "
+        "Define TAKEOFF_WORKER_TENANT_IDS y vuelve a desplegar."
+    )
+    await asyncio.Event().wait()
 
 
 async def _main(tenant_ids: list[UUID], once: bool, poll_seconds: float) -> None:
@@ -476,6 +482,11 @@ def main() -> None:
     if not 0.1 <= args.poll_seconds <= 60:
         parser.error("--poll-seconds must be between 0.1 and 60")
     tenants = _parse_tenants(args.tenant_id, os.getenv("TAKEOFF_WORKER_TENANT_IDS", ""))
+    if not tenants:
+        if args.once:
+            parser.error("configure TAKEOFF_WORKER_TENANT_IDS or pass --tenant-id")
+        asyncio.run(_idle())
+        return
     asyncio.run(_main(tenants, args.once, args.poll_seconds))
 
 
