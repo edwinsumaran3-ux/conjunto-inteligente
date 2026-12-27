@@ -2,8 +2,11 @@ import asyncio
 from datetime import date
 from uuid import UUID, uuid4
 
+import pytest
+
 from backend.app.modules.digital_twin.takeoff_worker import (
     _load_catalog,
+    _parse_tenants,
     _with_cs05_master_fallback,
 )
 
@@ -77,3 +80,9 @@ def test_cs05_master_fills_missing_catalog_prices_without_replacing_observations
     assert merged["CO-295"]["average"] == "100"
     assert merged["CO-295"]["source_name"] == "Tenant verified catalog"
     assert _with_cs05_master_fallback({}, "PE") == {}
+
+
+def test_parse_tenants_allows_empty_configuration_but_rejects_invalid_ids():
+    assert _parse_tenants([], "") == []
+    with pytest.raises(ValueError):
+        _parse_tenants([], "no-es-uuid")
