@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import time
 import zipfile
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -75,6 +76,20 @@ async def test_ifc_entities_are_inserted_in_bounded_json_batches(monkeypatch):
         for _, params in calls
         for row in json.loads(params["rows"])
     ] == entity_rows
+
+
+def test_express_to_node_mapping_is_linear_and_exact():
+    total = 50_000
+    entity_node_ids = {i: uuid4() for i in range(total)}
+    entity_by_express = {i: {"global_id": f"g{i}"} for i in range(total)}
+    node_ids = {i: uuid4() for i in range(total - 1)}
+    rows = [{"code": f"IFC:g{i}", "id": node_id} for i, node_id in node_ids.items()]
+
+    started = time.perf_counter()
+    mapping = dxf_to_ifc._map_express_to_node(entity_node_ids, entity_by_express, rows)
+
+    assert time.perf_counter() - started < 5
+    assert mapping == node_ids
 
 
 def test_safe_stem_removes_paths_and_unsafe_characters():

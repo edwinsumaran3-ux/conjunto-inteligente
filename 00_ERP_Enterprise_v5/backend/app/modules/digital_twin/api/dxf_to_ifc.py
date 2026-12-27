@@ -105,6 +105,22 @@ async def _insert_ifc_entities_in_batches(
         await insert_batch()
 
 
+def _map_express_to_node(
+    entity_node_ids: dict[int, UUID],
+    entity_by_express: dict[int, dict],
+    node_mapping_rows: list,
+) -> dict[int, UUID]:
+    # Índice por código: cruzar ambas listas fila a fila es cuadrático y con
+    # modelos grandes bloqueaba el proceso durante minutos.
+    node_by_code = {node["code"]: node["id"] for node in node_mapping_rows}
+    mapping = {}
+    for express_id in entity_node_ids:
+        code = f"IFC:{entity_by_express[express_id]['global_id']}"
+        if code in node_by_code:
+            mapping[express_id] = UUID(str(node_by_code[code]))
+    return mapping
+
+
 def _safe_stem(filename: str) -> str:
     stem = PurePosixPath(filename.replace("\\", "/")).stem
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._-")
@@ -535,7 +551,9 @@ async def convert_dxf_to_ifc(
         output_text = output.decode("utf-8")
         from backend.app.modules.digital_twin.domain.ifc_ingestion import parse_ifc_step
 
-        parsed = parse_ifc_step(output_text)
+        # Analizar un IFC grande es trabajo de CPU: fuera del event loop para
+        # que el resto del sistema siga respondiendo.
+        parsed = await asyncio.to_thread(parse_ifc_step, output_text)
     except (UnicodeDecodeError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="El IFC generado no pasó la validación.") from exc
 
@@ -712,12 +730,9 @@ async def convert_dxf_to_ifc(
                 {"tenant": tenant, "codes": json.dumps(node_codes)},
             )
         ).mappings().all()
-        id_to_node = {
-            express_id: UUID(str(node["id"]))
-            for express_id, node_id in entity_node_ids.items()
-            for node in node_mapping_rows
-            if node["code"] == f"IFC:{entity_by_express[express_id]['global_id']}"
-        }
+        id_to_node = _map_express_to_node(
+            entity_node_ids, entity_by_express, node_mapping_rows,
+        )
         binding_rows = [
             {
                 "node_id": str(id_to_node[express_id]),
