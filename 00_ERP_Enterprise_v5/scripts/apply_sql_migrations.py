@@ -56,6 +56,11 @@ async def main(check_only: bool = False) -> int:
                 await conn.execute(f.read_text(encoding="utf-8")); await conn.execute("INSERT INTO schema_migrations(filename,sha256) VALUES($1,$2)", name, sha)
             print(f"APPLIED {name}")
         await provision_app_role(conn)
+        if os.getenv("ADMIN_RESET_EMAIL") or os.getenv("ADMIN_RESET_PASSWORD"):
+            # importación diferida: solo el restablecimiento necesita el paquete backend
+            sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "scripts"))
+            from reset_admin_password import reset_admin_password
+            await reset_admin_password(conn)
         print(f"SQL_MIGRATIONS_APPLIED new={len(pending)} total={len(FILES)} app_role={APP_ROLE}")
         return 0
     finally: await conn.close()

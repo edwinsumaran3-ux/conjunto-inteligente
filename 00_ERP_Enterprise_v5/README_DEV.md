@@ -103,6 +103,12 @@ El panel web de mantenimiento muestra anomalías, propuestas BIM y órdenes oper
 
 El workflow raíz de GitHub Actions dispone de un job independiente `erp-postgres-integration` que provisiona PostgreSQL 16 en el runner efímero y ejecuta la suite completa de `backend/tests/integration` sobre una base de nombre `erp_backend_ci_test`; la confirmación destructiva solo se configura para ese servicio descartable. También ejecuta build/test de la API central .NET y del bridge PowerBuilder, además de pruebas nativas del firmware. La configuración del workflow no equivale a una ejecución aprobada: revisa el resultado de cada job en Actions después de subir los cambios.
 
+### Contraseña de administrador olvidada (despliegue)
+
+1. En el servicio de la API define `ADMIN_RESET_EMAIL` y `ADMIN_RESET_PASSWORD` (12+ caracteres, sellada).
+2. Despliega: `apply_sql_migrations.py` cambia la contraseña y registra `ADMIN_PASSWORD_RESET tenant_id=…` (ese es el identificador para ingresar).
+3. Ingresa y borra ambas variables.
+
 `test_deploy_migrations.py` también aprovisiona el rol global `erp_app` y cambia su contraseña de prueba; ejecuta la suite solo en un clúster PostgreSQL de pruebas dedicado, o después de aislar/provisionar un rol de aplicación exclusivo para pruebas.
 
 La guía de uso, contratos y límites está en [`docs/IoT_SIMULATOR.md`](docs/IoT_SIMULATOR.md). El PDF de arquitectura y auditoría se conserva dentro del proyecto en [`docs/Conjunto_Inteligente_Arquitectura_y_Auditoria.pdf`](docs/Conjunto_Inteligente_Arquitectura_y_Auditoria.pdf). La simulación valida software e integración; no certifica sensores, calibración, cobertura de radio ni seguridad física. El transporte HTTPS autenticado valida la identidad de la pasarela y el ámbito de los puntos; la puesta en servicio física aún requiere integración del sistema de origen, calibración y pruebas de campo. MQTT no está implementado.
