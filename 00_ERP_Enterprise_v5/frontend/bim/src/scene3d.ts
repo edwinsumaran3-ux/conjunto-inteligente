@@ -4,6 +4,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { SVGRenderer } from "three/addons/renderers/SVGRenderer.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { IfcLoadResult } from "./ifcGeometry";
+import type { ExportMesh } from "./viewerExport";
 import { MEP_DISCIPLINES, MEP_LAYER_COLORS, MepLayer, MepNetwork, summarizeMepLayers } from "./mep";
 import { CommunityDemoScene, createCommunityDemo } from "./communityDemo";
 
@@ -875,6 +876,29 @@ export class Viewer {
   isMepLayerVisible(layer: MepLayer) { return this.mepVisibility[layer]; }
   getMepSummary() { return this.mepSummary; }
   setFacadeColor(hex: number) { this.facadeColor = hex; this.apply(); }
+
+  /** Mallas del modelo en coordenadas de mundo, con sus colores reales (sin rayos X ni selección). */
+  exportMeshes(): ExportMesh[] {
+    const out: ExportMesh[] = [];
+    this.group?.updateMatrixWorld(true);
+    this.group?.traverse((object) => {
+      if (!(object instanceof THREE.Mesh) || object.userData.visualSource) return;
+      const position = object.geometry.getAttribute("position"), u = object.userData;
+      if (!position) return;
+      const positions = new Float32Array(position.count * 3), point = new THREE.Vector3();
+      for (let i = 0; i < position.count; i++) point.fromBufferAttribute(position, i).applyMatrix4(object.matrixWorld).toArray(positions, i * 3);
+      const ifcType = String(u.ifcType ?? "IFC");
+      // getHex está en sRGB, el mismo espacio que espera el HTML exportado.
+      const hex = new THREE.Color(/^ifcwall/i.test(ifcType) ? this.facadeColor : u.base).getHex();
+      out.push({
+        ifcType,
+        positions,
+        indices: object.geometry.index ? object.geometry.index.array : Array.from({ length: position.count }, (_, i) => i),
+        color: [(hex >> 16) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255, u.baseOpacity ?? 1],
+      });
+    });
+    return out;
+  }
 
   // ---------- selección y estados visuales ----------
   private outlines: THREE.LineSegments[] = [];

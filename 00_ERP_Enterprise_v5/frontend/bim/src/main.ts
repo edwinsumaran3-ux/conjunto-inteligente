@@ -7,6 +7,7 @@ import { Api, ApiError, CadAgentAnalysis, ConstructionMaterial, ConversionCapabi
 import { cadConversionAvailability } from "./conversionAvailability";
 import { renderSanitationReportHtml } from "./sanitationReport";
 import { Viewer, PickInfo } from "./scene3d";
+import { buildViewerHtml } from "./viewerExport";
 import { buildSpatialTree, readPsets, TreeNode, countElements, Pset } from "./spatial";
 import { TreeView, Health } from "./treeView";
 import { GraphView } from "./graphView";
@@ -950,7 +951,7 @@ async function loadSelected() {
   const v = $<HTMLSelectElement>("mv").value;
   if (!v) { showImportStart(); return; }
   if (v === "community") { showCommunityDemo(); return; }
-  try { if (v === "demo") await showModel(new Uint8Array(await (await fetch(`${import.meta.env.BASE_URL}torre_demo.ifc`)).arrayBuffer()), "IFC de ejemplo"); else await showModel(await api.modelFile(v), "modelo del gemelo"); } catch (e) { loading(false); fail(e); }
+  try { if (v === "demo") await showModel(new Uint8Array(await (await fetch(`${import.meta.env.BASE_URL}torre_demo.ifc`)).arrayBuffer()), "IFC de ejemplo"); else { await showModel(await api.modelFile(v), "modelo del gemelo"); shownModelVersion = v; } } catch (e) { loading(false); fail(e); }
 }
 
 function renderMepLayers(network: MepNetwork) {
@@ -1150,7 +1151,10 @@ async function downloadStructuralArtifact(designId: string, format: "dxf" | "mem
 }
 
 // ================= modelo =================
+/** Versión del gemelo cuya geometría está en pantalla; null si es DEMO o un archivo local. */
+let shownModelVersion: string | null = null;
 async function showModel(data: Uint8Array, label: string) {
+  shownModelVersion = null;
   if ($<HTMLSelectElement>("mv").value === "community") $<HTMLSelectElement>("mv").value = "demo";
   $("demo-status").hidden = true;
   $("demo-view-wrap").hidden = true;
@@ -1869,14 +1873,26 @@ async function downloadSelectedBimViewer() {
   const button = $<HTMLButtonElement>("viewer-html");
   button.disabled = true;
   try {
-    const blob = await api.bimProViewerForModel(modelVersionId);
+    let blob: Blob;
+    try {
+      blob = await api.bimProViewerForModel(modelVersionId);
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 404)) throw error;
+      // Sin visor BIM Pro guardado (modelo cargado como IFC): se genera desde la geometría del modelo.
+      if (shownModelVersion !== modelVersionId) {
+        await showModel(await api.modelFile(modelVersionId), "modelo del gemelo");
+        shownModelVersion = modelVersionId;
+      }
+      const title = $<HTMLSelectElement>("mv").selectedOptions[0]?.textContent?.trim() || "Modelo BIM";
+      blob = new Blob([buildViewerHtml(viewer.exportMeshes(), title)], { type: "text/html" });
+    }
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = `visor-bim-${modelVersionId}.html`;
     anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
-    const message = "Visor BIM Pro HTML descargado.";
+    const message = "Visor HTML descargado.";
     setMsg(message);
     toast(message, "ok");
   } catch (error) {
