@@ -94,10 +94,17 @@ def build_ifc_budget_proposal(
         if element is None:
             alerts.append({"code": "ifc_quantity_element_missing", "detail": str(express_id)})
             continue
+        import ifcopenshell.util.element
+        psets = ifcopenshell.util.element.get_psets(element)
+        source_pset = psets.get("BIMPro_Source") or {}
+        budget_eligibility = str(source_pset.get("BudgetEligibility") or "ELIGIBLE").upper()
+        review_flag = source_pset.get("RequiresProfessionalReview", False)
+        requires_review = review_flag is True or str(review_flag).strip().casefold() in {"true", "1", "yes"}
+        excluded_pending_review = budget_eligibility != "ELIGIBLE" or requires_review
         material_names = materials_by_id.get(express_id, [])
         names = material_names or ([str(element.Name)] if element.Name else [])
         candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for quantity in element_quantities:
+        for quantity in (() if excluded_pending_review else element_quantities):
             unit_key = _canonical_unit(quantity.get("unit"))
             if unit_key is None:
                 continue
@@ -165,8 +172,13 @@ def build_ifc_budget_proposal(
                 else str(element.Name or element.is_a())
             )
             line_number = len(lines) + 1
-            line_type = "Material" if has_price else "IFC quantity"
+            line_type = (
+                "IFC quantity - excluded pending review"
+                if excluded_pending_review else "Material" if has_price else "IFC quantity"
+            )
             notes = (
+                f"Excluida del costo directo: BudgetEligibility={budget_eligibility}; requiere aprobación/revisión profesional. Se conserva la cantidad en el borrador."
+                if excluded_pending_review else
                 catalog_product.get("notes")
                 if has_price
                 else "No se encontró coincidencia exacta de nombre/material y unidad con precio en el catálogo local."
@@ -223,6 +235,9 @@ def build_ifc_budget_proposal(
         "currency": _CURRENCY[country_code],
         "priced_lines": len(priced_lines),
         "unpriced_lines": len(unpriced_lines),
+        "excluded_pending_review_lines": sum(
+            1 for line in lines if line["line_type"] == "IFC quantity - excluded pending review"
+        ),
         "quantity_lines": len(lines),
         "priced_subtotal_min": totals["min"],
         "priced_subtotal_average": totals["average"],

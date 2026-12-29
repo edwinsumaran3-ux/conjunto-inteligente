@@ -9,9 +9,9 @@ describe("selección automática del presupuesto de conversión", () => {
     });
   });
 
-  it("usa reglas CS-05 cuando el nombre del proyecto las identifica", () => {
+  it("usa el ruleset universal aunque el archivo tenga un nombre antiguo", () => {
     expect(selectTakeoffRuleset("Casa-CS05.dxf", "auto", "CO").rulesetVersion)
-      .toBe("cs05-diagnostic-v1");
+      .toBe("ifc-budget-proposal-v1-co");
   });
 
   it("mantiene el presupuesto general localizado para Perú", () => {
@@ -23,6 +23,6 @@ describe("selección automática del presupuesto de conversión", () => {
     expect(() => selectTakeoffRuleset("edificio.dxf", "auto", ""))
       .toThrow("Selecciona un país compatible");
     expect(() => selectTakeoffRuleset("edificio.dxf", "none", "CO"))
-      .toThrow("perfil de presupuesto");
+      .toThrow("perfil de cantidades");
   });
 });

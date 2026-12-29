@@ -56,11 +56,12 @@ def nsr10_strength_combinations(l_reduced: bool = False) -> List[ComboDef]:
 def build_combinations(
     roles: Dict[str, Sequence[CaseResult]], defs: Sequence[ComboDef] | None = None, l_reduced: bool = False
 ) -> List[CaseResult]:
-    """Instancia las combinaciones con los resultados disponibles.
+    """Instancia solo combinaciones cuyos roles requeridos tienen casos explícitos.
 
     `roles[rol]` es una lista de alternativas (p. ej. W: [viento +X, viento -X, viento +Y, viento -Y]);
-    se genera una combinación por cada elección posible. Las combinaciones que requieren un rol sin
-    casos (pero lo exigen en TODOS sus términos "o") se omiten; los roles ausentes valen cero.
+    se genera una combinación por cada elección posible. Si falta un rol requerido, se omite la
+    combinación completa; la ausencia nunca se interpreta como carga cero. Para declarar una acción
+    inaplicable, el modelo debe aportar un caso explícito de cero y documentar esa decisión.
     """
     defs = list(defs) if defs is not None else nsr10_strength_combinations(l_reduced)
     unknown = set(roles) - set(ROLES)
@@ -68,11 +69,11 @@ def build_combinations(
         raise ValueError(f"Roles desconocidos: {sorted(unknown)}")
     out: List[CaseResult] = []
     for d in defs:
-        present = [r for r in d.terms if roles.get(r)]
-        if not present:
+        required = tuple(d.terms)
+        if any(not roles.get(role) for role in required):
             continue
-        for choice in product(*[roles[r] for r in present]):
-            terms = [(d.terms[r], c) for r, c in zip(present, choice)]
+        for choice in product(*[roles[r] for r in required]):
+            terms = [(d.terms[r], c) for r, c in zip(required, choice)]
             name = d.name + "(" + ",".join(f"{f:g}*{c.name}" for f, c in terms) + ")"
             out.append(combine(terms, name))
     # elimina duplicados (misma combinación generada por dos ramas sin casos de cubierta)

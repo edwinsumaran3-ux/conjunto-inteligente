@@ -16,6 +16,13 @@ final anterior al uso oficial o a la ejecución, no una autorización previa par
 diseñar. Los límites de seguridad, tamaño, formato, acceso y privacidad siguen
 aplicando.
 
+En las rutas de Borrador, la interfaz debe mostrar como orientación qué datos
+del profesional y qué evidencias se requerirán para una revisión posterior.
+Mostrar esa guía no exige que el usuario ya tenga profesional asignado y no
+puede bloquear la creación o exportación de IFC y presupuesto preliminares. La
+guía tampoco registra una validación, identifica por sí sola a un responsable,
+ni convierte el resultado en documento autorizado.
+
 Esta regla aplica sin excepción a vivienda, edificios, conjuntos residenciales,
 conjuntos de casas, conjuntos de edificios, oficinas, fábricas, almacenes,
 naves industriales, hoteles, comercios, infraestructura, correcciones,

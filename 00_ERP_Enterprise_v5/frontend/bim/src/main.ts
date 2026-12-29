@@ -18,6 +18,12 @@ import { AuthAttemptGate, clearAuthSession, readAuthSession, saveAuthSession } f
 import { configuredApiBase } from "../../src/apiBase";
 import { COMMUNITY_DEMO, COMMUNITY_DEMO_LANDMARKS, COMMUNITY_DEMO_ZONES } from "./communityDemo";
 import { selectTakeoffRuleset, TakeoffSelection } from "./takeoffSelection";
+import {
+  SERVICE_WORKFLOW,
+  PROFESSIONAL_REVIEW_REQUIREMENTS,
+  validateProfessionalSubmission as validateProfessionalSubmissionForService,
+  type BimService,
+} from "./serviceWorkflow";
 
 hydrateIcons();
 const initialSession = readAuthSession();
@@ -92,7 +98,7 @@ let selectedDxfUnitOverride: DxfUnitSelection = "auto";
 let selectedDxfRoofConfiguration: DxfRoofConfiguration = "none";
 let autoCadProcessingAttemptedFor: File | null = null;
 let cadProcessingInProgress = false;
-let selectedService: "draft-zero" | "draft-dxf" | "professional-dxf" | "professional-ifc" | "digital-twin" = "draft-zero";
+let selectedService: BimService = "draft-zero";
 function cadAvailability(file: File) {
   return cadConversionAvailability(file.name, connected(), conversionCapabilities, conversionCapabilitiesError);
 }
@@ -151,40 +157,45 @@ function selectService(service: typeof selectedService) {
     card.setAttribute("aria-pressed", String(active));
   });
   $("professional-documentation").hidden = !isProfessionalService();
-  const descriptions: Record<typeof selectedService, string> = {
-    "draft-zero": "Crear propuesta desde cero con DXF e IFC borrador, presupuesto estimado y gemelo demostrativo.",
-    "draft-dxf": "Subir DXF existente para generar un IFC borrador; las unidades y omisiones deben revisarse.",
-    "professional-dxf": "Entregar DXF estructural definitivo desde cero después de aceptar la propuesta y adjuntar el expediente.",
-    "professional-ifc": "Cargar IFC profesional y vincular DXF, memorias, planos, responsable, firma y TSA.",
-    "digital-twin": "Abrir demo comercial o importar activos reales únicamente desde un expediente autorizado.",
-  };
-  $("import-description").textContent = descriptions[service];
-  $("import-title").textContent =
-    service === "professional-dxf"
-      ? "Genera el DXF profesional desde cero"
-      : service === "professional-ifc"
-        ? "Carga el IFC profesional definitivo"
-        : service === "draft-dxf"
-          ? "Convierte un DXF existente a IFC borrador"
-          : service === "digital-twin"
-            ? "Elige demo o gemelo autorizado"
-            : "Construye una propuesta desde cero";
-  setMsg(descriptions[service]);
+  const workflow = SERVICE_WORKFLOW[service];
+  $("import-description").textContent = workflow.description;
+  $("import-title").textContent = workflow.importTitle;
+  $("professional-requirements-note").textContent = workflow.classification === "DRAFT_SERVICE"
+    ? "En Borrador es una guía: estos datos no son obligatorios y no bloquean IFC ni presupuesto preliminares. Su presencia tampoco significa que el proyecto esté validado."
+    : "Completa y adjunta estos datos para preparar la revisión profesional. Registrar el expediente no reemplaza permisos ni autoriza por sí solo la construcción.";
+  setMsg(workflow.description);
 }
 
-function validateProfessionalSubmission() {
-  if (!isProfessionalService()) return true;
-  const copnia = $<HTMLInputElement>("professional-copnia").value.trim();
-  const name = $<HTMLInputElement>("professional-name").value.trim();
-  const expiry = $<HTMLInputElement>("professional-expiry").value;
-  const acknowledged = $<HTMLInputElement>("professional-ack").checked;
-  const missing = professionalFilesMissing();
-  if (!copnia || !name || !expiry || !acknowledged) {
-    toast("Completa identidad profesional, vigencia y confirmación definitiva.", "bad", 6000);
-    return false;
+function renderProfessionalRequirements() {
+  const list = $("professional-review-requirements");
+  list.replaceChildren();
+  for (const requirement of PROFESSIONAL_REVIEW_REQUIREMENTS) {
+    const item = document.createElement("li");
+    const label = document.createElement("strong");
+    const detail = document.createElement("span");
+    label.textContent = requirement.label;
+    detail.textContent = requirement.detail;
+    item.append(label, detail);
+    list.append(item);
   }
-  if (missing.length) {
-    toast("Faltan documentos obligatorios para la entrega definitiva.", "bad", 6000);
+}
+renderProfessionalRequirements();
+
+function validateProfessionalSubmission() {
+  const errors = validateProfessionalSubmissionForService(
+    selectedService,
+    {
+      credential: $<HTMLInputElement>("professional-copnia").value,
+      name: $<HTMLInputElement>("professional-name").value,
+      expiry: $<HTMLInputElement>("professional-expiry").value,
+      discipline: $<HTMLInputElement>("professional-discipline").value,
+      jurisdiction: $<HTMLInputElement>("professional-jurisdiction").value,
+      acknowledged: $<HTMLInputElement>("professional-ack").checked,
+    },
+    professionalFilesMissing(),
+  );
+  if (errors.length) {
+    errors.forEach((message) => toast(message, "bad", 6000));
     return false;
   }
   return true;
@@ -366,8 +377,8 @@ function renderSelectedCadAvailability(cadFile: File) {
   $("cad-file-label").textContent = `Archivo seleccionado: ${cadFile.name}`;
   $("cad-conversion-notice").textContent = availability.enabled
     ? isDwg
-      ? "El DWG pasa a DXF y se convierte en IFC4 3D. Al registrar el IFC, el análisis de cantidades y presupuesto se ejecuta automáticamente en segundo plano y prepara el Excel."
-      : "El DXF se convierte en IFC4 3D. Al registrar el IFC, el análisis de cantidades y presupuesto se ejecuta automáticamente en segundo plano y prepara el Excel."
+      ? "El DWG pasa a DXF y se convierte en IFC4 3D. Al registrar el IFC, se calculan los metrados y se prepara la exportacion en la plantilla SAP de Obra."
+      : "El DXF se convierte en IFC4 3D. Al registrar el IFC, se calculan los metrados y se prepara la exportacion en la plantilla SAP de Obra."
     : availability.message;
   if (availability.enabled) {
     if (selectedDxfUnitOverride === "auto") {
@@ -592,7 +603,7 @@ async function downloadTakeoffArtifact(runId: string, format: "xlsx" | "html"): 
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = `takeoff-${runId}.${format}`;
+  anchor.download = `${format === "xlsx" ? "SAP-Obra" : "informe-IFC"}-${runId}.${format}`;
   anchor.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
@@ -621,7 +632,7 @@ async function startConversionTakeoff(
   const section = document.createElement("section");
   const heading = document.createElement("h3");
   heading.textContent = selection.countryCode
-    ? `Presupuesto preliminar · ${selection.countryCode === "CO" ? "Colombia" : "Perú"}`
+    ? `Metrados y plantilla SAP de Obra · ${selection.countryCode === "CO" ? "Colombia" : "Perú"}`
     : "Metrados IFC · Excel";
   const status = document.createElement("p");
   status.setAttribute("role", "status");
@@ -689,7 +700,7 @@ async function startImportedConversionTakeoff(
   while (true) {
     const result = await api.takeoffRun(run.run_id);
     if (result.status === "failed") {
-      const message = `Falló el presupuesto de ${filename} (${run.run_id}): ${result.error_code ?? "error sin código"}.`;
+      const message = `Fallaron los metrados de ${filename} (${run.run_id}): ${result.error_code ?? "error sin codigo"}.`;
       setMsg(message);
       toast(message, "bad");
       return;
@@ -855,9 +866,9 @@ async function processSelectedCad(force = false) {
       ? ""
       : ` · ${annotationCount} anotaciones 2D omitidas del modelo`;
     const costingMessage = takeoffSelection.countryCode
-      ? ` · presupuesto ${takeoffSelection.countryCode} enviado a la plataforma`
+      ? ` - plantilla SAP de Obra y metrados ${takeoffSelection.countryCode} disponibles`
       : " · Excel de metrados IFC solicitado";
-    const ifcMessage = `IFC4 Pro en estado ${conversion.report.quality} · ${conversion.report.converted_entity_count} elementos 3D · ${conversion.report.space_count ?? 0} espacios · ${excludedCount} entidades excluidas con trazabilidad${annotationMessage}${unitMessage}${slabMessage}${costingMessage} · propuesta preliminar: requiere revisión profesional y no es presupuesto contractual.`;
+    const ifcMessage = `IFC4 Pro en estado ${conversion.report.quality} | ${conversion.report.converted_entity_count} elementos 3D | ${conversion.report.space_count ?? 0} espacios | ${excludedCount} entidades excluidas con trazabilidad${annotationMessage}${unitMessage}${slabMessage}${costingMessage} | datos referenciales: validar por proyecto.`;
     const status = $("convert-dwg-status");
     const statusText = document.createTextNode(ifcMessage);
     status.replaceChildren(statusText);
@@ -1628,7 +1639,7 @@ $<HTMLButtonElement>("structural-design-generate").addEventListener("click", asy
   const request: StructuralDesignRequest = {
     project_id: projectId.value.trim(),
     revision: "R0",
-    code: "ACI318-19",
+    code: "ACI318-19 + ASCE7-22 (preliminar)",
     material: {
       concrete_fc_mpa: value("structural-design-fc"),
       steel_fy_mpa: value("structural-design-fy"),
@@ -1831,10 +1842,10 @@ async function downloadSelectedConstructionReport(format: "details" | "xlsx") {
       ? `takeoff-${takeoffRunId}.${format === "details" ? "html" : "xlsx"}`
       : format === "details"
         ? `detalle-construccion-${new Date().toISOString().replace(/[:.]/g, "-")}.html`
-        : `presupuesto-bim-${new Date().toISOString().replace(/[:.]/g, "-")}.xlsx`;
+        : `SAP-Obra-${new Date().toISOString().replace(/[:.]/g, "-")}.xlsx`;
     anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
-    const message = format === "details" ? "Informe detallado descargado." : "Excel de presupuesto descargado.";
+    const message = format === "details" ? "Informe detallado descargado." : "Plantilla SAP de Obra descargada.";
     setMsg(message);
     toast(message, "ok");
   } catch (error) {

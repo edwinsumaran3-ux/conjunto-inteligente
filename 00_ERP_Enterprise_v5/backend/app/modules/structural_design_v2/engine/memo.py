@@ -11,6 +11,8 @@ def memo_json(req: DesignRequest, rep: EngineeringReport) -> bytes:
         "revision": req.revision,
         "codes": {
             "rc": req.code,
+            "jurisdictional_compliance": "NOT_ESTABLISHED",
+            "nsr10_compliant": False,
             "loads": "ASCE 7-22 combinations (preliminary, verify locally)",
             "seismic": "NOT_CALCULATED",
             "wind": "NOT_CALCULATED",

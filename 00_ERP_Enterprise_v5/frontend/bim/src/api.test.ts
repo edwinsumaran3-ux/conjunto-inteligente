@@ -129,7 +129,7 @@ describe("cliente del API del gemelo", () => {
       status: "DRAFT",
       artifact_sha256: "a".repeat(64),
       report: {
-        code: "ACI318-19",
+        code: "ACI318-19 + ASCE7-22 (preliminar)",
         implemented_preliminary_checks_pass: true,
         beams: [],
         columns: [],
@@ -165,7 +165,7 @@ describe("cliente del API del gemelo", () => {
     const result = await api.structuralDesignDraft({
       project_id: draft.project_id,
       revision: "R0",
-      code: "ACI318-19",
+      code: "ACI318-19 + ASCE7-22 (preliminar)",
       material: { concrete_fc_mpa: 28, steel_fy_mpa: 420, soil_bearing_kpa: 150 },
       loads: { dead_load_kpa: 4.8, live_load_kpa: 2.4, roof_live_load_kpa: 0.96 },
       grid: { nx: 2, ny: 2, dx_m: 6, dy_m: 6, floors: 3 },

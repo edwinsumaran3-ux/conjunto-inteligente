@@ -14,16 +14,16 @@ class LoadSet:
 
 
 def strength_combinations(ls: LoadSet) -> dict[str, float]:
-    """ASCE 7-22 §2.3 basic combos → factored uniform pressure w_u (kPa)."""
+    """Gravity-only ASCE 7-22 §2.3 combinations -> factored pressure (kPa).
+
+    Wind and earthquake combinations are omitted because this module has no W/E
+    demand inputs. Do not publish those combinations with zero lateral load.
+    """
     D, L, Lr, S = ls.D, ls.L, ls.Lr, ls.S
     combos = {
         "1.4D": 1.4 * D,
         "1.2D+1.6L+0.5(Lr or S)": 1.2 * D + 1.6 * L + 0.5 * max(Lr, S),
         "1.2D+1.6(Lr or S)+(1.0L)": 1.2 * D + 1.6 * max(Lr, S) + 1.0 * L,
-        "1.2D+1.0W+0.5L+0.5(Lr or S)": 1.2 * D + 0.5 * L + 0.5 * max(Lr, S),
-        "1.2D+1.0E+1.0L+0.2S": 1.2 * D + 1.0 * L + 0.2 * S,
-        "0.9D+1.0W": 0.9 * D,
-        "0.9D+1.0E": 0.9 * D,
     }
     return combos
 

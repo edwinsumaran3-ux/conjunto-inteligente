@@ -2,8 +2,10 @@ from fastapi import HTTPException
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import numpy as np
+import pytest
 
 from backend.app.modules.structural_engine.api import SolveRequest, SupportIn, solve
+from backend.app.modules.structural_engine.bim_structural.combinations import ComboDef, build_combinations
 from backend.app.modules.structural_engine.bim_structural import (
     Material,
     Member,
@@ -47,9 +49,26 @@ def test_structural_solve_is_tenant_and_professional_status_safe():
     assert response["tenant_id"] == _Auth.tenant_id
     assert response["delivery_state"] == "DRAFT"
     assert response["professional_validation_status"] == "PENDING_PROFESSIONAL_VALIDATION"
-    assert "M1" in response["envelopes"]
+    assert response["combinations"] == []
+    assert response["envelopes"] == {}
     assert response["stability_checked"] is True
+    assert response["load_case_coverage"]["supplied_roles"] == ["D", "L"]
+    assert "W" in response["load_case_coverage"]["roles_without_cases"]
+    assert response["load_case_coverage"]["status"] == "REQUIRES_ENGINEER_CONFIRMATION"
     assert response["cases"][0]["equilibrium"]["force_rel"] < 1e-9
+
+
+def test_live_load_reduction_is_rejected_without_occupancy_eligibility_inputs():
+    with pytest.raises(ValueError, match="Live-load reduction is disabled"):
+        SolveRequest(**{**_request().model_dump(), "l_reduced": True})
+
+
+def test_nsr_combinations_are_not_built_from_partial_roles():
+    # Missing actions must not be silently treated as zero under a normative label.
+    assert build_combinations({"D": [object()], "L": [object()]}) == []
+    wind = ComboDef("B.2.4-4", {"D": 1.2, "W": 1.6})
+    seismic = ComboDef("B.2.4-5", {"D": 1.2, "E": 1.0})
+    assert build_combinations({"D": [object()]}, defs=[wind, seismic]) == []
 
 
 def test_structural_solve_rejects_unstable_model():

@@ -21,3 +21,5 @@ Limitaciones vigentes:
 - sin losas, muros, cimentaciones ni diseño por Títulos C/F;
 - sin deriva ni análisis espectral;
 - las combinaciones NSR-10 deben verificarse contra el texto vigente y una revisión profesional.
+- la API publica los roles de carga sin caso como pendientes de confirmacion; su ausencia no implica que la accion sea cero.
+- la reduccion opcional de carga viva B.2.4.2.2 se rechaza en la API hasta capturar y validar el uso y la carga viva nominal que determinan sus excepciones.

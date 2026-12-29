@@ -32,3 +32,31 @@ record also does not authenticate a signature or authorize construction.
 This is a preliminary design aid, not a code-compliant or construction-ready
 structural design. Verify the governing jurisdiction and applicable code with
 the responsible licensed structural engineer.
+
+See [`docs/MATRIZ_BRECHAS_ESTRUCTURALES_COLOMBIA.md`](../../../../docs/MATRIZ_BRECHAS_ESTRUCTURALES_COLOMBIA.md)
+for the current Colombia requirements-to-code gap map and implementation order.
+
+## Biaxial column interaction (isolated preliminary utility)
+
+`engine/column_interaction.py` adds a rectangular tied-column P-Mx-My check
+using the vendored upstream engine under `engine/vendor/`. It is deliberately
+not called by `build_report`, the API, or the design approval workflow. Its
+factors are from the upstream ACI 318-25 implementation and have not been
+validated as an implementation of the Colombian NSR-10. Its return value is
+always `DRAFT` and requires professional validation; `ok` only means that this
+limited calculation is within its own modeled interaction surface and steel
+ratio bounds. It does not establish NSR-10 compliance or construction
+authorization.
+
+Before connecting it to a report or API, validate the equations and factors
+against the applicable NSR-10 provisions and amendments, add applicable
+slenderness/moment magnification, seismic detailing and load combinations, and
+have the implementation checked by a qualified Colombian structural engineer.
+The source and upstream MIT license/provenance are retained in
+`engine/vendor/`.
+
+The report profile is fixed to `ACI318-19 + ASCE7-22 (preliminar)` so a caller
+cannot label these calculations as NSR-10. Wind and earthquake effects are not
+provided to this engine; combination rows containing W/E therefore carry zero
+for those effects. The report states this explicitly and marks Colombian
+normative compliance as `NOT_ESTABLISHED`.

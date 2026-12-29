@@ -81,6 +81,23 @@ El visor lee `IfcDistributionSystem`/`IfcDistributionCircuit`, miembros de `IfcR
 
 El IFC demo incluido no declara sistemas MEP, segmentos de tubería ni cables. Por eso muestra cero sistemas/conexiones y sus dos equipos sin clasificación. Para visualizar una distribución real, el IFC cargado debe contener la geometría y las relaciones de grupo/conexión; los sensores físicos deben enlazarse a nodos y puntos del gemelo. El laboratorio virtual puede generar lecturas sintéticas para probar el procesamiento, pero nunca inventa geometría, recorridos ni datos físicos.
 
+## Pruebas backend locales
+
+Si aún no existe `.venv`, crea el entorno con Python 3.12 e instala el lock de CI:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-ci.lock
+```
+
+Usa ese entorno para la suite; no la ejecutes con un Python global que pueda combinar versiones incompatibles de `pydantic` y `pydantic-core`:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
+
+`pytest.ini` configura `--import-mode=importlib` para que archivos de prueba con el mismo nombre en módulos distintos no colisionen durante la colección.
+
 ## Laboratorio IoT sin hardware
 
 En **Sensores y señales**, crea un sensor virtual asociado a un nodo existente y ejecuta una lectura normal o una alarma de prueba. Cada ejecución genera cinco muestras reproducibles a partir de una clave de idempotencia, se procesa por el mismo endpoint de ingesta y queda marcada `data_origin=simulated`. Las ejecuciones de alarma pasan por el diagnóstico determinista existente y pueden generar anomalías visibles en **Incidencias y mantenimiento**; no crean órdenes ejecutadas ni envían comandos a equipos.

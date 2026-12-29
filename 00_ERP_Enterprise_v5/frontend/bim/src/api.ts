@@ -78,7 +78,7 @@ export interface StructuralReadinessReport {
 export interface StructuralDesignRequest {
   project_id: string;
   revision: string;
-  code: "ACI318-19";
+  code: "ACI318-19 + ASCE7-22 (preliminar)";
   material: {
     concrete_fc_mpa: number;
     steel_fy_mpa: number;
