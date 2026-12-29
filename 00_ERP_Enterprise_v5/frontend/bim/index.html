@@ -68,27 +68,33 @@
         <nav class="service-workflow" aria-label="Servicios BIM disponibles">
           <button type="button" class="service-card active" data-service="draft-zero" aria-pressed="true">
             <b>1. Construir desde cero</b>
-            <span>Borrador DXF/IFC, presupuesto y gemelo demo</span>
+            <span>Propuesta, IFC y presupuesto preliminares; gemelo demo</span>
           </button>
           <button type="button" class="service-card" data-service="draft-dxf" aria-pressed="false">
             <b>2. Convertir DXF existente</b>
-            <span>IFC borrador y preanálisis comercial</span>
+            <span>IFC borrador y preanálisis con pendientes visibles</span>
           </button>
           <button type="button" class="service-card" data-service="professional-dxf" aria-pressed="false">
-            <b>3. DXF profesional desde cero</b>
-            <span>Planos definitivos después de la propuesta aceptada</span>
+            <b>3. DXF profesional para expediente</b>
+            <span>Preparación desde cero después de aceptar la propuesta</span>
           </button>
           <button type="button" class="service-card" data-service="professional-ifc" aria-pressed="false">
-            <b>4. IFC profesional definitivo</b>
-            <span>Expediente completo, firma y gemelo operativo</span>
+            <b>4. IFC y expediente profesional</b>
+            <span>Archivos para revisión del responsable profesional</span>
           </button>
           <button type="button" class="service-card" data-service="digital-twin" aria-pressed="false">
             <b>5. Gemelo digital</b>
-            <span>Demo comercial o activos reales autorizados</span>
+            <span>Demo comercial o activos reales sujetos a revisión de expediente</span>
           </button>
         </nav>
-        <label class="import-file" for="cad-budget-country">País del presupuesto preliminar
-          <select id="cad-budget-country" class="select" aria-label="País del presupuesto preliminar">
+        <p class="service-workflow-note" role="note">En Borrador, las observaciones no impiden exportar IFC ni presupuesto preliminares. Las omisiones se muestran como pendientes o reservadas y no se suman como cantidades confirmadas. La plataforma no concede licencias ni autorización de obra.</p>
+        <section class="professional-guidance" aria-labelledby="professional-guidance-title">
+          <h3 id="professional-guidance-title">Información profesional y requisitos para revisión</h3>
+          <p id="professional-requirements-note">En Borrador es una guía: estos datos no son obligatorios y no bloquean la exportación preliminar. Su presencia tampoco significa que el proyecto esté validado.</p>
+          <ul id="professional-review-requirements" class="professional-requirements-list"></ul>
+        </section>
+        <label class="import-file" for="cad-budget-country">País para referencias de precios
+          <select id="cad-budget-country" class="select" aria-label="País para referencias de precios">
             <option value="CO" selected>Colombia · COP</option>
             <option value="PE">Perú · PEN</option>
           </select>
@@ -160,11 +166,10 @@
           </section>
         <div id="import-cad-guide" hidden>
           <p id="cad-file-label" class="import-file"></p>
-          <p id="cad-conversion-notice" class="import-notice">Al convertir cualquier DXF/DWG se generan el IFC y el Excel de presupuesto preliminar automáticamente. El sistema registra internamente geometría y metrados del proyecto; aplica reglas CS-05 solo al proyecto identificado como CS-05 y reglas IFC generales a los demás. Colombia está preseleccionada; cámbiala si el proyecto corresponde a Perú. Las cantidades y precios faltantes, los supuestos y las partidas no modeladas quedan identificados; el presupuesto no certifica el diseño ni es contractual.</p>
-          <label class="import-file" for="cad-budget-profile">Costeo preliminar
+          <p id="cad-conversion-notice" class="import-notice">Al convertir DXF/DWG se generan el IFC y los metrados. La exportación Excel usa la plantilla maestra SAP de Obra, universal para proyectos de hasta 10 pisos; los datos precargados son referenciales y deben validarse por proyecto. Las omisiones quedan en RESERVADOS con su motivo y no se suman. El borrador no certifica diseño ni cumplimiento normativo.</p>
+          <label class="import-file" for="cad-budget-profile">Reglas de cantidades
             <select id="cad-budget-profile" class="select" aria-label="Perfil de costeo preliminar">
               <option value="auto" selected>Automático · perfil del proyecto</option>
-              <option value="cs05-diagnostic-v1">Usar reglas específicas CS-05</option>
             </select>
           </label>
           <div class="import-actions">
@@ -186,7 +191,7 @@
         </div>
         <section id="professional-documentation" class="professional-documentation" aria-labelledby="professional-documentation-title" hidden>
           <h3 id="professional-documentation-title">Expediente profesional y planos de disciplinas</h3>
-          <p>Esta sección solo se usa para entregas definitivas. Los borradores no requieren matrícula, firma ni TSA.</p>
+          <p>Esta sección se usa para preparar la entrega profesional. El Borrador muestra los requisitos como guía y no exige matrícula, firma ni TSA.</p>
           <div class="discipline-upload-grid">
             <label>Plano arquitectónico <input id="plan-architecture" type="file" accept=".pdf,.dwg,.dxf,.ifc"></label>
             <label>Plano estructural <input id="plan-structural" type="file" accept=".pdf,.dwg,.dxf,.ifc"></label>
@@ -200,9 +205,11 @@
             <label>Token de sello TSA <input id="plan-tsa" type="file" accept=".tsr,.der,.cer,.pem"></label>
           </div>
           <div class="professional-identity-grid">
-            <label>Número de matrícula COPNIA <input id="professional-copnia" type="text" maxlength="100" placeholder="Ej. COPNIA-000000"></label>
+            <label>Matrícula, licencia o identificación profesional aplicable <input id="professional-copnia" type="text" maxlength="100" placeholder="Identificación según profesión y jurisdicción"></label>
             <label>Nombre del responsable <input id="professional-name" type="text" maxlength="200"></label>
             <label>Vigencia de matrícula <input id="professional-expiry" type="date"></label>
+            <label>Disciplina profesional <input id="professional-discipline" type="text" maxlength="120" placeholder="Ej. estructural"></label>
+            <label>Jurisdicción del proyecto <input id="professional-jurisdiction" type="text" maxlength="160" placeholder="Municipio, departamento y país"></label>
           </div>
           <label class="design-check"><input id="professional-ack" type="checkbox"> Confirmo que los archivos son definitivos y que el responsable los revisó.</label>
         </section>
@@ -305,7 +312,7 @@
           <label>Capacidad portante (kPa) <input id="structural-design-soil" type="number" min="50" max="1000" step="10" value="150" required></label>
           <label>Carga axial de servicio por columna (kN) <input id="structural-design-axial" type="number" min="10" max="20000" step="10" value="500" required></label>
         </div>
-        <p class="structural-design-v2-note">El motor fija secciones de vigas 0,30 × 0,50 m y columnas 0,40 × 0,40 m, altura de columna 3 m, zona sísmica 2 y sitio D. Un UUID generado aquí solo etiqueta el borrador; no crea un proyecto en el ERP. Aplica ACI 318-19 a comprobaciones preliminares de gravedad; no calcula sismo, viento, esbeltez, P-Delta, asentamientos ni longitud de desarrollo. Verifica la capacidad portante con el estudio geotécnico. Requiere revisión profesional y norma/localidad aplicables.</p>
+        <p class="structural-design-v2-note">Borrador con secciones y cargas asumidas; usa comprobaciones ACI 318-19 y combinaciones ASCE 7-22, no verifica NSR-10. No calcula las demandas sísmicas ni de viento, esbeltez, P-Delta, asentamientos ni longitudes de desarrollo. Requiere datos del proyecto, estudio geotécnico y revisión profesional contra la norma y localidad aplicables. No autoriza construcción.</p>
         <div class="structural-design-v2-actions">
           <button class="btn small primary" id="structural-design-generate" type="button">Generar borrador y guardar</button>
           <button class="btn small" id="structural-design-list" type="button">Ver borradores guardados</button>

@@ -41,6 +41,8 @@ def _report_payload(report: EngineeringReport) -> dict[str, Any]:
     payload["delivery_state"] = "DRAFT"
     payload["professional_validation_required"] = True
     payload["construction_authorized"] = False
+    payload["normative_status"] = "NOT_ESTABLISHED"
+    payload["nsr10_compliant"] = False
     return payload
 
 

@@ -445,20 +445,16 @@ async def download_takeoff_report(
     report_budget_lines = (
         [dict(item) for item in budget_lines]
         if budget_count or run_data["costing_status"] == "DIAGNOSTIC_PROPOSED"
-        else None
+        else []
     )
 
     if format == "xlsx":
         from backend.app.modules.reporting.application.takeoff_report import (
-            CS05_TEMPLATE_MAX_BUDGET_LINES,
             build_takeoff_workbook,
-            uses_fixed_cs05_template,
         )
 
         report_inventory = None
         if report_budget_lines is not None:
-            if uses_fixed_cs05_template(run_data) and budget_count > CS05_TEMPLATE_MAX_BUDGET_LINES:
-                raise HTTPException(status_code=422, detail="CS05_TEMPLATE_BUDGET_LINE_LIMIT_EXCEEDED")
             source = (await session.execute(text("""
                 SELECT content, content_sha256, size_bytes
                   FROM twin_model_files
@@ -489,7 +485,7 @@ async def download_takeoff_report(
         return Response(
             content=content,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f'attachment; filename="takeoff-{run_id}.xlsx"'},
+            headers={"Content-Disposition": f'attachment; filename="SAP-Obra-{run_id}.xlsx"'},
         )
 
     from backend.app.modules.reporting.application.takeoff_report import build_takeoff_html

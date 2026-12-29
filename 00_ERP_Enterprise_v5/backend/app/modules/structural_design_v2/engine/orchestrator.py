@@ -55,6 +55,8 @@ def build_report(req: DesignRequest) -> EngineeringReport:
     conflicts = detect_conflicts(req.mep_risers, req.grid)
 
     warnings = [
+        "Perfil preliminar ACI 318-19 + ASCE 7-22; NO es una verificación NSR-10 ni de cumplimiento colombiano.",
+        "Solo se publican combinaciones gravitacionales; no se reciben nieve S ni demandas W/E ni se calculan sus efectos.",
         "Sismo y viento NO calculados; seismic_zone no se usa en este motor.",
         "Columnas: no se verifican flexocompresión, esbeltez ni efectos P-Delta.",
         "Zapatas: faltan longitud de desarrollo, momentos y asentamientos.",

@@ -119,6 +119,21 @@ def test_multidigit_grid_ids_are_unique_and_parseable():
     assert 60.0 in footing_centers_x
 
 
+def test_design_profile_cannot_be_mislabeled_as_nsr10():
+    with pytest.raises(ValueError):
+        DesignRequest(
+            project_id=UUID("33333333-3333-3333-3333-333333333333"),
+            code="NSR-10",
+        )
+
+
+def test_report_payload_marks_colombian_normative_compliance_unestablished():
+    request = DesignRequest(project_id=UUID("44444444-4444-4444-4444-444444444444"))
+    payload = _report_payload(build_report(request))
+    assert payload["normative_status"] == "NOT_ESTABLISHED"
+    assert payload["nsr10_compliant"] is False
+
+
 def test_dxf_grid_axis_labels_extend_beyond_z():
     assert [_grid_axis_label(index) for index in (0, 25, 26, 29)] == [
         "A",

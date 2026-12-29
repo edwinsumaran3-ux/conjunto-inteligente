@@ -87,7 +87,11 @@ class MEPRiser(StructuralModel):
 class DesignRequest(StructuralModel):
     project_id: uuid.UUID
     revision: str = Field("R0", max_length=8)
-    code: str = Field(default="ACI318-19", min_length=1, max_length=64)
+    code: str = Field(
+        default="ACI318-19 + ASCE7-22 (preliminar)",
+        pattern=r"^ACI318-19 \+ ASCE7-22 \(preliminar\)$",
+        description="Perfil realmente implementado; no representa cumplimiento NSR-10.",
+    )
     material: MaterialSpec = Field(default_factory=MaterialSpec)
     loads: LoadSpec = Field(default_factory=LoadSpec)
     grid: GridSpec = Field(default_factory=GridSpec)

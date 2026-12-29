@@ -5,7 +5,7 @@ import json
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from backend.app.api.deps import AuthContext, get_auth_context
 from .bim_structural import (
@@ -96,6 +96,15 @@ class SolveRequest(BaseModel):
     modal_modes: int = Field(default=0, ge=0, le=100)
     opensees_crosscheck: bool = False
 
+    @model_validator(mode="after")
+    def reject_unverified_live_load_reduction(self):
+        if self.l_reduced:
+            raise ValueError(
+                "Live-load reduction is disabled: this API does not validate occupancy, "
+                "parking/public-assembly exclusions, or L0 <= 4.8 kN/m2."
+            )
+        return self
+
 
 class SteelTensionRequest(BaseModel):
     fy_MPa: float = Field(gt=0)
@@ -155,6 +164,9 @@ def solve(
             elemental.append(result)
 
         combos = build_combinations(by_role, l_reduced=req.l_reduced)
+        if "D" not in by_role:
+            raise ValueError("Se requiere al menos un caso de carga muerta D para formar combinaciones NSR-10.")
+        missing_roles = sorted(set(("D", "F", "T", "L", "H", "Lr", "G", "Le", "W", "E")) - set(by_role))
         opensees_crosschecks = []
         if req.opensees_crosscheck:
             try:
@@ -234,6 +246,15 @@ def solve(
                 for member_id in model.members
             } if combos else {},
             "combinations": [result.name for result in combos],
+            "load_case_coverage": {
+                "supplied_roles": sorted(by_role),
+                "roles_without_cases": missing_roles,
+                "status": "REQUIRES_ENGINEER_CONFIRMATION",
+                "note": (
+                    "La ausencia de un caso no prueba que la acción sea cero o inaplicable. "
+                    "Confirme cargas, signos, direcciones y alternativas antes de usar envolventes."
+                ),
+            },
         }
     except (ModelError, MechanismError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
